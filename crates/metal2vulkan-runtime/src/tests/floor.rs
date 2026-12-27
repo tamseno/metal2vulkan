@@ -9,7 +9,9 @@ use crate::floor::{
     Features, Group, IndirectCommandForm, IndirectCommandLimits, MemoryTypes, Missing, Queried,
     ATTACHMENT_READS, ATTACHMENT_READ_EXTENSIONS, BARYCENTRICS, BARYCENTRIC_EXTENSIONS,
     BORDER_SWIZZLE, BORDER_SWIZZLE_EXTENSIONS, CALIBRATED_TIMESTAMP_EXTENSIONS, DEPTH_CLIP_CONTROL,
-    DEPTH_CLIP_CONTROL_EXTENSIONS, DEVICE_EXTENSIONS, GROUPS, INDIRECT_COMMANDS, INDIRECT_DRAWS,
+    DEPTH_CLIP_CONTROL_EXTENSIONS, DEVICE_EXTENSIONS, DYNAMIC_COLOR_BLEND,
+    DYNAMIC_COLOR_BLEND_EXTENSIONS, GROUPS, INDIRECT_COMMANDS, INDIRECT_DRAWS,
+    MEMORY_PRIORITY, MEMORY_PRIORITY_EXTENSIONS,
     INSTANCE_EXTENSIONS, LIST_RESTART, LIST_RESTART_EXTENSIONS, MEMORY_FLAG_NAMES, MESH_EXTENSIONS,
     MESH_STAGES, OPTIONAL, OPTIONAL_EXTENSIONS, OPTIONAL_INSTANCE_EXTENSIONS, PIPELINE_LIBRARIES,
     PIPELINE_LIBRARY_EXTENSIONS, PIPELINE_ROBUSTNESS, PORTABILITY, PORTABILITY_STATED,
@@ -2206,6 +2208,17 @@ fn the_readme_states_the_floor() {
                 "device, where listed with its last vertex, chosen per pipeline",
             )
         }))
+        .chain(DYNAMIC_COLOR_BLEND_EXTENSIONS.iter().map(|name| {
+            (
+                name,
+                "device, where listed with its three color-blend features",
+            )
+        }))
+        .chain(
+            MEMORY_PRIORITY_EXTENSIONS
+                .iter()
+                .map(|name| (name, "device, where listed with its feature")),
+        )
         .map(|(name, place)| (name.to_string_lossy().into_owned(), place.to_string()))
         .collect();
     let created: BTreeSet<String> = creation_extensions()
@@ -2234,7 +2247,7 @@ fn the_readme_states_the_floor() {
         "Extended-dynamic-state feature",
         "Maintenance feature",
     ];
-    let tables: [(&[&str], &[crate::floor::Feature]); 18] = [
+    let tables: [(&[&str], &[crate::floor::Feature]); 20] = [
         (&["Feature"], REQUIRED),
         (&["Optional feature"], OPTIONAL),
         (&["Portability feature"], PORTABILITY),
@@ -2253,6 +2266,8 @@ fn the_readme_states_the_floor() {
         (&["Unified-layout feature"], UNIFIED_LAYOUTS),
         (&["Pipeline-library feature"], PIPELINE_LIBRARIES),
         (&["Provoking-vertex feature"], PROVOKING_VERTEX),
+        (&["Dynamic-color-blend feature"], DYNAMIC_COLOR_BLEND),
+        (&["Memory-priority feature"], MEMORY_PRIORITY),
     ];
     for (headers, features) in tables {
         let stated: BTreeSet<(String, String)> = (headers.iter())

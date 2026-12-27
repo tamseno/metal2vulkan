@@ -11459,6 +11459,8 @@ Presenting runs on the runtime's own device.
 | `VK_KHR_pipeline_library` | device, with pipeline libraries | pipeline libraries, which the extension below requires (Pipeline libraries, below) |
 | `VK_EXT_graphics_pipeline_library` | device, with pipeline libraries | every render content's `VkPipeline`s as fast links of the content's graphics pipeline libraries, through the pipeline-library feature below (Pipeline libraries, below); `Device::extensions` names both only with the feature and both properties |
 | `VK_EXT_provoking_vertex` | device, where listed with its last vertex, chosen per pipeline | a primitive's flat inputs read from its last vertex (`RenderCommandEncoder::set_provoking_vertex_mode`), through the provoking-vertex feature below (Provoking vertex, below); `Device::extensions` names it only with the feature and its property |
+| `VK_EXT_extended_dynamic_state3` | device, where listed with its three color-blend features | dynamic color-blend enable, equation and write mask for dynamic-rendering pipelines without dual-source blending or logic operations (Dynamic color blend, below); `Device::extensions` names it only when all three features are reported |
+| `VK_EXT_memory_priority` | device, where listed with its feature | residency priority hints on device-memory allocations (Memory priority, below); `Device::extensions` names it only with the feature |
 
 ### Features
 
@@ -11976,6 +11978,30 @@ no mode, on every device. The translator is told of neither.
 | Provoking-vertex feature | Structure | Used for |
 |---|---|---|
 | `provokingVertexLast` | `VkPhysicalDeviceProvokingVertexFeaturesEXT` | a primitive's flat inputs read from its last vertex |
+
+### Dynamic color blend
+
+Where the device lists `VK_EXT_extended_dynamic_state3` and reports the three features below,
+device creation enables the extension and those three features (`floor::DYNAMIC_COLOR_BLEND_EXTENSIONS`,
+`floor::Capabilities::dynamic_color_blend`). Dynamic-rendering pipelines without dual-source
+blending, logic operations, or indirect-command execution omit static blend state from
+fragment/output pipeline libraries and record color-blend state dynamically per draw.
+
+| Dynamic-color-blend feature | Structure | Used for |
+|---|---|---|
+| `extendedDynamicState3ColorBlendEnable` | `VkPhysicalDeviceExtendedDynamicState3FeaturesEXT` | per-attachment dynamic color-blend enable |
+| `extendedDynamicState3ColorBlendEquation` | `VkPhysicalDeviceExtendedDynamicState3FeaturesEXT` | per-attachment dynamic color-blend equation |
+| `extendedDynamicState3ColorWriteMask` | `VkPhysicalDeviceExtendedDynamicState3FeaturesEXT` | per-attachment dynamic color write mask |
+
+### Memory priority
+
+Where the device lists `VK_EXT_memory_priority` and reports the feature below, device creation
+enables both (`floor::MEMORY_PRIORITY_EXTENSIONS`, `floor::Capabilities::memory_priority`) so
+memory allocations may supply explicit residency priority hints.
+
+| Memory-priority feature | Structure | Used for |
+|---|---|---|
+| `memoryPriority` | `VkPhysicalDeviceMemoryPriorityFeaturesEXT` | residency priority hints on device-memory allocations |
 
 ### Bound kernel buffers
 

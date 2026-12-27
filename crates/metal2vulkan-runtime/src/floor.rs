@@ -315,7 +315,7 @@ pub use crate::restart::RestartIndexFeatures;
 /// too ([`Capabilities::primitive_restart_in_lists`]).
 pub const LIST_RESTART_EXTENSIONS: &[&CStr] = &[ash::ext::primitive_topology_list_restart::NAME];
 
-/// The device extensions of graphics pipeline libraries (`VK_KHR_pipeline_library`, and
+/// The device extension of graphics pipeline libraries (`VK_KHR_pipeline_library`, and
 /// `VK_EXT_graphics_pipeline_library`, which requires it): device creation enables both, with
 /// `graphicsPipelineLibrary`, where the device lists both, reports the feature and answers
 /// `graphicsPipelineLibraryFastLinking` and
@@ -329,6 +329,22 @@ pub const PIPELINE_LIBRARY_EXTENSIONS: &[&CStr] = &[
     ash::khr::pipeline_library::NAME,
     ash::ext::graphics_pipeline_library::NAME,
 ];
+
+/// The device extension of dynamic color-blend state (`VK_EXT_extended_dynamic_state3`): device
+/// creation enables it, with its three core color-blend features
+/// (`extendedDynamicState3ColorBlendEnable`, `extendedDynamicState3ColorBlendEquation` and
+/// `extendedDynamicState3ColorWriteMask`), where the device lists the extension and reports all
+/// three, and neither otherwise ([`Capabilities::dynamic_color_blend`]). With them, dynamic
+/// rendering pipelines without dual-source blending or logic operations share fragment/output
+/// pipeline libraries and cache entries across blend states and record color-blend state
+/// dynamically per draw.
+pub const DYNAMIC_COLOR_BLEND_EXTENSIONS: &[&CStr] =
+    &[ash::ext::extended_dynamic_state3::NAME];
+
+/// The device extension of explicit device-memory residency priority (`VK_EXT_memory_priority`):
+/// device creation enables it, with `memoryPriority`, where the device lists it and reports the
+/// feature, and neither otherwise ([`Capabilities::memory_priority`]).
+pub const MEMORY_PRIORITY_EXTENSIONS: &[&CStr] = &[vk::EXT_MEMORY_PRIORITY_NAME];
 
 /// The device extension of a clip volume whose z reaches from `-w` (`VK_EXT_depth_clip_control`):
 /// device creation enables it, with `depthClipControl`, where the device lists it and reports the
@@ -737,6 +753,15 @@ pub struct Features {
     /// `provokingVertexLast` enabled where [`Capabilities::provoking_vertex_last`] holds; never its
     /// transform feedback feature.
     pub provoking_vertex: vk::PhysicalDeviceProvokingVertexFeaturesEXT<'static>,
+    /// `VkPhysicalDeviceExtendedDynamicState3FeaturesEXT`, of `VK_EXT_extended_dynamic_state3`
+    /// ([`DYNAMIC_COLOR_BLEND_EXTENSIONS`]): read where the device lists it, and only its three
+    /// color-blend features (`colorBlendEnable`, `colorBlendEquation`, `colorWriteMask`) enabled
+    /// where [`Capabilities::dynamic_color_blend`] holds.
+    pub extended_dynamic_state3: vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>,
+    /// `VkPhysicalDeviceMemoryPriorityFeaturesEXT`, of `VK_EXT_memory_priority`
+    /// ([`MEMORY_PRIORITY_EXTENSIONS`]): read where the device lists it, and `memoryPriority`
+    /// enabled where [`Capabilities::memory_priority`] holds.
+    pub memory_priority: vk::PhysicalDeviceMemoryPriorityFeaturesEXT<'static>,
 }
 
 impl Features {
@@ -779,6 +804,8 @@ impl Features {
             unified_layouts,
             graphics_pipeline_library,
             provoking_vertex,
+            extended_dynamic_state3,
+            memory_priority,
         } = self;
         let mut chain = vk::PhysicalDeviceFeatures2::default()
             .features(*core)
@@ -823,6 +850,8 @@ impl Features {
             unified_layouts: UNIFIED_LAYOUT_EXTENSIONS[0];
             graphics_pipeline_library: ash::ext::graphics_pipeline_library::NAME;
             provoking_vertex: ash::ext::provoking_vertex::NAME;
+            extended_dynamic_state3: ash::ext::extended_dynamic_state3::NAME;
+            memory_priority: vk::EXT_MEMORY_PRIORITY_NAME;
         }
         chain
     }
@@ -957,6 +986,12 @@ macro_rules! feature {
     };
     (@structure provoking_vertex) => {
         "VkPhysicalDeviceProvokingVertexFeaturesEXT"
+    };
+    (@structure extended_dynamic_state3) => {
+        "VkPhysicalDeviceExtendedDynamicState3FeaturesEXT"
+    };
+    (@structure memory_priority) => {
+        "VkPhysicalDeviceMemoryPriorityFeaturesEXT"
     };
     (@translator) => {
         None
@@ -1351,6 +1386,21 @@ pub(crate) const PIPELINE_LIBRARIES: &[Feature] = &[feature!(
     graphics_pipeline_library.graphics_pipeline_library
 )];
 
+/// The three color-blend features of `VK_EXT_extended_dynamic_state3`
+/// ([`DYNAMIC_COLOR_BLEND_EXTENSIONS`]): enabled together with the extension where the device
+/// lists it and reports all three, and none otherwise ([`Capabilities::dynamic_color_blend`]).
+/// The translator does not name them.
+pub(crate) const DYNAMIC_COLOR_BLEND: &[Feature] = &[
+    feature!(extended_dynamic_state3.extended_dynamic_state3_color_blend_enable),
+    feature!(extended_dynamic_state3.extended_dynamic_state3_color_blend_equation),
+    feature!(extended_dynamic_state3.extended_dynamic_state3_color_write_mask),
+];
+
+/// The feature of `VK_EXT_memory_priority` ([`MEMORY_PRIORITY_EXTENSIONS`]): enabled with the
+/// extension where the device lists it and reports it, and neither otherwise
+/// ([`Capabilities::memory_priority`]). The translator does not name it.
+pub(crate) const MEMORY_PRIORITY: &[Feature] = &[feature!(memory_priority.memory_priority)];
+
 /// The feature of a primitive's flat inputs read from its last vertex
 /// ([`PROVOKING_VERTEX_EXTENSIONS`]): enabled with the extension where the device lists it,
 /// reports it and answers `provokingVertexModePerPipeline`, and neither otherwise. A device
@@ -1418,6 +1468,10 @@ pub(crate) const GROUPS: &[Group] = &[
             && library.graphics_pipeline_library_independent_interpolation_decoration == vk::TRUE
             && !device.driver_bugs.contains(&DriverBug::PipelineLibraries)
     }),
+    Group(DYNAMIC_COLOR_BLEND_EXTENSIONS, DYNAMIC_COLOR_BLEND, |_| {
+        !metal2vulkan::env_vars::disable_eds3()
+    }),
+    Group(MEMORY_PRIORITY_EXTENSIONS, MEMORY_PRIORITY, |_| true),
     Group(PROVOKING_VERTEX_EXTENSIONS, PROVOKING_VERTEX, |device| {
         (device.provoking_vertex).provoking_vertex_mode_per_pipeline == vk::TRUE
     }),
@@ -1898,6 +1952,16 @@ pub struct Capabilities {
     /// `VkPipeline`s a link of them without link-time optimization. Where it is false, each of a
     /// content's `VkPipeline`s is made whole.
     pub pipeline_libraries: bool,
+    /// The device lists [`DYNAMIC_COLOR_BLEND_EXTENSIONS`] and reports all three core color-blend
+    /// features (`extendedDynamicState3ColorBlendEnable`,
+    /// `extendedDynamicState3ColorBlendEquation` and `extendedDynamicState3ColorWriteMask`), which
+    /// device creation enables: dynamic-rendering pipelines without dual-source blending or logic
+    /// operations omit static blend state from fragment/output pipeline libraries and record
+    /// color-blend state dynamically before each draw.
+    pub dynamic_color_blend: bool,
+    /// The device lists [`MEMORY_PRIORITY_EXTENSIONS`] and reports `memoryPriority`, which device
+    /// creation enables so pool allocations may hint residency priority to the driver.
+    pub memory_priority: bool,
     /// The device lists [`PROVOKING_VERTEX_EXTENSIONS`], reports `provokingVertexLast` and answers
     /// `provokingVertexModePerPipeline`, and device creation enables the extension and the feature:
     /// an encoder takes `ProvokingVertexMode::LastVertex`
@@ -1997,6 +2061,8 @@ impl std::fmt::Debug for Capabilities {
             tile_image_color_read,
             unified_layouts,
             pipeline_libraries,
+            dynamic_color_blend,
+            memory_priority,
             provoking_vertex_last,
             raster_order,
             in_place_colors,
@@ -2034,6 +2100,8 @@ impl std::fmt::Debug for Capabilities {
             .field("tile_image_color_read", tile_image_color_read)
             .field("unified_layouts", unified_layouts)
             .field("pipeline_libraries", pipeline_libraries)
+            .field("dynamic_color_blend", dynamic_color_blend)
+            .field("memory_priority", memory_priority)
             .field("provoking_vertex_last", provoking_vertex_last)
             .field("raster_order", raster_order)
             .field("in_place_colors", in_place_colors)
@@ -2298,6 +2366,19 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
         unified_layouts: features.unified_layouts.unified_image_layouts == vk::TRUE,
         pipeline_libraries: features.graphics_pipeline_library.graphics_pipeline_library
             == vk::TRUE,
+        dynamic_color_blend: (features
+            .extended_dynamic_state3
+            .extended_dynamic_state3_color_blend_enable
+            == vk::TRUE)
+            && (features
+                .extended_dynamic_state3
+                .extended_dynamic_state3_color_blend_equation
+                == vk::TRUE)
+            && (features
+                .extended_dynamic_state3
+                .extended_dynamic_state3_color_write_mask
+                == vk::TRUE),
+        memory_priority: features.memory_priority.memory_priority == vk::TRUE,
         provoking_vertex_last: features.provoking_vertex.provoking_vertex_last == vk::TRUE,
         raster_order: (features.raster_order).rasterization_order_color_attachment_access
             == vk::TRUE,

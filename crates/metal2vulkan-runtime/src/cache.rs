@@ -123,11 +123,16 @@ pub(crate) const PARTS_KEPT: usize = 32;
 /// cache thread looks at the cache: 20 ms, in nanoseconds of [`host_time`].
 const QUIET_NANOS: u64 = 20_000_000;
 
-/// How long no creation has ended when the cache thread looks for a late write, in nanoseconds.
-const LATE_NANOS: u64 = 10_000_000_000;
+/// How long no creation has ended when the cache thread looks for a late write, in nanoseconds
+/// (2 seconds, down from 10 s so newly compiled pipelines persist quickly between bursts).
+const LATE_NANOS: u64 = 2_000_000_000;
 
-/// The compile time the open part's file lacks that is worth a late write, in nanoseconds.
-pub(crate) const LATE_COMPILED: u64 = 1_000_000_000;
+/// The compile time the open part's file lacks that is worth a late write, in nanoseconds (250 ms).
+pub(crate) const LATE_COMPILED: u64 = 250_000_000;
+
+/// Additional growth in the open pipeline cache part (2 MiB) that triggers a quiet-period flush
+/// even before the part's size doubles, reducing cache loss on abrupt shutdowns.
+const GROWTH_FLUSH_BYTES: u64 = 2 << 20;
 
 /// The age past which a part's or a stage entry's temporary file ([`write_whole`]) is a write's
 /// that ended before its rename, its process killed or crashed, and the prune of its directory
@@ -149,6 +154,158 @@ const PART_MAGIC: &[u8; 8] = b"m2vpart1";
 const PARTS: &str = "pipelines";
 /// The start of the name of the file that lists a device's parts by last use ([`recent_text`]).
 const RECENT: &str = "recent";
+/// Advisory sidecar storing recently observed non-`main` compute [`ObservedShape`]s per kernel
+/// hash so background `ComputePipelineState::finish_pipeline()` can pre-warm them before the
+/// encoding thread hits a `FirstUse::Variant` stall.
+const OBSERVED_VARIANTS: &str = "observed-variants-v1.bin";
+const OBSERVED_MAGIC: &[u8; 8] = b"m2vobs01";
+/// Maximum threadgroup-memory argument count stored inline in an [`ObservedShape`].
+pub(crate) const MAX_OBSERVED_LENGTHS: usize = 8;
+/// Maximum distinct observed non-`main` dispatch shapes remembered per compute kernel hash.
+pub(crate) const MAX_OBSERVED_PER_KERNEL: usize = 2;
+/// Maximum compute kernel hashes retained in the advisory sidecar (`<= 256 KiB` on disk).
+const MAX_OBSERVED_KERNELS: usize = 2048;
+
+/// An observed non-`main` compute dispatch shape (module, workgroup size, imageblock size, and
+/// threadgroup-memory argument lengths) persisted across runs to pre-warm compute variants off
+/// the encoding thread.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct ObservedShape {
+    pub(crate) module: u8,
+    pub(crate) local: [u32; 3],
+    pub(crate) imageblock: [u32; 2],
+    pub(crate) lengths_len: u8,
+    pub(crate) lengths: [u32; MAX_OBSERVED_LENGTHS],
+}
+
+#[derive(Default)]
+struct ObservedVariants {
+    entries: HashMap<u64, Vec<ObservedShape>>,
+    dirty: bool,
+}
+
+impl ObservedVariants {
+    fn load(dir: &Path) -> Self {
+        let mut out = Self::default();
+        let Ok(bytes) = fs::read(dir.join(OBSERVED_VARIANTS)) else {
+            return out;
+        };
+        if bytes.len() < 24 {
+            return out;
+        }
+        let body_len = bytes.len() - 8;
+        let Some(body) = bytes.get(..body_len) else {
+            return out;
+        };
+        let Some(tail) = bytes.get(body_len..).and_then(|s| <[u8; 8]>::try_from(s).ok()) else {
+            return out;
+        };
+        if u64::from_le_bytes(tail) != checksum(body) {
+            return out;
+        }
+        if body.get(..8) != Some(OBSERVED_MAGIC.as_slice()) {
+            return out;
+        }
+        let ver = body
+            .get(8..12)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map(u32::from_le_bytes);
+        if ver != Some(SEMANTICS_VERSION) {
+            return out;
+        }
+        let Some(count) = body
+            .get(12..16)
+            .and_then(|s| <[u8; 4]>::try_from(s).ok())
+            .map(u32::from_le_bytes)
+        else {
+            return out;
+        };
+        const REC: usize = 64;
+        if 16usize.saturating_add((count as usize).saturating_mul(REC)) != body.len() {
+            return out;
+        }
+        let read_u32 = |rec: &[u8], at: usize| -> Option<u32> {
+            rec.get(at..at + 4)
+                .and_then(|s| <[u8; 4]>::try_from(s).ok())
+                .map(u32::from_le_bytes)
+        };
+        for i in 0..(count as usize) {
+            let start = 16 + i * REC;
+            let Some(rec) = body.get(start..start + REC) else {
+                break;
+            };
+            let Some(kernel_hash) = rec
+                .get(0..8)
+                .and_then(|s| <[u8; 8]>::try_from(s).ok())
+                .map(u64::from_le_bytes)
+            else {
+                continue;
+            };
+            let module = rec.get(8).copied().unwrap_or(u8::MAX);
+            let lengths_len = rec.get(9).copied().unwrap_or(u8::MAX);
+            if usize::from(lengths_len) > MAX_OBSERVED_LENGTHS {
+                continue;
+            }
+            let (Some(lx), Some(ly), Some(lz), Some(ix), Some(iy)) = (
+                read_u32(rec, 12),
+                read_u32(rec, 16),
+                read_u32(rec, 20),
+                read_u32(rec, 24),
+                read_u32(rec, 28),
+            ) else {
+                continue;
+            };
+            let mut lengths = [0u32; MAX_OBSERVED_LENGTHS];
+            for (k, slot) in lengths.iter_mut().enumerate() {
+                *slot = read_u32(rec, 32 + k * 4).unwrap_or(0);
+            }
+            let shape = ObservedShape {
+                module,
+                local: [lx, ly, lz],
+                imageblock: [ix, iy],
+                lengths_len,
+                lengths,
+            };
+            if out.entries.len() >= MAX_OBSERVED_KERNELS && !out.entries.contains_key(&kernel_hash)
+            {
+                break;
+            }
+            let list = out.entries.entry(kernel_hash).or_default();
+            if list.len() < MAX_OBSERVED_PER_KERNEL && !list.contains(&shape) {
+                list.push(shape);
+            }
+        }
+        out
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let count: usize = self.entries.values().map(Vec::len).sum();
+        let mut buf = Vec::with_capacity(16 + count * 64 + 8);
+        buf.extend_from_slice(OBSERVED_MAGIC);
+        buf.extend_from_slice(&SEMANTICS_VERSION.to_le_bytes());
+        buf.extend_from_slice(&(count as u32).to_le_bytes());
+        for (&kernel_hash, shapes) in &self.entries {
+            for shape in shapes {
+                buf.extend_from_slice(&kernel_hash.to_le_bytes());
+                buf.push(shape.module);
+                buf.push(shape.lengths_len);
+                buf.extend_from_slice(&[0u8; 2]);
+                for axis in shape.local {
+                    buf.extend_from_slice(&axis.to_le_bytes());
+                }
+                for dim in shape.imageblock {
+                    buf.extend_from_slice(&dim.to_le_bytes());
+                }
+                for len in shape.lengths {
+                    buf.extend_from_slice(&len.to_le_bytes());
+                }
+            }
+        }
+        let sum = checksum(&buf);
+        buf.extend_from_slice(&sum.to_le_bytes());
+        buf
+    }
+}
 /// The most devices whose parts a cache directory keeps: four kinds of device or driver versions.
 pub(crate) const DEVICES_KEPT: usize = 4;
 /// The most bytes of lowerings waiting for the cache thread to write them: about the 9.16 MB a long
@@ -1426,6 +1583,11 @@ impl Key {
         last.iter().fold(key, |key, &word| key.and(u64::from(word)))
     }
 
+    /// Raw 64-bit hash value of this key.
+    pub(crate) fn raw(self) -> u64 {
+        self.hash
+    }
+
     /// Of this and `value`.
     pub(crate) fn and(self, value: u64) -> Key {
         let hash = (self.hash ^ value)
@@ -1565,6 +1727,8 @@ pub(crate) struct Caches {
     given_up: AtomicBool,
     /// The stage entries makes used, for the cache thread to mark (`crate::stage`).
     pub(crate) stages_used: stage::Used,
+    /// Advisory non-`main` compute dispatch shapes remembered per kernel hash for pre-warming.
+    observed_variants: Mutex<ObservedVariants>,
     /// Whether the cache thread's writes wait, for a test.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     writes_stalled: AtomicBool,
@@ -2179,6 +2343,9 @@ impl Caches {
             pending: Mutex::new(Pending::new(PENDING_BYTES)),
             given_up: AtomicBool::new(false),
             stages_used: stage::Used::default(),
+            observed_variants: Mutex::new(
+                dir.map(ObservedVariants::load).unwrap_or_default(),
+            ),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             writes_stalled: AtomicBool::new(false),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2541,14 +2708,16 @@ impl Caches {
         pipelines.seeding = self.dir.is_some() && header.is_some();
         drop(pipelines);
         self.made.notify_all();
-        if let Some(store) = &self.store {
-            store.list();
-        }
+        // Seed the pipeline cache parts BEFORE scanning the translation store's directories so
+        // early boot pipeline creations hit the persistent `VkPipelineCache` immediately instead
+        // of compiling into an empty throwaway cache while thousands of translation filenames are
+        // enumerated on disk.
         if let (Some(dir), Some(header)) = (&self.dir, header) {
             // SAFETY: the caller's contract, and the header is the driver's.
             unsafe { self.take_up(core, dir, &header) };
         }
         if let Some(store) = &self.store {
+            store.list();
             store.begin_ahead();
         }
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2760,6 +2929,7 @@ impl Caches {
         if looked.filled {
             self.write_recent(counters);
         }
+        self.write_observed_variants(counters);
         // SAFETY: the caller's contract.
         unsafe { self.reap(device) };
         // Counted once the look's effects are in place, so a test that waits for it sees them.
@@ -2794,7 +2964,10 @@ impl Caches {
             size > pipelines.empty && size >= part_bytes || pipelines.keys.len() >= PART_KEYS;
         // SAFETY: no data.
         let fresh = full.then(|| unsafe { make_cache(device, &[]) }).flatten();
-        let grown = size > written && (late || size >= written.saturating_mul(2));
+        let grown = size > written
+            && (late
+                || size >= written.saturating_mul(2)
+                || size >= written.saturating_add(GROWTH_FLUSH_BYTES));
         if fresh.is_none() && !grown {
             return Looked::default();
         }
@@ -2953,6 +3126,63 @@ impl Caches {
         }
     }
 
+    /// Records an observed non-`main` compute dispatch shape for `kernel_hash` (capped at
+    /// [`MAX_OBSERVED_PER_KERNEL`] shapes per kernel and [`MAX_OBSERVED_KERNELS`] kernels total).
+    pub(crate) fn record_observed_variant(&self, kernel_hash: u64, shape: ObservedShape) {
+        if kernel_hash == 0 {
+            return;
+        }
+        let mut obs = lock(&self.observed_variants);
+        if obs.entries.len() >= MAX_OBSERVED_KERNELS && !obs.entries.contains_key(&kernel_hash) {
+            return;
+        }
+        let list = obs.entries.entry(kernel_hash).or_default();
+        if list.contains(&shape) {
+            return;
+        }
+        if list.len() >= MAX_OBSERVED_PER_KERNEL {
+            list.remove(0);
+        }
+        list.push(shape);
+        obs.dirty = true;
+    }
+
+    /// Returns the advisory observed non-`main` compute dispatch shapes remembered for
+    /// `kernel_hash`.
+    pub(crate) fn observed_variants(&self, kernel_hash: u64) -> Vec<ObservedShape> {
+        if kernel_hash == 0 {
+            return Vec::new();
+        }
+        lock(&self.observed_variants)
+            .entries
+            .get(&kernel_hash)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Persists advisory observed compute dispatch shapes when dirty and the cache directory is
+    /// writable.
+    fn write_observed_variants(&self, counters: &Counters) {
+        let Some(dir) = &self.dir else {
+            return;
+        };
+        if !self.store.as_ref().is_some_and(|s| s.writable()) {
+            return;
+        }
+        let bytes = {
+            let mut obs = lock(&self.observed_variants);
+            if !obs.dirty {
+                return;
+            }
+            obs.dirty = false;
+            obs.encode()
+        };
+        match write_whole(&dir.join(OBSERVED_VARIANTS), &[&bytes]) {
+            Ok(()) => counters.count_by(Metric::CacheBytesWritten, bytes.len() as u64),
+            Err(_) => lock(&self.observed_variants).dirty = true,
+        }
+    }
+
     /// Whether the store holds dead generations the cache thread is to remove.
     pub(crate) fn is_removing(&self) -> bool {
         self.store.as_ref().is_some_and(|store| store.is_removing())
@@ -3010,6 +3240,7 @@ impl Caches {
             self.write(write, counters);
         }
         self.write_recent(counters);
+        self.write_observed_variants(counters);
     }
 
     /// The write of the open part, where its size changed since the last one; none where `past`
@@ -3054,6 +3285,7 @@ impl Caches {
                 self.write(write, counters);
             }
             self.write_recent(counters);
+            self.write_observed_variants(counters);
         }
         let mut pipelines = lock(&self.pipelines);
         let read = |part: Arc<Part>| part.cache.get().cloned().flatten();

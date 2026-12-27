@@ -2444,6 +2444,7 @@ pub(crate) unsafe fn record_ycbcr_rendering(
     // static.
     let (bind, first) = building.bind_graphics(pipeline, (false, false));
     building.dynamic().line_width = None;
+    building.dynamic().forget_color_blend();
     // SAFETY: the caller's contract; the pipeline is of the device's layout (set 2's where it
     // reads set 2, which agrees with it up to set 1), its viewport and scissor dynamic.
     unsafe {
@@ -6712,6 +6713,12 @@ impl RenderCommandEncoder {
                     record_line_width(core, building, command, self.line_width);
                 }
             }
+            if let Some(state) = &self.pipeline {
+                state
+                    .inner
+                    .compiled
+                    .record_dynamic_blend(command, building.dynamic());
+            }
             // The attachment feedback loop's enable, where the device has the loop: the colour
             // aspect for a draw that reads an attachment through it, none for any other, recorded
             // before the command buffer's first draw and after that where it changes.
@@ -7199,6 +7206,10 @@ impl RenderCommandEncoder {
                     record_line_width(core, building, command, self.line_width);
                 }
             }
+        }
+        // SAFETY: command buffer is inside the pass's rendering and `compiled`'s pipeline is bound.
+        unsafe {
+            compiled.record_dynamic_blend(command, building.dynamic());
         }
         Ok(())
     }

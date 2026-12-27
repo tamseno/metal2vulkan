@@ -361,10 +361,12 @@ const	metal2vulkan-runtime::floor::BORDER_SWIZZLE_EXTENSIONS	pub const BORDER_SW
 const	metal2vulkan-runtime::floor::BUFFER_USAGE	pub const BUFFER_USAGE: vk::BufferUsageFlags
 const	metal2vulkan-runtime::floor::DEPTH_CLIP_CONTROL_EXTENSIONS	pub const DEPTH_CLIP_CONTROL_EXTENSIONS: &[&CStr]
 const	metal2vulkan-runtime::floor::DEVICE_EXTENSIONS	pub const DEVICE_EXTENSIONS: &[&CStr]
+const	metal2vulkan-runtime::floor::DYNAMIC_COLOR_BLEND_EXTENSIONS	pub const DYNAMIC_COLOR_BLEND_EXTENSIONS: &[&CStr]
 const	metal2vulkan-runtime::floor::INDIRECT_COMMANDS	pub const INDIRECT_COMMANDS: &[&CStr]
 const	metal2vulkan-runtime::floor::INSTANCE_EXTENSIONS	pub const INSTANCE_EXTENSIONS: &[&CStr]
 const	metal2vulkan-runtime::floor::LIST_RESTART_EXTENSIONS	pub const LIST_RESTART_EXTENSIONS: &[&CStr]
 const	metal2vulkan-runtime::floor::MAINTENANCE8	pub const MAINTENANCE8: &CStr
+const	metal2vulkan-runtime::floor::MEMORY_PRIORITY_EXTENSIONS	pub const MEMORY_PRIORITY_EXTENSIONS: &[&CStr]
 const	metal2vulkan-runtime::floor::MESH_EXTENSIONS	pub const MESH_EXTENSIONS: &[&CStr]
 const	metal2vulkan-runtime::floor::OPTIONAL_EXTENSIONS	pub const OPTIONAL_EXTENSIONS: &[&CStr]
 const	metal2vulkan-runtime::floor::OPTIONAL_INSTANCE_EXTENSIONS	pub const OPTIONAL_INSTANCE_EXTENSIONS: &[&CStr]
@@ -437,10 +439,12 @@ const-value	metal2vulkan-runtime::floor::BORDER_SWIZZLE_EXTENSIONS	&[ash::ext::c
 const-value	metal2vulkan-runtime::floor::BUFFER_USAGE	vk::BufferUsageFlags::from_raw(vk::BufferUsageFlags::TRANSFER_SRC.as_raw() | vk::BufferUsageFlags::TRANSFER_DST.as_raw() | vk::BufferUsageFlags::UNIFORM_TEXEL_BUFFER.as_raw() | vk::BufferUsageFlags::STORAGE_TEXEL_BUFFER.as_raw() | vk::BufferUsageFlags::UNIFORM_BUFFER.as_raw() | vk::BufferUsageFlags::STORAGE_BUFFER.as_raw() | vk::BufferUsageFlags::INDEX_BUFFER.as_raw() | vk::BufferUsageFlags::VERTEX_BUFFER.as_raw() | vk::BufferUsageFlags::INDIRECT_BUFFER.as_raw() | vk::BufferUsageFlags::SHADER_DEVICE_ADDRESS.as_raw())
 const-value	metal2vulkan-runtime::floor::DEPTH_CLIP_CONTROL_EXTENSIONS	&[ash::ext::depth_clip_control::NAME]
 const-value	metal2vulkan-runtime::floor::DEVICE_EXTENSIONS	&[ash::khr::swapchain::NAME, ash::ext::robustness2::NAME, ash::ext::line_rasterization::NAME]
+const-value	metal2vulkan-runtime::floor::DYNAMIC_COLOR_BLEND_EXTENSIONS	&[ash::ext::extended_dynamic_state3::NAME]
 const-value	metal2vulkan-runtime::floor::INDIRECT_COMMANDS	&[crate::dgc::NAME]
 const-value	metal2vulkan-runtime::floor::INSTANCE_EXTENSIONS	&[ash::khr::surface::NAME]
 const-value	metal2vulkan-runtime::floor::LIST_RESTART_EXTENSIONS	&[ash::ext::primitive_topology_list_restart::NAME]
 const-value	metal2vulkan-runtime::floor::MAINTENANCE8	c"VK_KHR_maintenance8"
+const-value	metal2vulkan-runtime::floor::MEMORY_PRIORITY_EXTENSIONS	&[vk::EXT_MEMORY_PRIORITY_NAME]
 const-value	metal2vulkan-runtime::floor::MESH_EXTENSIONS	&[ash::ext::mesh_shader::NAME]
 const-value	metal2vulkan-runtime::floor::OPTIONAL_EXTENSIONS	&[ash::khr::shader_maximal_reconvergence::NAME, ash::khr::shader_subgroup_uniform_control_flow::NAME, ash::khr::shader_quad_control::NAME, ash::ext::fragment_shader_interlock::NAME, ash::ext::shader_stencil_export::NAME, ash::ext::post_depth_coverage::NAME, ash::khr::portability_subset::NAME, ash::khr::vertex_attribute_divisor::NAME, ash::ext::vertex_attribute_divisor::NAME, ash::ext::external_memory_host::NAME, ash::khr::external_memory_fd::NAME, ash::ext::external_memory_dma_buf::NAME, ash::khr::external_memory_win32::NAME, ash::ext::queue_family_foreign::NAME, ash::ext::image_drm_format_modifier::NAME, ash::nv::linear_color_attachment::NAME, ash::ext::device_fault::NAME, ash::ext::pipeline_robustness::NAME, ash::khr::maintenance5::NAME, MAINTENANCE8, ash::ext::extended_dynamic_state::NAME, ash::ext::sample_locations::NAME]
 const-value	metal2vulkan-runtime::floor::OPTIONAL_INSTANCE_EXTENSIONS	&[ash::khr::portability_enumeration::NAME]
@@ -1750,6 +1754,7 @@ field	metal2vulkan-runtime::floor::Capabilities.constant_views	pub constant_view
 field	metal2vulkan-runtime::floor::Capabilities.depth_clip_control	pub depth_clip_control: bool
 field	metal2vulkan-runtime::floor::Capabilities.driver_bugs	pub driver_bugs: Vec<DriverBug>
 field	metal2vulkan-runtime::floor::Capabilities.dual_source_blend	pub dual_source_blend: bool
+field	metal2vulkan-runtime::floor::Capabilities.dynamic_color_blend	pub dynamic_color_blend: bool
 field	metal2vulkan-runtime::floor::Capabilities.extensions	pub extensions: Vec<&'static CStr>
 field	metal2vulkan-runtime::floor::Capabilities.features	pub features: Features
 field	metal2vulkan-runtime::floor::Capabilities.feedback_loop	pub feedback_loop: bool
@@ -1759,6 +1764,7 @@ field	metal2vulkan-runtime::floor::Capabilities.in_place_colors	pub in_place_col
 field	metal2vulkan-runtime::floor::Capabilities.indirect_commands	pub indirect_commands: Option<IndirectCommandForm>
 field	metal2vulkan-runtime::floor::Capabilities.maximal_reconvergence	pub maximal_reconvergence: bool
 field	metal2vulkan-runtime::floor::Capabilities.memory	pub memory: vk::PhysicalDeviceMemoryProperties
+field	metal2vulkan-runtime::floor::Capabilities.memory_priority	pub memory_priority: bool
 field	metal2vulkan-runtime::floor::Capabilities.pipeline_libraries	pub pipeline_libraries: bool
 field	metal2vulkan-runtime::floor::Capabilities.primitive_restart_in_lists	pub primitive_restart_in_lists: bool
 field	metal2vulkan-runtime::floor::Capabilities.primitive_restart_index	pub primitive_restart_index: bool
@@ -1780,6 +1786,7 @@ field	metal2vulkan-runtime::floor::Features.core	pub core: vk::PhysicalDeviceFea
 field	metal2vulkan-runtime::floor::Features.depth_clip_control	pub depth_clip_control: vk::PhysicalDeviceDepthClipControlFeaturesEXT<'static>
 field	metal2vulkan-runtime::floor::Features.divisor	pub divisor: vk::PhysicalDeviceVertexAttributeDivisorFeaturesKHR<'static>
 field	metal2vulkan-runtime::floor::Features.extended_dynamic_state	pub extended_dynamic_state: vk::PhysicalDeviceExtendedDynamicStateFeaturesEXT<'static>
+field	metal2vulkan-runtime::floor::Features.extended_dynamic_state3	pub extended_dynamic_state3: vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT<'static>
 field	metal2vulkan-runtime::floor::Features.fault	pub fault: vk::PhysicalDeviceFaultFeaturesEXT<'static>
 field	metal2vulkan-runtime::floor::Features.feedback_loop	pub feedback_loop: vk::PhysicalDeviceAttachmentFeedbackLoopLayoutFeaturesEXT<'static>
 field	metal2vulkan-runtime::floor::Features.feedback_loop_dynamic	pub feedback_loop_dynamic: vk::PhysicalDeviceAttachmentFeedbackLoopDynamicStateFeaturesEXT<'static>
@@ -1793,6 +1800,7 @@ field	metal2vulkan-runtime::floor::Features.local_read	pub local_read: vk::Physi
 field	metal2vulkan-runtime::floor::Features.maintenance5	pub maintenance5: vk::PhysicalDeviceMaintenance5FeaturesKHR<'static>
 field	metal2vulkan-runtime::floor::Features.maintenance8	pub maintenance8: Maintenance8Features
 field	metal2vulkan-runtime::floor::Features.maximal_reconvergence	pub maximal_reconvergence: vk::PhysicalDeviceShaderMaximalReconvergenceFeaturesKHR<'static>
+field	metal2vulkan-runtime::floor::Features.memory_priority	pub memory_priority: vk::PhysicalDeviceMemoryPriorityFeaturesEXT<'static>
 field	metal2vulkan-runtime::floor::Features.mesh	pub mesh: vk::PhysicalDeviceMeshShaderFeaturesEXT<'static>
 field	metal2vulkan-runtime::floor::Features.pipeline_robustness	pub pipeline_robustness: vk::PhysicalDevicePipelineRobustnessFeaturesEXT<'static>
 field	metal2vulkan-runtime::floor::Features.portability	pub portability: vk::PhysicalDevicePortabilitySubsetFeaturesKHR<'static>
@@ -6439,6 +6447,7 @@ method	metal2vulkan-runtime::Device::replay_indirect_command_zeros	pub fn replay
 method	metal2vulkan-runtime::Device::report_loss	pub fn report_loss(&self, loss: DeviceLoss)
 method	metal2vulkan-runtime::Device::restore_managed_buffer	pub fn restore_managed_buffer(&self, bytes: (BlockId, u64), copy: Option<(BlockId, u64)>, length: u64, written: bool) -> Result<Buffer, Error>
 method	metal2vulkan-runtime::Device::settle_managed_copies	pub fn settle_managed_copies(&self) -> Result<(), Error>
+method	metal2vulkan-runtime::Device::stage_entries	pub fn stage_entries(&self) -> &metal2vulkan::pipeline::StageEntries
 method	metal2vulkan-runtime::Device::supports_function_pointers	pub fn supports_function_pointers(&self) -> bool
 method	metal2vulkan-runtime::Device::supports_function_pointers_from_render	pub fn supports_function_pointers_from_render(&self) -> bool
 method	metal2vulkan-runtime::Device::supports_open_gl_depth_mode	pub fn supports_open_gl_depth_mode(&self) -> bool
