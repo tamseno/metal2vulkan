@@ -757,6 +757,14 @@ pub(crate) struct Gpu {
     /// A command of it may write through something other than its bound slots
     /// ([`CommandBuffer::writes_unbound`]), so any Managed buffer's device copy (`crate::agreed`).
     pub(crate) writes_unbound: bool,
+    /// A command of it may read through something other than its bound slots
+    /// ([`Building::note_reads_unbound`]), so any set-1 indexed texture could be read without an
+    /// explicit encoder bind.
+    pub(crate) reads_unbound: bool,
+    /// Fresh plain `Image` pointers touched by this command buffer, paired with whether the FIRST
+    /// touch in this command buffer overwrites 100% of that single-subresource image before any
+    /// read (`true`), allowing the submit thread to skip the redundant initial GPU zero-clear.
+    pub(crate) unhomed_uses: Vec<(usize, bool)>,
 }
 
 /// What a retired command buffer gives back to its device once its handlers returned.
@@ -820,9 +828,12 @@ impl Gpu {
             unbound,
             late,
             writes_unbound,
+            reads_unbound,
+            unhomed_uses,
         } = self;
         empty(segments, SEGMENTS_KEPT);
         empty(managed_imaged, KEPT_BOUND);
+        empty(unhomed_uses, KEPT_BOUND);
         empty(images, KEPT_BOUND);
         fences.clear();
         empty(executed, EXECUTIONS_KEPT);
@@ -833,6 +844,7 @@ impl Gpu {
         *unbound = false;
         *late = None;
         *writes_unbound = false;
+        *reads_unbound = false;
         Used {
             recorder: recorder.take(),
             ring: std::mem::take(ring),
@@ -4088,6 +4100,7 @@ impl Building {
     /// A command recorded may read through something other than its bound slots.
     pub(crate) fn note_reads_unbound(&mut self) {
         self.reads_unbound = true;
+        self.gpu.reads_unbound = true;
     }
 
     /// A command recorded may write through something other than its bound slots.
@@ -4210,6 +4223,16 @@ impl Building {
         // only once the command buffer retired.
         let (lent, first) = unsafe { self.gpu.kept.textures.keep_first(texture) };
         if first {
+            // Track fresh plain images not yet homed so the submit thread knows which ones this
+            // command buffer reads (cannot skip zeroing) vs overwrites whole first.
+            if let Some(image) = texture.image_of() {
+                if image.is_fresh_plain() {
+                    let key = Arc::as_ptr(image) as usize;
+                    if !self.gpu.unhomed_uses.iter().any(|&(k, _)| k == key) {
+                        self.gpu.unhomed_uses.push((key, false));
+                    }
+                }
+            }
             // A tiled texture takes a fill it owes ahead of every command since the last event wait,
             // as the submit thread stages the segment that wait opened, where no submission took it
             // first (`crate::tiled`).
@@ -4289,6 +4312,39 @@ impl Building {
         self.uses_managed(texture, false);
         if let Some(plane) = texture.object().plane_texture() {
             self.uses_managed(plane, false);
+        }
+    }
+
+    /// Marks `texture`'s image as fully overwritten by the first command touching it in this
+    /// command buffer (e.g. a full-extent `LoadAction::Clear` or full-subresource blit), allowing
+    /// the submit thread to skip the initial GPU zero-clear if no earlier command could read it.
+    pub(crate) fn note_full_overwrite(&mut self, texture: &impl TextureObject) {
+        if self.reads_unbound {
+            return;
+        }
+        let Some(image) = texture.object().image_of() else {
+            return;
+        };
+        if !image.is_fresh_plain() || !image.is_single_subresource() {
+            return;
+        }
+        let key = Arc::as_ptr(image) as usize;
+        if !self.gpu.unhomed_uses.iter().any(|&(k, _)| k == key) {
+            self.gpu.unhomed_uses.push((key, true));
+        }
+    }
+
+    /// Snapshot length of `unhomed_uses` before an operation that may fail after marking full
+    /// overwrites; paired with [`cancel_full_overwrites`](Self::cancel_full_overwrites).
+    pub(crate) fn unhomed_mark(&self) -> usize {
+        self.gpu.unhomed_uses.len()
+    }
+
+    /// Reverts any full-overwrite marks added since `mark` to conservative non-overwrite (`false`)
+    /// when the operation that added them returned an error and did not record.
+    pub(crate) fn cancel_full_overwrites(&mut self, mark: usize) {
+        for (_, overwrite) in &mut self.gpu.unhomed_uses[mark..] {
+            *overwrite = false;
         }
     }
 

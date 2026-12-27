@@ -312,6 +312,11 @@ pub(crate) struct Core {
     /// attachment feedback loop (`floor::Capabilities::feedback_loop`): each draw sets the loop's
     /// enable through it where it changes (`crate::command::Building::loop_needed`).
     pub(crate) loop_enable: Option<ash::ext::attachment_feedback_loop_dynamic_state::Device>,
+    /// `VK_EXT_extended_dynamic_state3`'s commands, where device creation enabled the three
+    /// dynamic color-blend features (`floor::Capabilities::dynamic_color_blend`): each draw sets
+    /// color-blend enable, equation and write mask dynamically when they change
+    /// (`crate::render::RenderCompiled::record_dynamic_blend`).
+    pub(crate) eds3: Option<ash::ext::extended_dynamic_state3::Device>,
     /// Without the loop, every pass renders through a render pass object (`crate::render_pass`):
     /// the render pass objects the device keeps.
     pub(crate) render_passes: crate::render_pass::RenderPasses,
@@ -484,6 +489,13 @@ pub(crate) struct Core {
     /// specialized once for the device rather than once a state. Bounded by the translator: the
     /// least recently used go ([`StageEntries`](metal2vulkan::pipeline::StageEntries)).
     pub(crate) entries: metal2vulkan::pipeline::StageEntries,
+    /// Device-wide pool of specialized `VkShaderModule`s, shared across render and compute states
+    /// and destroyed in [`Core::drop`] after every pipeline has been freed.
+    pub(crate) shader_modules: crate::render::ShaderModulePool,
+    /// Device-wide pool of 2-part `VK_EXT_graphics_pipeline_library` libraries (`Front` and
+    /// `Back`), shared across all render states and destroyed in [`Core::drop`] after
+    /// [`reaper`](Self::reaper) has freed every linked `VkPipeline`.
+    pub(crate) graphics_libraries: crate::render::GraphicsLibraryPool,
     /// Quiesced or torn down: calls that need a thread are refused.
     closed: AtomicBool,
     /// [`RUNNING`], [`HALTING`], or the answer of the stop that ran.
@@ -943,6 +955,8 @@ impl Device {
         let loop_enable = (capabilities.feedback_loop).then(|| {
             ash::ext::attachment_feedback_loop_dynamic_state::Device::new(vk_instance, &device)
         });
+        let eds3 = (capabilities.dynamic_color_blend)
+            .then(|| ash::ext::extended_dynamic_state3::Device::new(vk_instance, &device));
         let sample_locations = (capabilities.extensions)
             .contains(&ash::ext::sample_locations::NAME)
             .then(|| {
@@ -1027,6 +1041,22 @@ impl Device {
             independent_none: vulkan12.independent_resolve_none == vk::TRUE,
             independent: vulkan12.independent_resolve == vk::TRUE,
         };
+        let heaps = &capabilities.memory.memory_heaps
+            [..capabilities.memory.memory_heap_count as usize];
+        let device_local_bytes: u64 = heaps
+            .iter()
+            .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .fold(0u64, |sum, h| sum.saturating_add(h.size));
+        let non_device_local_bytes: u64 = heaps
+            .iter()
+            .filter(|h| !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+            .fold(0u64, |sum, h| sum.saturating_add(h.size));
+        let estimated_host_ram = estimate_host_memory_bytes(
+            device_local_bytes,
+            non_device_local_bytes,
+            unified_memory,
+        );
+        let pool_cap = crate::render::pool_capacity_from_vram(device_local_bytes);
         let device_local =
             memory::types_where(capabilities.memory.memory_types_as_slice(), |kind| {
                 (kind.property_flags).contains(vk::MemoryPropertyFlags::DEVICE_LOCAL)
@@ -1075,6 +1105,7 @@ impl Device {
             ticks,
             calibrated,
             loop_enable,
+            eds3,
             render_passes,
             capture_replay: match capabilities.buffer_device_address_capture_replay {
                 true => Ok(()),
@@ -1148,7 +1179,9 @@ impl Device {
             unloaded: crate::stage::Unloaded::default(),
             kernels: KernelMap::new(),
             own: crate::own::OwnKernels::default(),
-            entries: metal2vulkan::pipeline::StageEntries::new(),
+            entries: metal2vulkan::pipeline::StageEntries::for_memory(estimated_host_ram),
+            shader_modules: crate::render::ShaderModulePool::with_capacity(pool_cap),
+            graphics_libraries: crate::render::GraphicsLibraryPool::with_capacity(pool_cap),
             closed: AtomicBool::new(false),
             halt: AtomicU8::new(RUNNING),
             _live: live,
@@ -1180,6 +1213,14 @@ impl Device {
         let host = counted("m2v-host", Role::Host, complete::run_standby)?;
         lock(&device.shared.threads).host = Some(host);
         Ok(device)
+    }
+
+    /// No Metal counterpart: the device's shared `metal2vulkan::pipeline::StageEntries` cache of
+    /// decoded AIR modules and specialized entries, so consumers calling
+    /// `metal2vulkan::pipeline::FunctionDescriptor::needs_specialization` or other translator
+    /// queries reuse the same module decodes that pipeline creation uses.
+    pub fn stage_entries(&self) -> &metal2vulkan::pipeline::StageEntries {
+        &self.shared.core.entries
     }
 
     /// `readWriteTextureSupport`: `MTLReadWriteTextureTier2` on every device above the floor.
@@ -2719,6 +2760,14 @@ impl Drop for Core {
         // it, which may give a texture block back to the pool), and then the pools of the queues
         // still alive.
         self.reaper.drain(self);
+        // SAFETY: every linked `VkPipeline` was destroyed by `reaper.drain` above, and the device
+        // is idle with no handles left, so pooled GPL libraries and shader modules can now be
+        // destroyed safely in order.
+        unsafe {
+            self.graphics_libraries
+                .destroy(&self.device, &self.counters);
+            self.shader_modules.destroy(&self.device);
+        }
         // SAFETY: the caches are the device's, and no creation runs: every handle is gone.
         unsafe { self.caches.close(&self.device, &self.counters) };
         for region in self.work.take_regions() {
@@ -2772,5 +2821,56 @@ impl Drop for Core {
             self.counters.fall(Gauge::Blocks);
         }
         self.counters.fall_by(Gauge::RingBlocks, ring_blocks as u64);
+    }
+}
+
+/// Estimates total host physical RAM purely from Vulkan's queried `VkMemoryHeap` sizes (zero
+/// OS-specific syscalls): on unified-memory GPUs the largest heap approximates system RAM; on
+/// discrete GPUs WDDM/Linux typically expose ~50% of host RAM as the non-`DEVICE_LOCAL` heap.
+fn estimate_host_memory_bytes(
+    device_local_bytes: u64,
+    non_device_local_bytes: u64,
+    unified: bool,
+) -> Option<u64> {
+    let estimate = if unified {
+        device_local_bytes.max(non_device_local_bytes)
+    } else if non_device_local_bytes > 0 {
+        non_device_local_bytes.saturating_mul(2)
+    } else {
+        device_local_bytes
+    };
+    (estimate > 0).then_some(estimate)
+}
+
+#[cfg(test)]
+mod host_memory_estimate_tests {
+    use super::*;
+
+    #[test]
+    fn estimates_host_ram_for_discrete_and_unified_heaps() {
+        const GIB: u64 = 1 << 30;
+        // 8 GB discrete laptop (4 GB non-device-local shared heap) -> ~8 GiB.
+        assert_eq!(
+            estimate_host_memory_bytes(4 * GIB, 4 * GIB, false),
+            Some(8 * GIB)
+        );
+        // 16 GB discrete desktop (8 GB shared heap) -> ~16 GiB.
+        assert_eq!(
+            estimate_host_memory_bytes(8 * GIB, 8 * GIB, false),
+            Some(16 * GIB)
+        );
+        // 64 GB workstation (32 GB shared heap) -> ~64 GiB.
+        assert_eq!(
+            estimate_host_memory_bytes(16 * GIB, 32 * GIB, false),
+            Some(64 * GIB)
+        );
+        // 8 GB / 16 GB unified-memory iGPU -> max heap size.
+        assert_eq!(estimate_host_memory_bytes(8 * GIB, 0, true), Some(8 * GIB));
+        assert_eq!(
+            estimate_host_memory_bytes(16 * GIB, 8 * GIB, true),
+            Some(16 * GIB)
+        );
+        // Zero heaps -> None (conservative default tier).
+        assert_eq!(estimate_host_memory_bytes(0, 0, false), None);
     }
 }

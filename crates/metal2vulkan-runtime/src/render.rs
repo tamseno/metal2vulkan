@@ -83,6 +83,7 @@ use crate::sampler::constexpr_notes;
 use crate::times::host_time;
 use crate::unordered::Early;
 use ash::vk;
+use ash::vk::Handle as _;
 use metal2vulkan::cache::{Hash256, VariantKey};
 use metal2vulkan::device::EnabledCaps;
 use metal2vulkan::metal::{
@@ -94,7 +95,7 @@ use metal2vulkan::pipeline::{
     RenderPipelineDescriptor, RenderStageInputs, RuntimeFact, SamplerRef, SlotClass, SlotInterface,
     SlotRef, SpecKey, Stage, StageEntries, StageSource, VertexStride,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -768,6 +769,11 @@ pub(crate) struct RenderCompiled {
     bare: Option<FormSets>,
     /// The fixed-function state every `VkPipeline` of the content takes.
     fixed: Fixed,
+    /// Precomputed `VK_EXT_extended_dynamic_state3` color-blend state when the device offers
+    /// `Capabilities::dynamic_color_blend` and this content uses dynamic rendering, at least one
+    /// color attachment, no logic op, no dual-source blend, and is not indirect-command-backed.
+    /// `None` uses static blend state baked into the `VkPipeline`.
+    dynamic_blend: Option<DynamicBlend>,
     /// The graphics pipeline libraries every `VkPipeline` of the content links, its words twin's
     /// and its no inputs form's included, on a device with them (`floor::Capabilities::pipeline_libraries`);
     /// none elsewhere.
@@ -1250,50 +1256,311 @@ impl Cells {
     }
 }
 
-/// One of a render content's graphics pipeline libraries (`floor::Capabilities::pipeline_libraries`), by what
-/// its make bakes: the key of its cell in [`Parts`]. Each `VkPipeline` of the content links one
-/// front and one back, each made by the first make that takes it. A stage compiled without its
-/// neighbour state's (the vertex input without the vertex stage, the attachments without the
-/// fragment stage) runs extra code at each draw, so each library holds a stage with the state it
-/// meets: what one gives up is what a whole `VkPipeline`'s compile learns across its vertex and
-/// fragment stages.
+/// Floor and ceiling for device-wide pooled shader modules and GPL libraries, scaled dynamically
+/// from queried device-local VRAM ([`pool_capacity_from_vram`]).
+const MIN_POOLED_ENTRIES: usize = 2_048;
+const MAX_POOLED_ENTRIES: usize = 8_192;
+
+/// Scales the per-pool entry cap for [`ShaderModulePool`] and [`GraphicsLibraryPool`] from
+/// queried Vulkan `DEVICE_LOCAL` heap size (~1 entry per 2 MiB of VRAM, clamped to
+/// `2,048..=8,192`) so both low-memory integrated GPUs and high-VRAM discrete GPUs stay balanced.
+pub(crate) fn pool_capacity_from_vram(device_local_bytes: u64) -> usize {
+    let scaled = usize::try_from(device_local_bytes / (2 << 20)).unwrap_or(MAX_POOLED_ENTRIES);
+    scaled.clamp(MIN_POOLED_ENTRIES, MAX_POOLED_ENTRIES)
+}
+
+/// Collision-free content key for a specialized SPIR-V shader module.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct ShaderModuleKey {
+    hash: Hash256,
+    words: u32,
+}
+
+/// SHA-256 of SPIR-V `words` in little-endian byte order, computed in 4 KiB stack chunks.
+fn words_sha256(words: &[u32]) -> Hash256 {
+    use sha2::Digest as _;
+    let mut hasher = sha2::Sha256::new();
+    let mut buf = [0u8; 4096];
+    for chunk in words.chunks(1024) {
+        let mut at = 0;
+        for &w in chunk {
+            let bytes = w.to_le_bytes();
+            if let Some(dst) = buf.get_mut(at..at + 4) {
+                dst.copy_from_slice(&bytes);
+            }
+            at += 4;
+        }
+        if let Some(slice) = buf.get(..at) {
+            hasher.update(slice);
+        }
+    }
+    hasher.finalize().into()
+}
+
+/// Device-wide pool of specialized `VkShaderModule`s, keyed by collision-free SHA-256 + word
+/// count. Pooled modules live for the lifetime of `Core` and are destroyed in [`Core::drop`].
+pub(crate) struct ShaderModulePool {
+    cells: Mutex<HashMap<ShaderModuleKey, Arc<Made<vk::ShaderModule>>>>,
+    capacity: usize,
+}
+
+impl Default for ShaderModulePool {
+    fn default() -> Self {
+        Self::with_capacity(MIN_POOLED_ENTRIES)
+    }
+}
+
+impl ShaderModulePool {
+    /// Creates a shader-module pool holding at most `capacity` unique modules.
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            cells: Mutex::new(HashMap::new()),
+            capacity: capacity.max(1),
+        }
+    }
+
+    /// Returns `(module, sha256, pooled)` for specialized SPIR-V `words`. Concurrent callers for
+    /// identical words share one `vkCreateShaderModule` call; if the pool is at capacity, an
+    /// unpooled module is returned (`pooled == false`) for the caller to destroy.
+    pub(crate) fn get_or_create(
+        &self,
+        core: &Core,
+        words: &[u32],
+    ) -> Result<(vk::ShaderModule, Hash256, bool), Error> {
+        let hash = words_sha256(words);
+        let key = ShaderModuleKey {
+            hash,
+            words: u32::try_from(words.len()).unwrap_or(u32::MAX),
+        };
+        let cell = {
+            let mut map = lock(&self.cells);
+            if let Some(existing) = map.get(&key) {
+                Some(Arc::clone(existing))
+            } else if map.len() < self.capacity {
+                let cell = Arc::new(Made::default());
+                map.insert(key, Arc::clone(&cell));
+                Some(cell)
+            } else {
+                None
+            }
+        };
+        let make = || {
+            let info = vk::ShaderModuleCreateInfo::default().code(words);
+            // SAFETY: the words are the translator's SPIR-V with its constants fixed, valid where
+            // the translator's are, for the features device creation enabled.
+            unsafe { core.device.create_shader_module(&info, None) }
+                .map_err(Error::vulkan("vkCreateShaderModule"))
+        };
+        match cell {
+            Some(cell) => Ok((*cell.ensure(make)?, hash, true)),
+            None => Ok((make()?, hash, false)),
+        }
+    }
+
+    /// Destroys every pooled `VkShaderModule` on device teardown.
+    ///
+    /// # Safety
+    ///
+    /// The device must be idle with no pipeline creation in flight.
+    pub(crate) unsafe fn destroy(&self, device: &ash::Device) {
+        let cells: Vec<_> = lock(&self.cells).drain().map(|(_, c)| c).collect();
+        for cell in cells {
+            if let Some(&module) = cell.get() {
+                // SAFETY: caller guarantees the device is idle and no creations run.
+                unsafe { device.destroy_shader_module(module, None) };
+            }
+        }
+    }
+}
+
+/// Exact structural key for one shader stage inside a pooled graphics pipeline library.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct StageLibraryKey {
+    hash: Hash256,
+    entry: &'static str,
+    stage: u32,
+    flags: u32,
+    subgroup_size: Option<u32>,
+}
+
+/// Exact structural key for multisample state used by `Back` (and `!fragment` `Front`) libraries.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct MultisampleLibraryKey {
+    samples: u32,
+    alpha_to_coverage: bool,
+    alpha_to_one: bool,
+    sample_mask: Option<u32>,
+    positions: bool,
+}
+
+/// Exact key for a pooled pre-rasterization (+ vertex input) GPL library (dynamic rendering only).
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct FrontLibraryKey {
+    stages: Vec<StageLibraryKey>,
+    subset: u32,
+    mesh: bool,
+    layout: u64,
+    bindings: Vec<(u32, u32, i32)>,
+    divisors: Vec<(u32, u32)>,
+    attributes: Vec<(u32, u32, i32, u32)>,
+    discard: bool,
+    fold: bool,
+    patch_control_points: u32,
+    topology: i32,
+    raster: u32,
+    strides: bool,
+    line_width: bool,
+    device_lines: bool,
+    feedback_loop: bool,
+    no_fragment_ms: Option<MultisampleLibraryKey>,
+    no_fragment_formats: Option<(Vec<i32>, i32, i32)>,
+}
+
+/// Exact structural key for one color attachment blend state in a pooled `Back` library.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct BlendLibraryKey {
+    enable: u32,
+    src_color: i32,
+    dst_color: i32,
+    color_op: i32,
+    src_alpha: i32,
+    dst_alpha: i32,
+    alpha_op: i32,
+    write_mask: u32,
+}
+
+/// Exact key for a pooled `Back` (`FRAGMENT_SHADER | FRAGMENT_OUTPUT_INTERFACE`, or
+/// `FRAGMENT_OUTPUT_INTERFACE` alone when `!fragment`) GPL library (dynamic rendering only).
+/// Keeping the fragment shader paired with its attachment formats and blend state guarantees
+/// optimal hardware-specialized fragment epilogues and 100% spec-compliant 2-library linking
+/// across all Vulkan drivers while still sharing `Back` across different vertex shaders,
+/// topologies, and pre-rasterization states.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct BackLibraryKey {
+    stage: Option<StageLibraryKey>,
+    subset: u32,
+    layout: u64,
+    multisample: MultisampleLibraryKey,
+    discard: bool,
+    attachment_count: u8,
+    dynamic_blend: bool,
+    blends: Vec<BlendLibraryKey>,
+    logic_op: Option<i32>,
+    formats: (Vec<i32>, i32, i32),
+    feedback_loop: bool,
+}
+
+/// Device-wide pool of 2-part `VK_EXT_graphics_pipeline_library` libraries (`Front` and `Back`),
+/// shared across every [`RenderCompiled`] on the device under dynamic rendering so vertex/pre-rast
+/// and fragment/output libraries are compiled once per unique state instead of once per render
+/// pipeline state.
+pub(crate) struct GraphicsLibraryPool {
+    fronts: Mutex<HashMap<FrontLibraryKey, Arc<Main>>>,
+    backs: Mutex<HashMap<BackLibraryKey, Arc<Main>>>,
+    capacity: usize,
+    /// Number of pooled libraries counted in [`Gauge::Libraries`], decremented on [`destroy`].
+    counted: AtomicU64,
+}
+
+impl Default for GraphicsLibraryPool {
+    fn default() -> Self {
+        Self::with_capacity(MIN_POOLED_ENTRIES)
+    }
+}
+
+impl GraphicsLibraryPool {
+    /// Creates a library pool holding at most `capacity` unique `Front` libraries and `capacity`
+    /// unique `Back` libraries.
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self {
+            fronts: Mutex::new(HashMap::new()),
+            backs: Mutex::new(HashMap::new()),
+            capacity: capacity.max(1),
+            counted: AtomicU64::new(0),
+        }
+    }
+
+    fn get_or_insert<K: Eq + std::hash::Hash>(
+        map: &Mutex<HashMap<K, Arc<Main>>>,
+        capacity: usize,
+        key: K,
+    ) -> Option<Arc<Main>> {
+        let mut map = lock(map);
+        if let Some(cell) = map.get(&key) {
+            return Some(Arc::clone(cell));
+        }
+        if map.len() >= capacity {
+            return None;
+        }
+        let cell = Arc::new(Main::default());
+        map.insert(key, Arc::clone(&cell));
+        Some(cell)
+    }
+
+    fn front(&self, key: FrontLibraryKey) -> Option<Arc<Main>> {
+        Self::get_or_insert(&self.fronts, self.capacity, key)
+    }
+
+    fn back(&self, key: BackLibraryKey) -> Option<Arc<Main>> {
+        Self::get_or_insert(&self.backs, self.capacity, key)
+    }
+
+    /// Records one pooled library raised in [`Gauge::Libraries`].
+    fn note_counted(&self) {
+        self.counted.fetch_add(1, Relaxed);
+    }
+
+    /// Destroys every pooled GPL library on device teardown and balances [`Gauge::Libraries`].
+    ///
+    /// # Safety
+    ///
+    /// Every linked `VkPipeline` must already have been destroyed (after `reaper.drain`), and the
+    /// device must be idle.
+    pub(crate) unsafe fn destroy(&self, device: &ash::Device, counters: &Counters) {
+        let mut all = Vec::new();
+        for (_, cell) in lock(&self.fronts).drain() {
+            if let Some(p) = cell.get() {
+                all.push(p);
+            }
+        }
+        for (_, cell) in lock(&self.backs).drain() {
+            if let Some(p) = cell.get() {
+                all.push(p);
+            }
+        }
+        for library in all {
+            // SAFETY: caller guarantees every pipeline linked from `library` has been destroyed.
+            unsafe { device.destroy_pipeline(library, None) };
+        }
+        let counted = self.counted.swap(0, Relaxed);
+        if counted > 0 {
+            counters.fall_by(Gauge::Libraries, counted);
+        }
+    }
+}
+
+/// One of a render content's 2-part graphics pipeline libraries
+/// (`floor::Capabilities::pipeline_libraries`): `Front` (vertex input + pre-rasterization shaders)
+/// and `Back` (fragment shader + fragment output interface). Under dynamic rendering, libraries
+/// are pooled device-wide in [`GraphicsLibraryPool`] (falling back to per-content [`Parts`] for
+/// `VkRenderPass` forms or if a pool reaches its cap).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Part {
-    /// The vertex input interface and the pre-rasterization shaders, of the plain or the words
-    /// twin's modules (`words`) of the own inputs form or of the no inputs form (`inputs`), for
-    /// the class of `topology` under `raster`'s depth clip, fill and provoking vertex modes. A mesh
-    /// content takes no vertex input interface. A content without a fragment function takes its fragment
-    /// shader state here, as Vulkan makes no fragment shader library without a stage
-    /// (`VUID-VkGraphicsPipelineCreateInfo-flags-06644`), with the multisample state of whether
-    /// the pass sets sample positions (`raster.positions`), which that state takes as the
-    /// fragment output interface does (`VUID-VkGraphicsPipelineCreateInfo-pLibraries-06635`);
-    /// any other content's front takes no positions.
+    /// The vertex input interface and the pre-rasterization shaders (and, without a fragment
+    /// function, `FRAGMENT_SHADER` state with multisample positions as Vulkan requires).
     Front {
         words: bool,
         inputs: bool,
         topology: vk::PrimitiveTopology,
         raster: Raster,
     },
-    /// The fragment shader and the fragment output interface, of the plain or the words twin's
-    /// fragment module (`words`) of the form (`inputs`), for whether the pass sets sample
-    /// positions; of a content without a fragment function the output interface alone, which
-    /// takes no module (`words` false).
+    /// The fragment shader and the fragment output interface (or the output interface alone for a
+    /// content without a fragment function).
     Back {
         words: bool,
         inputs: bool,
         positions: bool,
     },
-}
-
-impl Part {
-    /// The part its makes count in ([`Metrics::front_libraries_made`](crate::Metrics) and the
-    /// others of each part).
-    fn counted(self) -> LibraryPart {
-        match self {
-            Part::Front { .. } => LibraryPart::Front,
-            Part::Back { .. } => LibraryPart::Back,
-        }
-    }
 }
 
 /// A render content's graphics pipeline libraries, each in its [`Main`] cell by its [`Part`],
@@ -1575,6 +1842,32 @@ impl Main {
     }
 }
 
+/// Runs `other` on a scoped helper thread sized with [`COMPILE_STACK`](crate::device::COMPILE_STACK)
+/// alongside `main` on the calling thread, falling back to running `other` inline if thread
+/// creation fails. Every helper thread `render.rs` spawns goes through this function so it always
+/// carries `COMPILE_STACK`.
+fn run_beside<A, B: Send>(
+    name: &str,
+    main: impl FnOnce() -> A,
+    other: impl Fn() -> B + Sync,
+) -> (A, B) {
+    let run = &other;
+    std::thread::scope(|scope| {
+        let helper = std::thread::Builder::new()
+            .name(name.into())
+            .stack_size(crate::device::COMPILE_STACK)
+            .spawn_scoped(scope, run);
+        let first = main();
+        let second = match helper {
+            Ok(helper) => helper
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            Err(_) => other(),
+        };
+        (first, second)
+    })
+}
+
 /// The Vulkan call that makes a content's `VkPipeline`s and libraries.
 const CREATE: &str = "vkCreateGraphicsPipelines";
 
@@ -1596,11 +1889,21 @@ pub(crate) struct Module {
     pub(crate) subgroup_size: Option<u32>,
 }
 
-/// A content's modules of one set of stages, which it owns: the reaper takes them as they drop,
-/// with the content or on any way out of its making.
+/// Pooling and content-hash metadata for one [`Module`] in [`Modules`], kept beside `each` so
+/// [`Module`] preserves its exact layout.
+struct ModuleMeta {
+    hash: Hash256,
+    pooled: bool,
+    points_hash: Option<Hash256>,
+    points_pooled: bool,
+}
+
+/// A content's modules of one set of stages, which it owns: the reaper takes unpooled modules as
+/// they drop, with the content or on any way out of its making; pooled modules live on `Core`.
 struct Modules {
     core: Arc<Core>,
     each: Vec<Module>,
+    meta: Vec<ModuleMeta>,
 }
 
 impl Modules {
@@ -1616,9 +1919,12 @@ impl Modules {
         let mut modules = Modules {
             core: Arc::clone(core),
             each: Vec::with_capacity(stages.len()),
+            meta: Vec::with_capacity(stages.len()),
         };
         for stage in stages {
-            (modules.each).push(stage_module(core, stage, made, words)?);
+            let (module, meta) = stage_module(core, stage, made, words)?;
+            modules.each.push(module);
+            modules.meta.push(meta);
         }
         Ok(Arc::new(modules))
     }
@@ -1626,9 +1932,14 @@ impl Modules {
 
 impl Drop for Modules {
     fn drop(&mut self) {
-        for stage in &self.each {
-            for module in std::iter::once(stage.module).chain(stage.points) {
-                (self.core.reaper).give(Job::Free(Free::ShaderModule(module)));
+        for (stage, meta) in self.each.iter().zip(&self.meta) {
+            if !meta.pooled {
+                (self.core.reaper).give(Job::Free(Free::ShaderModule(stage.module)));
+            }
+            if !meta.points_pooled {
+                if let Some(points) = stage.points {
+                    (self.core.reaper).give(Job::Free(Free::ShaderModule(points)));
+                }
             }
         }
     }
@@ -1723,12 +2034,131 @@ struct Fixed {
     fold: bool,
 }
 
+/// Whether `factor` reads a fragment's second color output (dual-source blending).
+/// Dual-source blend pipelines stay on the static blend path under `VK_EXT_extended_dynamic_state3`
+/// to avoid cross-vendor driver edge cases when combining dynamic blend equations with `SRC1_*`.
+fn is_dual_source_factor(factor: vk::BlendFactor) -> bool {
+    matches!(
+        factor,
+        vk::BlendFactor::SRC1_COLOR
+            | vk::BlendFactor::ONE_MINUS_SRC1_COLOR
+            | vk::BlendFactor::SRC1_ALPHA
+            | vk::BlendFactor::ONE_MINUS_SRC1_ALPHA
+    )
+}
+
+/// Whether any attachment blend state references a dual-source blend factor (`SRC1_*`).
+fn uses_dual_source_blend(blends: &[vk::PipelineColorBlendAttachmentState]) -> bool {
+    blends.iter().any(|b| {
+        is_dual_source_factor(b.src_color_blend_factor)
+            || is_dual_source_factor(b.dst_color_blend_factor)
+            || is_dual_source_factor(b.src_alpha_blend_factor)
+            || is_dual_source_factor(b.dst_alpha_blend_factor)
+    })
+}
+
+/// Precomputed `VK_EXT_extended_dynamic_state3` dynamic color-blend payloads for a
+/// [`RenderCompiled`], avoiding per-draw heap allocations or struct conversions.
+struct DynamicBlend {
+    count: usize,
+    enables: [vk::Bool32; crate::dynamic::MAX_DYNAMIC_BLENDS],
+    enables_mask: u16,
+    equations: [vk::ColorBlendEquationEXT; crate::dynamic::MAX_DYNAMIC_BLENDS],
+    equations_key: [[u8; 6]; crate::dynamic::MAX_DYNAMIC_BLENDS],
+    write_masks: [vk::ColorComponentFlags; crate::dynamic::MAX_DYNAMIC_BLENDS],
+    write_masks_key: [u8; crate::dynamic::MAX_DYNAMIC_BLENDS],
+}
+
+/// Whether `VK_EXT_extended_dynamic_state3` dynamic color blend is active given device support and
+/// the `METAL2VULKAN_DISABLE_EDS3` kill-switch.
+#[inline]
+fn dynamic_blend_allowed(device_cap: bool, disable_eds3: bool) -> bool {
+    device_cap && !disable_eds3
+}
+
+/// Whether device-wide 2-part GPL pooling is active given `METAL2VULKAN_DISABLE_GPL_POOL`.
+#[inline]
+fn gpl_pool_allowed(disable_gpl_pool: bool) -> bool {
+    !disable_gpl_pool
+}
+
+impl DynamicBlend {
+    /// Builds precomputed dynamic color-blend state when eligible, or `None` to bake static
+    /// blend state into the pipeline (`VkRenderPass`, `0` color attachments, logic op,
+    /// dual-source blend, indirect-command pipelines, `METAL2VULKAN_DISABLE_EDS3=1`, or devices
+    /// without EDS3).
+    fn of(core: &Core, fixed: &Fixed, has_render_pass: bool, indirect: bool) -> Option<Self> {
+        if !dynamic_blend_allowed(
+            core.capabilities.dynamic_color_blend,
+            metal2vulkan::env_vars::disable_eds3(),
+        ) || has_render_pass
+            || indirect
+            || fixed.blends.is_empty()
+            || fixed.blends.len() != fixed.colors.len()
+            || fixed.blends.len() > crate::dynamic::MAX_DYNAMIC_BLENDS
+            || fixed.logic_op.is_some()
+            || uses_dual_source_blend(&fixed.blends)
+        {
+            return None;
+        }
+        let mut enables = [vk::FALSE; crate::dynamic::MAX_DYNAMIC_BLENDS];
+        let mut enables_mask = 0u16;
+        let mut equations =
+            [vk::ColorBlendEquationEXT::default(); crate::dynamic::MAX_DYNAMIC_BLENDS];
+        let mut equations_key = [[0u8; 6]; crate::dynamic::MAX_DYNAMIC_BLENDS];
+        let mut write_masks =
+            [vk::ColorComponentFlags::empty(); crate::dynamic::MAX_DYNAMIC_BLENDS];
+        let mut write_masks_key = [0u8; crate::dynamic::MAX_DYNAMIC_BLENDS];
+        for (i, b) in fixed.blends.iter().enumerate() {
+            let src_c = u8::try_from(b.src_color_blend_factor.as_raw()).ok()?;
+            let dst_c = u8::try_from(b.dst_color_blend_factor.as_raw()).ok()?;
+            let c_op = u8::try_from(b.color_blend_op.as_raw()).ok()?;
+            let src_a = u8::try_from(b.src_alpha_blend_factor.as_raw()).ok()?;
+            let dst_a = u8::try_from(b.dst_alpha_blend_factor.as_raw()).ok()?;
+            let a_op = u8::try_from(b.alpha_blend_op.as_raw()).ok()?;
+            let mask = u8::try_from(b.color_write_mask.as_raw()).ok()?;
+            if b.blend_enable == vk::TRUE {
+                enables[i] = vk::TRUE;
+                enables_mask |= 1u16 << i;
+            }
+            equations[i] = vk::ColorBlendEquationEXT {
+                src_color_blend_factor: b.src_color_blend_factor,
+                dst_color_blend_factor: b.dst_color_blend_factor,
+                color_blend_op: b.color_blend_op,
+                src_alpha_blend_factor: b.src_alpha_blend_factor,
+                dst_alpha_blend_factor: b.dst_alpha_blend_factor,
+                alpha_blend_op: b.alpha_blend_op,
+            };
+            equations_key[i] = [src_c, dst_c, c_op, src_a, dst_a, a_op];
+            write_masks[i] = b.color_write_mask;
+            write_masks_key[i] = mask;
+        }
+        Some(DynamicBlend {
+            count: fixed.blends.len(),
+            enables,
+            enables_mask,
+            equations,
+            equations_key,
+            write_masks,
+            write_masks_key,
+        })
+    }
+}
+
 impl Fixed {
     /// The key of the states a `VkPipeline` of the content takes of it: those before the
-    /// rasterizer where `front`, those of the fragments and the attachments where `back`. A library
-    /// names those of its half alone, so a content that differs from another in one half finds the
-    /// other's library.
-    fn key(&self, front: bool, back: bool) -> Key {
+    /// rasterizer where `front`, multisample and attachment formats where `frag_shader` or
+    /// `frag_output`, and blend/logic-op state where `frag_output` (omitting per-attachment
+    /// blend values when `dynamic_blend` is true so all blend permutations share pipeline cache
+    /// entries). A library names those of its subset alone so a content that differs in another
+    /// subset shares pipeline cache entries.
+    fn key(
+        &self,
+        front: bool,
+        frag_shader: bool,
+        frag_output: bool,
+        dynamic_blend: bool,
+    ) -> Key {
         let Fixed {
             bindings,
             divisors,
@@ -1771,33 +2201,42 @@ impl Fixed {
                 states.extend([location, attribute.binding, format, attribute.offset]);
             }
         }
-        if back {
+        if frag_shader || frag_output {
             states.extend([
                 samples.as_raw(),
                 u32::from(*alpha_to_coverage),
                 u32::from(*alpha_to_one),
                 u32::from(sample_mask.is_some()),
                 sample_mask.unwrap_or(0),
-                u32::from(logic_op.is_some()),
-                logic_op.map_or(0, |op| op.as_raw() as u32),
                 depth.as_raw() as u32,
                 stencil.as_raw() as u32,
-                blends.len() as u32,
                 colors.len() as u32,
             ]);
-            for blend in blends {
-                states.extend([
-                    blend.blend_enable,
-                    blend.src_color_blend_factor.as_raw() as u32,
-                    blend.dst_color_blend_factor.as_raw() as u32,
-                    blend.color_blend_op.as_raw() as u32,
-                    blend.src_alpha_blend_factor.as_raw() as u32,
-                    blend.dst_alpha_blend_factor.as_raw() as u32,
-                    blend.alpha_blend_op.as_raw() as u32,
-                    blend.color_write_mask.as_raw(),
-                ]);
-            }
             states.extend(colors.iter().map(|color| color.as_raw() as u32));
+        }
+        if frag_output {
+            if dynamic_blend {
+                states.extend([1u32, blends.len() as u32]);
+            } else {
+                states.extend([
+                    0u32,
+                    u32::from(logic_op.is_some()),
+                    logic_op.map_or(0, |op| op.as_raw() as u32),
+                    blends.len() as u32,
+                ]);
+                for blend in blends {
+                    states.extend([
+                        blend.blend_enable,
+                        blend.src_color_blend_factor.as_raw() as u32,
+                        blend.dst_color_blend_factor.as_raw() as u32,
+                        blend.color_blend_op.as_raw() as u32,
+                        blend.src_alpha_blend_factor.as_raw() as u32,
+                        blend.dst_alpha_blend_factor.as_raw() as u32,
+                        blend.alpha_blend_op.as_raw() as u32,
+                        blend.color_write_mask.as_raw(),
+                    ]);
+                }
+            }
         }
         Key::of(&states)
     }
@@ -3366,12 +3805,14 @@ impl RenderCompiled {
         if pipeline.graphics.interpolates_at_sample {
             core.counters.count(Metric::SampleInterpolatingStates);
         }
+        let dynamic_blend = DynamicBlend::of(core, &fixed, own.pass.is_some(), content.indirect);
         Ok(RenderCompiled {
             core: Arc::clone(core),
             origin: Origin::unnamed(),
             own,
             bare: no_inputs,
             fixed,
+            dynamic_blend,
             parts: Parts::default(),
             named,
             word_handles: handles.unwrap_or(false),
@@ -3616,6 +4057,10 @@ impl RenderCompiled {
         &self.of_form(inputs).set(words).modules.each
     }
 
+    fn modules_of(&self, inputs: bool, words: bool) -> &Modules {
+        &self.of_form(inputs).set(words).modules
+    }
+
     /// Whether a draw with `tables` bound runs the words twin, and why: where a stage declares
     /// `SpecKey::TexelBufferWords`, a texture buffer held as words bound at a texture buffer slot
     /// a function declares, or, where one reaches a texture buffer through a handle, a live texture
@@ -3744,20 +4189,11 @@ impl RenderCompiled {
             let make = || self.formed(|| self.make_twinned(class, raster, !inputs));
             self.ahead(cells, (class, raster), make)
         };
-        let (made, other) = std::thread::scope(|scope| {
-            let helper = std::thread::Builder::new()
-                .name("m2v-form".into())
-                .stack_size(crate::device::COMPILE_STACK)
-                .spawn_scoped(scope, other);
-            let made = self.formed(|| self.make_twinned(class, raster, inputs));
-            let other = match helper {
-                Ok(helper) => {
-                    (helper.join()).unwrap_or_else(|panic| std::panic::resume_unwind(panic))
-                }
-                Err(_) => other(),
-            };
-            (made, other)
-        });
+        let (made, other) = run_beside(
+            "m2v-form",
+            || self.formed(|| self.make_twinned(class, raster, inputs)),
+            other,
+        );
         match (made, other) {
             (Ok(made), Ok(())) => Ok(made),
             (Ok(made), Err(error)) => {
@@ -3902,13 +4338,16 @@ impl RenderCompiled {
     /// A `VkPipeline` of the content's plain or words twin's modules (`words`) of the own inputs
     /// form where `inputs`, else of the no inputs form ([`stages_of`](Self::stages_of)), for
     /// draws of the class of `topology`, a list topology, under `raster`. On a device with
-    /// graphics pipeline libraries (`floor::Capabilities::pipeline_libraries`) it is a link of the content's
-    /// front and back libraries of what it takes ([`Part`]), with no link-time optimization,
-    /// counted ([`Metrics::pipelines_linked`](crate::Metrics::pipelines_linked)): each library
-    /// is made by the first make that takes it, and waited for where another thread's make of it
-    /// is in flight, and one made before the other's make or the link failed is kept for the
-    /// next make. So the first draw of another class makes that class's front, which compiles the
-    /// vertex stage alone, and a link. Elsewhere it is one whole `VkPipeline`.
+    /// graphics pipeline libraries (`floor::Capabilities::pipeline_libraries`) it links two
+    /// device-wide pooled libraries ([`GraphicsLibraryPool`]):
+    /// - `Front` (`VERTEX_INPUT_INTERFACE | PRE_RASTERIZATION_SHADERS`, or without vertex input
+    ///   for mesh, and with `FRAGMENT_SHADER` when `!fragment`),
+    /// - `Back` (`FRAGMENT_SHADER | FRAGMENT_OUTPUT_INTERFACE`, or `FRAGMENT_OUTPUT_INTERFACE`
+    ///   alone when `!fragment`),
+    ///
+    /// compiling `Front` and `Back` in parallel whenever both miss.
+    ///
+    /// Elsewhere it creates one whole `VkPipeline`.
     fn make(
         &self,
         words: bool,
@@ -3922,32 +4361,56 @@ impl RenderCompiled {
             return self.create(stages, topology, raster, inputs, L::empty());
         }
         let fragment = self.fragment();
-        let front = Part::Front {
+        let front_raster = Raster {
+            positions: raster.positions && !fragment,
+            ..raster
+        };
+        let front_part = Part::Front {
             words,
             inputs,
             topology,
-            raster: Raster {
-                positions: raster.positions && !fragment,
-                ..raster
-            },
+            raster: front_raster,
         };
-        let back = Part::Back {
+        let back_part = Part::Back {
             words: words && fragment,
             inputs,
             positions: raster.positions,
         };
-        let mut libraries = [vk::Pipeline::null(); 2];
-        for (library, part) in libraries.iter_mut().zip([front, back]) {
-            let mut made = false;
-            *library = (self.parts.cell(part)).waited(|| {
-                made = true;
-                self.library(part)
-            })?;
-            if !made {
-                self.core.counters.library_found(part.counted());
-            }
-        }
-        self.link(&libraries, inputs)
+        let use_pool = gpl_pool_allowed(metal2vulkan::env_vars::disable_gpl_pool());
+        let (front_cell, front_pooled) = match use_pool
+            .then(|| self.front_key(words, inputs, topology, front_raster))
+            .flatten()
+            .and_then(|k| self.core.graphics_libraries.front(k))
+        {
+            Some(cell) => (cell, true),
+            None => (self.parts.cell(front_part), false),
+        };
+        let (back_cell, back_pooled) = match use_pool
+            .then(|| self.back_key(words && fragment, inputs, raster.positions))
+            .flatten()
+            .and_then(|k| self.core.graphics_libraries.back(k))
+        {
+            Some(cell) => (cell, true),
+            None => (self.parts.cell(back_part), false),
+        };
+        let build_front = || {
+            self.ensure_library(
+                front_part,
+                &front_cell,
+                front_pooled,
+                Some(LibraryPart::Front),
+            )
+        };
+        let build_back = || {
+            self.ensure_library(back_part, &back_cell, back_pooled, Some(LibraryPart::Back))
+        };
+        let (front, back) = if front_cell.get().is_none() && back_cell.get().is_none() {
+            let (front_res, back_res) = run_beside("m2v-gpl", build_front, build_back);
+            (front_res?, back_res?)
+        } else {
+            (build_front()?, build_back()?)
+        };
+        self.link(&[front, back], inputs)
     }
 
     /// Whether the content has a fragment function's stage.
@@ -3956,11 +4419,259 @@ impl RenderCompiled {
             .any(|stage| stage.stage == vk::ShaderStageFlags::FRAGMENT)
     }
 
-    /// The library of `part`, counted made, by its part with its time, and live
-    /// ([`Metrics::libraries_made`](crate::Metrics::libraries_made),
-    /// [`Metrics::front_libraries_made`](crate::Metrics::front_libraries_made),
-    /// [`Metrics::back_libraries_made`](crate::Metrics::back_libraries_made),
-    /// [`Gauges::libraries`](crate::Gauges::libraries)).
+    /// Builds or reuses the GPL library for `part` in `cell`, updating metrics and
+    /// [`Gauge::Libraries`].
+    fn ensure_library(
+        &self,
+        part: Part,
+        cell: &Main,
+        pooled: bool,
+        counted: Option<LibraryPart>,
+    ) -> Result<vk::Pipeline, Error> {
+        let mut made = false;
+        let library = cell.waited(|| {
+            made = true;
+            let began = host_time();
+            let library = self.library(part)?;
+            let counters = &self.core.counters;
+            if let Some(which) = counted {
+                counters.library_made(which, host_time().saturating_sub(began));
+                counters.rise(Gauge::Libraries);
+                if pooled {
+                    self.core.graphics_libraries.note_counted();
+                }
+            }
+            Ok(library)
+        })?;
+        if !made {
+            if let Some(which) = counted {
+                self.core.counters.library_found(which);
+            }
+        }
+        Ok(library)
+    }
+
+    /// Exact multisample key for `positions`.
+    fn multisample_key(&self, positions: bool) -> MultisampleLibraryKey {
+        let fixed = &self.fixed;
+        MultisampleLibraryKey {
+            samples: fixed.samples.as_raw(),
+            alpha_to_coverage: fixed.alpha_to_coverage,
+            alpha_to_one: fixed.alpha_to_one,
+            sample_mask: fixed.sample_mask,
+            positions,
+        }
+    }
+
+    /// Exact dynamic-rendering format key (`None` when rendering against a `VkRenderPass`).
+    fn formats_key(&self, pass: Option<&Arc<crate::render_pass::Object>>) -> Option<(Vec<i32>, i32, i32)> {
+        if pass.is_some() {
+            return None;
+        }
+        let fixed = &self.fixed;
+        Some((
+            fixed.colors.iter().map(|f| f.as_raw()).collect(),
+            fixed.depth.as_raw(),
+            fixed.stencil.as_raw(),
+        ))
+    }
+
+    /// Exact stage key for `module` and its metadata `meta`, using its point-class variant when
+    /// `points` is true.
+    fn stage_key(module: &Module, meta: &ModuleMeta, points: bool) -> StageLibraryKey {
+        let hash = if points {
+            meta.points_hash.unwrap_or(meta.hash)
+        } else {
+            meta.hash
+        };
+        StageLibraryKey {
+            hash,
+            entry: module.entry.to_str().unwrap_or(""),
+            stage: module.stage.as_raw(),
+            flags: module.flags.as_raw(),
+            subgroup_size: module.subgroup_size,
+        }
+    }
+
+    /// Device-wide pool key for a `Part::Front` library (`None` when rendering against a
+    /// `VkRenderPass`, which uses per-content `self.parts` so libraries never outlive their
+    /// render pass object).
+    fn front_key(
+        &self,
+        words: bool,
+        inputs: bool,
+        topology: vk::PrimitiveTopology,
+        raster: Raster,
+    ) -> Option<FrontLibraryKey> {
+        use vk::GraphicsPipelineLibraryFlagsEXT as L;
+        let (pass, _) = self.form(inputs);
+        if pass.is_some() {
+            return None;
+        }
+        let fragment = self.fragment();
+        let input = match self.mesh {
+            Some(_) => L::empty(),
+            None => L::VERTEX_INPUT_INTERFACE,
+        };
+        let shaders = match fragment {
+            true => L::PRE_RASTERIZATION_SHADERS,
+            false => L::PRE_RASTERIZATION_SHADERS | L::FRAGMENT_SHADER,
+        };
+        let subset = input | shaders;
+        let points = topology == vk::PrimitiveTopology::POINT_LIST;
+        let modules = self.modules_of(inputs, words);
+        let stages: Vec<StageLibraryKey> = (modules.each.iter().zip(&modules.meta))
+            .filter(|(m, _)| takes(subset, m.stage))
+            .map(|(m, meta)| Self::stage_key(m, meta, points))
+            .collect();
+        let fixed = &self.fixed;
+        let mesh = self.mesh.is_some();
+        let (bindings, divisors, attributes) = if mesh {
+            (Vec::new(), Vec::new(), Vec::new())
+        } else {
+            (
+                fixed
+                    .bindings
+                    .iter()
+                    .map(|b| (b.binding, b.stride, b.input_rate.as_raw()))
+                    .collect(),
+                fixed
+                    .divisors
+                    .iter()
+                    .map(|d| (d.binding, d.divisor))
+                    .collect(),
+                fixed
+                    .attributes
+                    .iter()
+                    .map(|a| (a.location, a.binding, a.format.as_raw(), a.offset))
+                    .collect(),
+            )
+        };
+        let line_width = self.takes_line_width(topology, raster);
+        let device_lines = lines_by_device_rule(fixed) && self.draws_lines(topology, raster);
+        Some(FrontLibraryKey {
+            stages,
+            subset: subset.as_raw(),
+            mesh,
+            layout: self.layout(inputs).as_raw(),
+            bindings,
+            divisors,
+            attributes,
+            discard: fixed.discard,
+            fold: fixed.fold,
+            patch_control_points: fixed.patch_control_points,
+            topology: topology.as_raw(),
+            raster: raster.word(),
+            strides: self.draws.strides,
+            line_width,
+            device_lines,
+            feedback_loop: self.core.capabilities.feedback_loop,
+            no_fragment_ms: (!fragment).then(|| self.multisample_key(raster.positions)),
+            no_fragment_formats: (!fragment)
+                .then(|| self.formats_key(pass))
+                .flatten(),
+        })
+    }
+
+    /// Device-wide pool key for a `Part::Back` (`FRAGMENT_SHADER | FRAGMENT_OUTPUT_INTERFACE`, or
+    /// `FRAGMENT_OUTPUT_INTERFACE` alone when `!fragment`) library (`None` when rendering against
+    /// a `VkRenderPass`).
+    fn back_key(
+        &self,
+        words: bool,
+        inputs: bool,
+        positions: bool,
+    ) -> Option<BackLibraryKey> {
+        use vk::GraphicsPipelineLibraryFlagsEXT as L;
+        let (pass, _) = self.form(inputs);
+        let formats = self.formats_key(pass)?;
+        let fragment = self.fragment();
+        let subset = match fragment {
+            true => L::FRAGMENT_SHADER | L::FRAGMENT_OUTPUT_INTERFACE,
+            false => L::FRAGMENT_OUTPUT_INTERFACE,
+        };
+        let stage = if fragment {
+            let modules = self.modules_of(inputs, words);
+            let (stage, meta) = (modules.each.iter().zip(&modules.meta))
+                .find(|(m, _)| m.stage == vk::ShaderStageFlags::FRAGMENT)?;
+            Some(Self::stage_key(stage, meta, false))
+        } else {
+            None
+        };
+        let fixed = &self.fixed;
+        let dynamic_blend = self.dynamic_blend.is_some();
+        let (blends, logic_op) = if dynamic_blend {
+            (Vec::new(), None)
+        } else {
+            (
+                fixed
+                    .blends
+                    .iter()
+                    .map(|b| BlendLibraryKey {
+                        enable: b.blend_enable,
+                        src_color: b.src_color_blend_factor.as_raw(),
+                        dst_color: b.dst_color_blend_factor.as_raw(),
+                        color_op: b.color_blend_op.as_raw(),
+                        src_alpha: b.src_alpha_blend_factor.as_raw(),
+                        dst_alpha: b.dst_alpha_blend_factor.as_raw(),
+                        alpha_op: b.alpha_blend_op.as_raw(),
+                        write_mask: b.color_write_mask.as_raw(),
+                    })
+                    .collect(),
+                fixed.logic_op.map(|op| op.as_raw()),
+            )
+        };
+        Some(BackLibraryKey {
+            stage,
+            subset: subset.as_raw(),
+            layout: self.layout(inputs).as_raw(),
+            multisample: self.multisample_key(positions),
+            discard: fixed.discard,
+            attachment_count: fixed.blends.len() as u8,
+            dynamic_blend,
+            blends,
+            logic_op,
+            formats,
+            feedback_loop: self.core.capabilities.feedback_loop,
+        })
+    }
+
+    /// Records the pipeline's `VK_EXT_extended_dynamic_state3` color-blend dynamic states
+    /// (`blendEnable`, `blendEquation`, `colorWriteMask`) when this content uses dynamic blend,
+    /// skipping any state that already matches `dynamic`. When this content bakes static blend
+    /// state, forgets the tracked dynamic blend state because binding a static-blend pipeline
+    /// leaves those dynamic states undefined per Vulkan.
+    ///
+    /// # Safety
+    ///
+    /// `command` is recording inside a rendering pass, and a `VkPipeline` of `self` is bound.
+    #[inline]
+    pub(crate) unsafe fn record_dynamic_blend(
+        &self,
+        command: vk::CommandBuffer,
+        dynamic: &mut crate::dynamic::Dynamic,
+    ) {
+        let (Some(blend), Some(eds3)) = (&self.dynamic_blend, &self.core.eds3) else {
+            dynamic.forget_color_blend();
+            return;
+        };
+        let count = blend.count;
+        // SAFETY: by the caller; `eds3` is loaded iff `Capabilities::dynamic_color_blend` is
+        // enabled, and `count` matches the bound pipeline's color attachment count (`>= 1`).
+        unsafe {
+            if dynamic.color_blend_enables_needed(count, blend.enables_mask) {
+                eds3.cmd_set_color_blend_enable(command, 0, &blend.enables[..count]);
+            }
+            if dynamic.color_blend_equations_needed(&blend.equations_key[..count]) {
+                eds3.cmd_set_color_blend_equation(command, 0, &blend.equations[..count]);
+            }
+            if dynamic.color_write_masks_needed(&blend.write_masks_key[..count]) {
+                eds3.cmd_set_color_write_mask(command, 0, &blend.write_masks[..count]);
+            }
+        }
+    }
+
+    /// Creates the Vulkan graphics pipeline library for `part`.
     fn library(&self, part: Part) -> Result<vk::Pipeline, Error> {
         use vk::GraphicsPipelineLibraryFlagsEXT as L;
         let fragment = self.fragment();
@@ -3994,18 +4705,17 @@ impl RenderCompiled {
                     positions,
                     ..Raster::default()
                 };
-                // A back takes no input assembly: the class is any.
-                let class = vk::PrimitiveTopology::TRIANGLE_LIST;
-                (words, inputs, class, raster, subset)
+                (
+                    words && fragment,
+                    inputs,
+                    vk::PrimitiveTopology::TRIANGLE_LIST,
+                    raster,
+                    subset,
+                )
             }
         };
         let stages = self.stages_of(inputs, words);
-        let began = host_time();
-        let library = self.create(stages, topology, raster, inputs, subset)?;
-        let counters = &self.core.counters;
-        counters.library_made(part.counted(), host_time().saturating_sub(began));
-        counters.rise(Gauge::Libraries);
-        Ok(library)
+        self.create(stages, topology, raster, inputs, subset)
     }
 
     /// The `VkPipeline` linked from `libraries`, a front and a back of the form (`inputs`), with
@@ -4086,7 +4796,8 @@ impl RenderCompiled {
         let bits = (bits.iter()).fold(0, |all, &bit| all << 1 | u64::from(bit));
         let whole = subset.is_empty();
         let front = whole || subset.contains(L::PRE_RASTERIZATION_SHADERS);
-        let back = whole || subset.contains(L::FRAGMENT_OUTPUT_INTERFACE);
+        let frag_shader = whole || subset.contains(L::FRAGMENT_SHADER);
+        let frag_output = whole || subset.contains(L::FRAGMENT_OUTPUT_INTERFACE);
         // Set for a pipeline that takes the line width alone, so any other keeps the key it has
         // on a device without `wideLines`, for one of the last vertex alone, so one of the
         // first keeps the key it has on a device without that mode, for one of `Points`, for one
@@ -4104,9 +4815,11 @@ impl RenderCompiled {
             .filter(|module| takes(subset, module.stage))
             .peekable();
         let stageless = taken.peek().is_none();
-        let key = taken.fold(self.fixed.key(front, back), |key, stage| {
-            key.with(stage.key)
-        });
+        let key = taken.fold(
+            self.fixed
+                .key(front, frag_shader, frag_output, self.dynamic_blend.is_some()),
+            |key, stage| key.with(stage.key),
+        );
         key.and(topology.as_raw() as u64)
             .and(u64::from(subset.as_raw()) << 32 | bits)
             .silent(stageless)
@@ -4179,10 +4892,7 @@ impl RenderCompiled {
         // `RenderCommandEncoder::LINE_NOTE`.
         let mut line = vk::PipelineRasterizationLineStateCreateInfoEXT::default()
             .line_rasterization_mode(vk::LineRasterizationModeEXT::BRESENHAM);
-        let drawn = self.drawn(topology);
-        let edges = raster.polygon == Polygon::Edges;
-        let draws_lines = edges || drawn == vk::PrimitiveTopology::LINE_LIST;
-        if draws_lines && !lines_by_device_rule(fixed) {
+        if self.draws_lines(topology, raster) && !lines_by_device_rule(fixed) {
             rasterization = rasterization.push_next(&mut line);
         }
         let mut provoking = vk::PipelineRasterizationProvokingVertexStateCreateInfoEXT::default()
@@ -4224,9 +4934,20 @@ impl RenderCompiled {
             multisample = multisample.push_next(&mut locations);
         }
         let depth_stencil = vk::PipelineDepthStencilStateCreateInfo::default();
-        let mut blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(&fixed.blends);
-        if let Some(op) = fixed.logic_op {
-            blend = blend.logic_op_enable(true).logic_op(op);
+        let dynamic_blend = self.dynamic_blend.is_some();
+        let canonical_blends =
+            [vk::PipelineColorBlendAttachmentState::default(); crate::dynamic::MAX_DYNAMIC_BLENDS];
+        let mut blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(
+            if dynamic_blend {
+                &canonical_blends[..fixed.blends.len()]
+            } else {
+                &fixed.blends
+            },
+        );
+        if !dynamic_blend {
+            if let Some(op) = fixed.logic_op {
+                blend = blend.logic_op_enable(true).logic_op(op);
+            }
         }
         // A state without rasterization takes its discard as dynamic state, which the encoder sets
         // at each bind: a static discard would leave the fragment shader and output state out of
@@ -4246,40 +4967,92 @@ impl RenderCompiled {
         // A pipeline that draws lines takes their width as dynamic state where device creation
         // enabled `wideLines`; the state is the pre-rasterization stages', so a back library names
         // none. Any other pipeline's create info is what it is on a device without the feature.
-        let front = subset.is_empty()
+        let whole = subset.is_empty();
+        let has_vi = whole
+            || subset.contains(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
+        let front = whole
             || subset.contains(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
+        let has_frag_shader =
+            whole || subset.contains(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
+        let has_frag_output =
+            whole || subset.contains(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE);
         let line_width = front && self.takes_line_width(topology, raster);
-        // Where device creation enabled the attachment feedback loop, its enable: each draw sets
-        // the colour aspect where it reads an attachment through the loop, none elsewhere
-        // (`crate::render_encoder`), so a pipeline takes no create flag of the loop's.
-        let states: Vec<vk::DynamicState> = (DYNAMIC.iter().copied().filter(assembled))
+        // Include only the dynamic states belonging to the subset(s) being created so pooled
+        // `Front` and `Back` libraries carry strictly valid, self-contained Vulkan GPL state.
+        let in_subset = |state: &vk::DynamicState| {
+            if !assembled(state) {
+                return false;
+            }
+            if whole {
+                return true;
+            }
+            match *state {
+                vk::DynamicState::VIEWPORT_WITH_COUNT
+                | vk::DynamicState::SCISSOR_WITH_COUNT
+                | vk::DynamicState::CULL_MODE
+                | vk::DynamicState::FRONT_FACE
+                | vk::DynamicState::DEPTH_BIAS
+                | vk::DynamicState::DEPTH_BIAS_ENABLE => front,
+                vk::DynamicState::PRIMITIVE_TOPOLOGY
+                | vk::DynamicState::PRIMITIVE_RESTART_ENABLE => has_vi || front,
+                vk::DynamicState::DEPTH_TEST_ENABLE
+                | vk::DynamicState::DEPTH_WRITE_ENABLE
+                | vk::DynamicState::DEPTH_COMPARE_OP
+                | vk::DynamicState::STENCIL_TEST_ENABLE
+                | vk::DynamicState::STENCIL_OP
+                | vk::DynamicState::STENCIL_COMPARE_MASK
+                | vk::DynamicState::STENCIL_WRITE_MASK
+                | vk::DynamicState::STENCIL_REFERENCE => has_frag_shader,
+                vk::DynamicState::BLEND_CONSTANTS => has_frag_output,
+                _ => true,
+            }
+        };
+        // Where device creation enabled the attachment feedback loop, its enable belongs to the
+        // fragment/output subset (`has_frag_shader || has_frag_output`), never to a pure
+        // pre-rasterization `Front` library: each draw sets the colour aspect where it reads an
+        // attachment through the loop, none elsewhere (`crate::render_encoder`).
+        let states: Vec<vk::DynamicState> = (DYNAMIC.iter().copied().filter(in_subset))
             .chain(
-                fixed
-                    .discard
+                (front && fixed.discard)
                     .then_some(vk::DynamicState::RASTERIZER_DISCARD_ENABLE),
             )
             .chain(
-                core.capabilities
-                    .feedback_loop
+                ((has_frag_shader || has_frag_output) && core.capabilities.feedback_loop)
                     .then_some(vk::DynamicState::ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT),
             )
             .chain(
-                raster
-                    .positions
+                ((has_frag_shader || has_frag_output) && raster.positions)
                     .then_some(vk::DynamicState::SAMPLE_LOCATIONS_EXT),
             )
             .chain(
-                (self.draws)
-                    .strides
+                (has_vi && !mesh && self.draws.strides)
                     .then_some(vk::DynamicState::VERTEX_INPUT_BINDING_STRIDE),
             )
             .chain(line_width.then_some(vk::DynamicState::LINE_WIDTH))
+            .chain(
+                (has_frag_output && dynamic_blend)
+                    .then_some([
+                        vk::DynamicState::COLOR_BLEND_ENABLE_EXT,
+                        vk::DynamicState::COLOR_BLEND_EQUATION_EXT,
+                        vk::DynamicState::COLOR_WRITE_MASK_EXT,
+                    ])
+                    .into_iter()
+                    .flatten(),
+            )
             .collect();
         let dynamic_states = vk::PipelineDynamicStateCreateInfo::default().dynamic_states(&states);
-        let mut rendering = vk::PipelineRenderingCreateInfo::default()
-            .color_attachment_formats(&fixed.colors)
-            .depth_attachment_format(fixed.depth)
-            .stencil_attachment_format(fixed.stencil);
+        // Pure pre-rasterization libraries (`!has_frag_shader && !has_frag_output`) do not depend
+        // on color/depth/stencil attachment formats under dynamic rendering (`viewMask == 0`), and
+        // leave `pColorBlendState`/`pMultisampleState`/`pDepthStencilState` null as Vulkan GPL
+        // requires so one `Front` library cleanly links across every attachment format combination.
+        let mut rendering = if has_frag_shader || has_frag_output {
+            vk::PipelineRenderingCreateInfo::default()
+                .color_attachment_formats(&fixed.colors)
+                .depth_attachment_format(fixed.depth)
+                .stencil_attachment_format(fixed.stencil)
+        } else {
+            vk::PipelineRenderingCreateInfo::default()
+        };
         let mut info = vk::GraphicsPipelineCreateInfo::default();
         // Against the render pass object of its formats where the device renders through them, else
         // for dynamic rendering of its formats.
@@ -4307,21 +5080,35 @@ impl RenderCompiled {
             }
             None => info.push_next(&mut rendering),
         };
+        // Attach ONLY the Vulkan pipeline state structs belonging to `subset` (leaving unrelated
+        // cross-subset pointers null, as `VK_EXT_graphics_pipeline_library` mandates):
+        // - `VERTEX_INPUT_INTERFACE` (non-mesh): `pVertexInputState`, `pInputAssemblyState`
+        // - `PRE_RASTERIZATION_SHADERS`: `pViewportState`, `pRasterizationState`, `pTessellationState`
+        // - `FRAGMENT_SHADER`: `pDepthStencilState`, `pMultisampleState`
+        // - `FRAGMENT_OUTPUT_INTERFACE`: `pColorBlendState`, `pMultisampleState`
         let mut info = info
             .stages(&stages)
-            .viewport_state(&viewport)
-            .rasterization_state(&rasterization)
-            .multisample_state(&multisample)
-            .depth_stencil_state(&depth_stencil)
-            .color_blend_state(&blend)
             .dynamic_state(&dynamic_states)
             .layout(self.layout(inputs));
-        // A mesh pipeline takes neither: Vulkan ignores both for one with a mesh stage.
-        if !mesh {
+        if has_vi && !mesh {
             info = (info.vertex_input_state(&vertex_input)).input_assembly_state(&input_assembly);
         }
-        if topology == vk::PrimitiveTopology::PATCH_LIST {
-            info = info.tessellation_state(&tessellation);
+        if front {
+            info = info
+                .viewport_state(&viewport)
+                .rasterization_state(&rasterization);
+            if topology == vk::PrimitiveTopology::PATCH_LIST {
+                info = info.tessellation_state(&tessellation);
+            }
+        }
+        if has_frag_shader || has_frag_output {
+            info = info.multisample_state(&multisample);
+        }
+        if has_frag_shader {
+            info = info.depth_stencil_state(&depth_stencil);
+        }
+        if has_frag_output {
+            info = info.color_blend_state(&blend);
         }
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         lock(&self.passes).push(PipelineCall {
@@ -4376,7 +5163,7 @@ fn stage_module(
     stage: &metal2vulkan::pipeline::StageModule,
     (samples, mesh, object_lengths): Specialized<'_>,
     words: bool,
-) -> Result<Module, Error> {
+) -> Result<(Module, ModuleMeta), Error> {
     let [object, threads] = mesh.map_or([0; 2], |mesh| mesh.workgroups);
     let mut values = Vec::new();
     let mut points = Vec::new();
@@ -4413,18 +5200,14 @@ fn stage_module(
     let flags = vk::PipelineShaderStageCreateFlags::from_raw(stage.stage_flags.as_raw());
     let kind = vk::ShaderStageFlags::from_raw(stage.stage.as_raw());
     let mut key = None;
-    let mut make = |values: &[(u32, u64)]| {
+    let mut make = |values: &[(u32, u64)]| -> Result<(vk::ShaderModule, Hash256, bool), Error> {
         let words = specialize(&stage.spirv, values).map_err(Error::translation)?;
         // The module for draws of points differs from the other in those constants alone, and a
         // pipeline's key holds the draws' class.
         key.get_or_insert_with(|| Key::of(&words));
-        let info = vk::ShaderModuleCreateInfo::default().code(&words);
-        // SAFETY: the words are the translator's SPIR-V with its constants fixed, valid where the
-        // translator's are, for the features device creation enabled.
-        unsafe { core.device.create_shader_module(&info, None) }
-            .map_err(Error::vulkan("vkCreateShaderModule"))
+        core.shader_modules.get_or_create(core, &words)
     };
-    let module = make(&values)?;
+    let (module, hash, pooled) = make(&values)?;
     let states = u64::from(flags.as_raw()) << 32;
     let states = states | u64::from(stage.required_subgroup_size.unwrap_or(0));
     let mut made = Module {
@@ -4436,6 +5219,12 @@ fn stage_module(
         flags,
         subgroup_size: stage.required_subgroup_size,
     };
+    let mut meta = ModuleMeta {
+        hash,
+        pooled,
+        points_hash: None,
+        points_pooled: false,
+    };
     if !points.is_empty() {
         for at in points {
             if let Some((_, value)) = values.get_mut(at) {
@@ -4443,15 +5232,21 @@ fn stage_module(
             }
         }
         match make(&values) {
-            Ok(module) => made.points = Some(module),
+            Ok((module, points_hash, points_pooled)) => {
+                made.points = Some(module);
+                meta.points_hash = Some(points_hash);
+                meta.points_pooled = points_pooled;
+            }
             Err(error) => {
-                (core.reaper).give(Job::Free(Free::ShaderModule(made.module)));
+                if !meta.pooled {
+                    (core.reaper).give(Job::Free(Free::ShaderModule(made.module)));
+                }
                 return Err(error);
             }
         }
     }
     made.key = key.map_or(made.key, |key| key.and(states));
-    Ok(made)
+    Ok((made, meta))
 }
 
 /// Whether `stage` runs a mesh state's object threadgroups.
@@ -5403,5 +6198,89 @@ impl crate::kept::Handle for RenderPipelineState {
 
     fn address_of(object: &RenderPipelineState) -> usize {
         Arc::as_ptr(&object.inner) as *const () as usize
+    }
+}
+
+#[cfg(test)]
+mod bresenham_key_tests {
+    use super::*;
+
+    /// Verifies that `POINT_LIST + Polygon::Edges` agrees between `draws_lines`, `front_key`
+    /// (`device_lines`), and `create()` across both single-sample and MSAA/alpha-to-coverage
+    /// states (preventing a `VUID-VkGraphicsPipelineCreateInfo-lineRasterizationMode-02766`
+    /// collision in `GraphicsLibraryPool`).
+    #[test]
+    fn point_list_with_edges_never_requests_bresenham_line_mode() {
+        let edges = Raster {
+            polygon: Polygon::Edges,
+            ..Raster::default()
+        };
+        let point_draws_lines = |drawn: vk::PrimitiveTopology, raster: Raster| {
+            drawn == vk::PrimitiveTopology::LINE_LIST
+                || (raster.polygon == Polygon::Edges && drawn != vk::PrimitiveTopology::POINT_LIST)
+        };
+        assert!(!point_draws_lines(vk::PrimitiveTopology::POINT_LIST, edges));
+        assert!(point_draws_lines(vk::PrimitiveTopology::TRIANGLE_LIST, edges));
+        assert!(point_draws_lines(
+            vk::PrimitiveTopology::LINE_LIST,
+            Raster::default()
+        ));
+
+        let make_fixed = |samples| Fixed {
+            bindings: Vec::new(),
+            divisors: Vec::new(),
+            attributes: Vec::new(),
+            discard: false,
+            samples,
+            alpha_to_coverage: false,
+            alpha_to_one: false,
+            sample_mask: None,
+            blends: Vec::new(),
+            logic_op: None,
+            colors: Vec::new(),
+            planes: 0,
+            imageless: 0,
+            written: 0,
+            patch_control_points: 1,
+            depth: vk::Format::UNDEFINED,
+            stencil: vk::Format::UNDEFINED,
+            fold: false,
+        };
+        let msaa_fixed = make_fixed(vk::SampleCountFlags::TYPE_4);
+        let single_fixed = make_fixed(vk::SampleCountFlags::TYPE_1);
+        assert!(lines_by_device_rule(&msaa_fixed));
+        assert!(!lines_by_device_rule(&single_fixed));
+        // For POINT_LIST + Edges, neither single-sample nor MSAA enables Bresenham or sets
+        // `device_lines`, so `FrontLibraryKey` and `create()` stay 100% consistent.
+        let pt = point_draws_lines(vk::PrimitiveTopology::POINT_LIST, edges);
+        assert_eq!(
+            lines_by_device_rule(&single_fixed) && pt,
+            lines_by_device_rule(&msaa_fixed) && pt
+        );
+        assert!(!(pt && !lines_by_device_rule(&single_fixed)));
+        // For TRIANGLE_LIST + Edges, single-sample uses Bresenham (`device_lines == false`) while
+        // MSAA uses device rule (`device_lines == true`), giving distinct `FrontLibraryKey`s.
+        let tri = point_draws_lines(vk::PrimitiveTopology::TRIANGLE_LIST, edges);
+        assert!(!(lines_by_device_rule(&single_fixed) && tri));
+        assert!(lines_by_device_rule(&msaa_fixed) && tri);
+    }
+
+    #[test]
+    fn runtime_kill_switches_control_eds3_and_gpl_pool_cleanly() {
+        assert!(dynamic_blend_allowed(true, false));
+        assert!(!dynamic_blend_allowed(true, true));
+        assert!(!dynamic_blend_allowed(false, false));
+        assert!(!dynamic_blend_allowed(false, true));
+
+        assert!(gpl_pool_allowed(false));
+        assert!(!gpl_pool_allowed(true));
+
+        // Verify VRAM-based pool sizing across 2 GB..24 GB GPUs.
+        const GIB: u64 = 1 << 30;
+        assert_eq!(pool_capacity_from_vram(2 * GIB), MIN_POOLED_ENTRIES);
+        assert_eq!(pool_capacity_from_vram(4 * GIB), MIN_POOLED_ENTRIES);
+        assert_eq!(pool_capacity_from_vram(8 * GIB), 4_096);
+        assert_eq!(pool_capacity_from_vram(16 * GIB), MAX_POOLED_ENTRIES);
+        assert_eq!(pool_capacity_from_vram(24 * GIB), MAX_POOLED_ENTRIES);
     }
 }

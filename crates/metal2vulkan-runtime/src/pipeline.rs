@@ -60,7 +60,7 @@
 //! a first use) and the first-use waits that waited for it.
 
 use crate::arrays::BINDINGS;
-use crate::cache::{self, Key};
+use crate::cache::{self, Key, ObservedShape, MAX_OBSERVED_LENGTHS};
 use crate::command_functions::{Encoded, Types};
 use crate::constants::Constants;
 use crate::counters::{FirstUse, Gauge, Metric, Origin, TranslatorCall, VariantMake, VariantStart};
@@ -633,6 +633,9 @@ pub(crate) enum Form {
 /// One translated module of a state, its interface, and the `VkPipeline`s made of it so far.
 pub(crate) struct Kernel {
     code: Code,
+    /// Stable 64-bit hash of the kernel's SPIR-V module (`0` for heavy stage-bound kernels), used
+    /// to key advisory observed dispatch variants across contexts and restarts.
+    module_key: u64,
     /// The module's entry point.
     entry: &'static CStr,
     pub(crate) interface: Interface,
@@ -2869,6 +2872,11 @@ impl ComputePipelineState {
         };
         let core = &compiled.core;
         let variant = compiled.dispatch_key(module, local, lengths);
+        if matches!(compiled.first_use(variant), FirstUse::Variant) && !kernel.is_heavy() {
+            if let Some(shape) = observed_shape_of(variant) {
+                core.caches.record_observed_variant(kernel.module_key, shape);
+            }
+        }
         match kernel.make_ahead(core, variant, VariantStart::Ahead) {
             Ok(Some(nanos)) => core.counters.made_ahead(nanos),
             Err(error) if past_stage_bound(&error) => return Err(error),
@@ -3148,6 +3156,7 @@ impl ComputePipelineState {
     ) -> Result<ComputePipelineState, Error> {
         let core = Arc::clone(device.core());
         let whole = Kernel {
+            module_key: Key::of(words).raw(),
             code: Code::Module(words.into()),
             entry: c"main",
             interface,
@@ -3309,6 +3318,49 @@ impl PipelineInner {
     }
 }
 
+/// Encodes a [`Module`] as a stable `u8` tag for advisory [`ObservedShape`] persistence.
+fn module_to_u8(module: Module) -> u8 {
+    match module {
+        Module::Whole => 0,
+        Module::Tiles => 1,
+        Module::Partial => 2,
+        Module::Emulated => 3,
+        Module::EmulatedPartial => 4,
+    }
+}
+
+/// Decodes an advisory [`ObservedShape`] `u8` tag back into a [`Module`].
+fn module_from_u8(tag: u8) -> Option<Module> {
+    match tag {
+        0 => Some(Module::Whole),
+        1 => Some(Module::Tiles),
+        2 => Some(Module::Partial),
+        3 => Some(Module::Emulated),
+        4 => Some(Module::EmulatedPartial),
+        _ => None,
+    }
+}
+
+/// Converts a [`DispatchVariant`] into an advisory [`ObservedShape`], or `None` if it takes more
+/// than [`MAX_OBSERVED_LENGTHS`] dynamic threadgroup-memory arguments.
+fn observed_shape_of(variant: DispatchVariant) -> Option<ObservedShape> {
+    let slice = variant.lengths.as_slice();
+    if slice.len() > MAX_OBSERVED_LENGTHS {
+        return None;
+    }
+    let mut lengths = [0u32; MAX_OBSERVED_LENGTHS];
+    for (dst, &src) in lengths.iter_mut().zip(slice.iter()) {
+        *dst = src;
+    }
+    Some(ObservedShape {
+        module: module_to_u8(variant.module),
+        local: variant.local,
+        imageblock: variant.lengths.imageblock,
+        lengths_len: slice.len() as u8,
+        lengths,
+    })
+}
+
 impl Compiled {
     /// The kernel's own threadgroup memory: Metal's `staticThreadgroupMemoryLength` of the
     /// content ([`ComputePipelineState::static_threadgroup_memory_length`]), which a refusal of
@@ -3318,8 +3370,11 @@ impl Compiled {
     }
 
     /// Makes the content's main pipelines on the calling thread where they are neither made nor
-    /// being made ([`ComputePipelineState::finish_pipeline`]), each counted as made. Err: the
-    /// first make's that failed, the call counted as failed.
+    /// being made ([`ComputePipelineState::finish_pipeline`]), each counted as made, then
+    /// best-effort pre-warms up to [`cache::MAX_OBSERVED_PER_KERNEL`] previously observed
+    /// non-`main` dispatch shapes for already-lowered non-heavy modules so the encoding thread
+    /// avoids `FirstUse::Variant` stalls. Err: the first main make's that failed, counted as
+    /// failed.
     fn finish(&self) -> Result<(), Error> {
         let core = &self.core;
         for (kernel, variant) in self.ahead().filter(|(kernel, _)| !kernel.is_heavy()) {
@@ -3332,7 +3387,84 @@ impl Compiled {
                 }
             }
         }
+        // Best-effort advisory pre-warming for previously observed non-`main` dispatch shapes
+        // across `whole` and any already-lowered variants. Errors are ignored so stale hints
+        // never fail `finish_pipeline()`.
+        self.prewarm_observed(&self.whole, None);
+        for module in [Module::Partial, Module::Emulated, Module::EmulatedPartial] {
+            if let Some(Lowered::Made(kernel, _)) = self.variant(module) {
+                self.prewarm_observed(kernel, Some(module));
+            }
+        }
         Ok(())
+    }
+
+    /// Best-effort pre-warm of advisory observed dispatch shapes for `kernel`.
+    /// `expected` is `None` for `self.whole` (`Module::Whole | Module::Tiles`) and `Some(variant)`
+    /// for a specific lowered non-whole variant module.
+    fn prewarm_observed(&self, kernel: &Kernel, expected: Option<Module>) {
+        if kernel.is_heavy() || kernel.module_key == 0 || !kernel.interface.has_effects {
+            return;
+        }
+        let core = &self.core;
+        let max_shared = core.limits.max_shared_memory;
+        let shapes = core.caches.observed_variants(kernel.module_key);
+        for obs in shapes {
+            let Some(module) = module_from_u8(obs.module) else {
+                continue;
+            };
+            match expected {
+                None => {
+                    if !matches!(module, Module::Whole | Module::Tiles) {
+                        continue;
+                    }
+                    if module == Module::Tiles && !matches!(self.form, Form::Tiled) {
+                        continue;
+                    }
+                }
+                Some(want) => {
+                    if module != want {
+                        continue;
+                    }
+                }
+            }
+            if size_checked(&kernel.interface, obs.local).is_err() {
+                continue;
+            }
+            if kernel.interface.imageblock.is_some() && imageblock_checked(obs.imageblock).is_err()
+            {
+                continue;
+            }
+            let len_count = usize::from(obs.lengths_len);
+            if len_count != kernel.interface.threadgroups.len() || len_count > MAX_OBSERVED_LENGTHS
+            {
+                continue;
+            }
+            let mut pairs = [(0u32, 0u32); MAX_OBSERVED_LENGTHS];
+            for (slot, (&index, &length)) in pairs
+                .iter_mut()
+                .zip(kernel.interface.threadgroups.iter().zip(obs.lengths.iter()))
+                .take(len_count)
+            {
+                *slot = (index, length);
+            }
+            let set = Sizes {
+                lengths: &pairs[..len_count],
+                imageblock: obs.imageblock,
+            };
+            let Ok(lengths) =
+                threadgroup_memory(kernel, set, obs.local, (self.static_length(), max_shared))
+            else {
+                continue;
+            };
+            let variant = self.dispatch_key(module, obs.local, lengths);
+            if self.main == Some(variant) || self.ragged == Some(variant) {
+                continue;
+            }
+            if let Ok(Some(nanos)) = kernel.make_ahead(core, variant, VariantStart::Ahead) {
+                core.counters.made_ahead(nanos);
+            }
+        }
     }
 
     /// The content's variant whose module `module` is, where it is lowered: none for its own.
@@ -3552,12 +3684,16 @@ impl Kernel {
         };
         let stage = pipeline.stage;
         let heavy = Heavy::of(&stage);
-        let code = match heavy {
-            Some(heavy) => Code::Heavy(heavy),
-            None => Code::Module(stage.spirv),
+        let (code, module_key) = match heavy {
+            Some(heavy) => (Code::Heavy(heavy), 0),
+            None => {
+                let key = Key::of(&stage.spirv).raw();
+                (Code::Module(stage.spirv), key)
+            }
         };
         Ok(Kernel {
             code,
+            module_key,
             entry: stage.entry_point,
             interface,
             origin: Origin::kernel(&descriptor.kernel, began),
@@ -3622,6 +3758,12 @@ impl Kernel {
         }
         let start = VariantStart::FirstUse;
         let pipeline = self.make_pending(core, more, variant, start, Some(began), &mut hold)?;
+        let kind = site();
+        if matches!(kind, FirstUse::Variant) && !self.is_heavy() {
+            if let Some(shape) = observed_shape_of(variant) {
+                core.caches.record_observed_variant(self.module_key, shape);
+            }
+        }
         waited(core);
         Ok(pipeline)
     }
@@ -3875,19 +4017,17 @@ impl Kernel {
             };
         match &self.code {
             Code::Module(_) => {
-                let info = vk::ShaderModuleCreateInfo::default().code(&words);
-                // SAFETY: the words are the translator's SPIR-V with its specialization constants
-                // fixed, for the features device creation enabled.
-                let module = unsafe { core.device.create_shader_module(&info, None) }
-                    .map_err(Error::vulkan("vkCreateShaderModule"))?;
+                let (module, _, pooled) = core.shader_modules.get_or_create(core, &words)?;
                 let call = "vkCreateComputePipelines";
                 let key = self.key(&words);
                 let made = made_through_cache(core, &self.origin, key, call, |cache, feedback| {
                     create(module, cache, vk::PipelineCreateFlags::empty(), feedback)
                 });
-                // SAFETY: the module is the device's, and the create that used it has returned; a
-                // module may be destroyed while pipelines made of it are in use.
-                unsafe { core.device.destroy_shader_module(module, None) };
+                if !pooled {
+                    // SAFETY: the module is unpooled and the create that used it has returned; a
+                    // module may be destroyed while pipelines made of it are in use.
+                    unsafe { core.device.destroy_shader_module(module, None) };
+                }
                 made
             }
             Code::Heavy(heavy) => {
