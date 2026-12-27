@@ -2305,10 +2305,10 @@ pub(crate) mod on_device {
             let queue = device.new_command_queue(4).expect("a queue");
             let draw = |result: Result<(), Error>| result.unwrap_or_else(|e| panic!("{name}: {e}"));
             let counters = device.counters();
-            // The first command buffer's submission records two barriers more than the second's:
-            // its upload's, which moves the two new images from undefined to their home layouts
-            // in one and ends in the other, and one more where it clears a new image the runtime
-            // placed between its move and its home.
+            // The first command buffer's submission records one barrier more than the second's
+            // where its upload only moves the two new images from undefined to their home layouts
+            // (a pure layout home elides the redundant trailing host barrier), and three more where
+            // it also clears a new image the runtime placed between its move and its home.
             let moves = if device.core().capabilities.unified_layouts {
                 0
             } else {
@@ -2318,7 +2318,7 @@ pub(crate) mod on_device {
             // own on a device with the feedback loop, and a barrier after it.
             let apart = u64::from(device.core().capabilities.feedback_loop);
             for (load, first, color_of, barriers) in [
-                (crate::LoadAction::Clear, 3, BLUE, 3 + moves + apart),
+                (crate::LoadAction::Clear, 3, BLUE, 2 + moves + apart),
                 (crate::LoadAction::Load, 6, WHITE, 1 + moves),
             ] {
                 settled(&device);
@@ -2341,9 +2341,9 @@ pub(crate) mod on_device {
                         after.passes - before.passes,
                         after.bytes_copied - before.bytes_copied,
                     ),
-                    (1, barriers + u64::from(cleared), 1, 0),
+                    (1, barriers + 2 * u64::from(cleared), 1, 0),
                     "{name}: {load:?}: submissions, barriers (the first command buffer's upload \
-                     moves the new images from undefined to home and ends), passes, bytes copied"
+                     moves the new images from undefined to home), passes, bytes copied"
                 );
                 assert_eq!(read(&color, 4), texels(|_, _| color_of), "{name}: {load:?}");
                 if depth.unit().is_some() {

@@ -230,6 +230,8 @@ impl RenderCommandEncoder {
             planes_read: _,
             planes_late: _,
             pixel_owed: _,
+            color_aliases: _,
+            feedback_dirty: _,
             cleared: _,
             unordered: _,
             read_alone: _,

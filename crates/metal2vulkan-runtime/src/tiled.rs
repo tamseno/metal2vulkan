@@ -214,6 +214,44 @@ pub(crate) unsafe fn record(
     if fills.is_empty() {
         return;
     }
+    // Fast zero-allocation path for the common single single-level tiled fill.
+    if fills.len() == 1 && fills[0].levels == 1 {
+        let fill = &fills[0];
+        let away = [fill
+            .barrier(0..1, vk::ImageLayout::UNDEFINED, fill.into_layout)
+            .src_stage_mask(S::ALL_COMMANDS)
+            .src_access_mask(IMAGE_WRITES)
+            .dst_stage_mask(S::COPY | S::BLIT | S::CLEAR)
+            .dst_access_mask(A::TRANSFER_WRITE)];
+        let back = [fill
+            .barrier(0..1, fill.into_layout, fill.home)
+            .src_stage_mask(S::COPY | S::BLIT | S::CLEAR)
+            .src_access_mask(A::TRANSFER_WRITE)
+            .dst_stage_mask(S::ALL_COMMANDS)
+            .dst_access_mask(IMAGE_ACCESSES)];
+        // SAFETY: as below, single fill of one level.
+        unsafe {
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default().image_memory_barriers(&away),
+            );
+            device.cmd_copy_buffer_to_image(
+                command,
+                fill.buffer,
+                fill.image,
+                fill.into_layout,
+                &[fill.region],
+            );
+            counters.tiled_filled(fill.bytes);
+            device.cmd_pipeline_barrier2(
+                command,
+                &vk::DependencyInfo::default().image_memory_barriers(&back),
+            );
+        }
+        counters.count_by(cause, 2);
+        counters.count_by(Metric::HomeMoves, home_moves(&away) + home_moves(&back));
+        return;
+    }
     let levels = fills.iter().map(Fill::chained).max().unwrap_or(1);
     // Every level is written whole, so each moves from the undefined layout, after every earlier
     // use of the image. Earlier writes of the buffer are visible already: every command buffer ends

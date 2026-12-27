@@ -85,7 +85,7 @@ use crate::error::Error;
 use crate::kept::{AddressHasher, ByKind};
 use crate::memory::Block;
 use crate::over::{self, Back, ManagedOvers};
-use crate::record::{self, Reach, Recorder};
+use crate::record::Recorder;
 use crate::submit::COPY_RUN;
 use crate::texture::{Image, OverCopy, TextureInner, TextureObject};
 use ash::vk;
@@ -761,9 +761,11 @@ fn record_in(
     named: &[Modified],
     into: &[OverCopy],
 ) -> Result<vk::CommandBuffer, Error> {
+    const INLINE_REGIONS: usize = 8;
     let device = &core.device;
     let command = recorder.next(core)?;
-    let mut regions: Vec<vk::BufferCopy> = Vec::new();
+    let mut inline = [vk::BufferCopy::default(); INLINE_REGIONS];
+    let mut spill: Vec<vk::BufferCopy> = Vec::new();
     // SAFETY: the command buffer is recording, and only this thread has it; the consumers'
     // blocks' and the device copies' buffers have transfer usage, each region lies in them, and
     // what takes the copy-in keeps each block and device copy until it retires; each image is in
@@ -772,19 +774,45 @@ fn record_in(
         for modified in named {
             let (from, base) = modified.cpu.memory.range(modified.offset);
             let (to, _) = modified.copy.range(0);
-            regions.clear();
-            regions.extend(
-                (modified.ranges.iter()).map(|&(start, end)| vk::BufferCopy {
-                    src_offset: base + start,
-                    dst_offset: modified.copy.range(start).1,
-                    size: end - start,
-                }),
-            );
-            device.cmd_copy_buffer(command, from, to, &regions);
+            let count = modified.ranges.len();
+            if count <= INLINE_REGIONS {
+                for (slot, &(start, end)) in inline.iter_mut().zip(&modified.ranges) {
+                    *slot = vk::BufferCopy {
+                        src_offset: base + start,
+                        dst_offset: modified.copy.range(start).1,
+                        size: end - start,
+                    };
+                }
+                device.cmd_copy_buffer(command, from, to, &inline[..count]);
+            } else {
+                spill.clear();
+                spill.extend(
+                    (modified.ranges.iter()).map(|&(start, end)| vk::BufferCopy {
+                        src_offset: base + start,
+                        dst_offset: modified.copy.range(start).1,
+                        size: end - start,
+                    }),
+                );
+                device.cmd_copy_buffer(command, from, to, &spill);
+            }
         }
         match into.is_empty() {
             true => {
-                record::barrier(device, command, Reach::Commands);
+                // Earlier commands on the queue are already ordered before this copy-in by their
+                // own end barriers; this command buffer only executes `vkCmdCopyBuffer` writes, so
+                // narrowing the source scope to `COPY / TRANSFER_WRITE` avoids stalling unrelated
+                // shader stages while keeping all copy writes visible to every later command.
+                let barrier = [vk::MemoryBarrier2::default()
+                    .src_stage_mask(vk::PipelineStageFlags2::COPY)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_access_mask(
+                        vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                    )];
+                device.cmd_pipeline_barrier2(
+                    command,
+                    &vk::DependencyInfo::default().memory_barriers(&barrier),
+                );
                 core.counters.count(Metric::UploadBarriers);
             }
             false => {

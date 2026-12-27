@@ -439,12 +439,30 @@ impl BlitCommandEncoder {
             true => Reached::Texture(destination.object()),
             false => destination.copied_into(&copy.to, copy.aspect),
         };
+        let full_overwrite = !same
+            && !Arc::ptr_eq(source.object().imaged(), destination.object().imaged())
+            && chroma.1.is_none()
+            && destination.object().writes_whole(&copy.to, copy.aspect);
+        let unhomed = self.building().unhomed_mark();
+        if full_overwrite {
+            self.building().note_full_overwrite(destination);
+        }
         let moves = copy.moves(source, destination);
         if let Some(unit) = sides.0.unit.filter(|_| copy.from.size != copy.to.size) {
-            return self.copy_through_a_block((source, destination), into, &copy, &moves, unit);
+            let result =
+                self.copy_through_a_block((source, destination), into, &copy, &moves, unit);
+            if result.is_err() {
+                self.building().cancel_full_overwrites(unhomed);
+            }
+            return result;
         }
         let commands = copy.regions().map(|region| [region]);
-        self.record_texture_copies(source, destination, into, copy.layouts(), &moves, commands)?;
+        if let Err(error) =
+            self.record_texture_copies(source, destination, into, copy.layouts(), &moves, commands)
+        {
+            self.building().cancel_full_overwrites(unhomed);
+            return Err(error);
+        }
         // Two textures held as their planes copy their chroma planes too, as this call does.
         match chroma {
             (Some((source, from, size)), Some((destination, to, _))) => {
@@ -1365,7 +1383,17 @@ impl BlitCommandEncoder {
             true => texture.copied_into(&copy.placed, copy.unit.aspect),
             false => Reached::Texture(texture.object()),
         };
-        let command = building.touch(&sides((texture, reached), buffer, into_image))?;
+        let unhomed = building.unhomed_mark();
+        if into_image && texture.object().writes_whole(&copy.placed, copy.unit.aspect) {
+            building.note_full_overwrite(texture);
+        }
+        let command = match building.touch(&sides((texture, reached), buffer, into_image)) {
+            Ok(command) => command,
+            Err(error) => {
+                building.cancel_full_overwrites(unhomed);
+                return Err(error);
+            }
+        };
         if into_image {
             building.copies_into(texture);
         }
