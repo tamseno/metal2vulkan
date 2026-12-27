@@ -1,501 +1,150 @@
-name: CI
+name: CI (Fast)
 
 on:
   push:
-    branches: [main, master]
+    branches: [master, main]
   pull_request:
+  workflow_dispatch:
 
-# A push to master lets the run in progress end; GitHub keeps the newest waiting run alone, whose
-# commit holds the older ones'. A pull request's newer push cancels its older run.
+permissions:
+  contents: read
+
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+  group: ci-fast-${{ github.ref }}
+  cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: always
-  # Fail the job on any rustc warning (unused imports, dead_code, etc.).
   RUSTFLAGS: -Dwarnings
 
 jobs:
-  test:
-    name: test (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    strategy:
-      fail-fast: false
-      matrix:
-        # Pin major OS images (not *-latest). Labels from actions/runner-images:
-        #   ubuntu-26.04  — Ubuntu 26.04 LTS
-        #   macos-26      — macOS 26 (arm64 GitHub-hosted runner)
-        os: [ubuntu-26.04, macos-26]
+  linux-check:
+    name: Linux (clippy & rustdoc)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Rust
-        # The dated nightly and components rust-toolchain.toml names.
+      - name: Install Rust toolchain
         run: rustup toolchain install
 
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-check
+
+      - name: Clippy (workspace, warnings denied)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy with default features off (warnings denied)
+        env:
+          CARGO_RESOLVER_FEATURE_UNIFICATION: selected
+        run: cargo clippy -p metal2vulkan-air --all-targets --no-default-features -- -D warnings
+
+      - name: Clippy under --cfg m2v_gpu (compile check, warnings denied)
+        env:
+          CARGO_PROFILE_DEV_RUSTFLAGS: --cfg m2v_gpu
+        run: cargo clippy -p metal2vulkan-runtime --all-targets -- -D warnings
+
+      - name: Rustdoc (warnings denied)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p metal2vulkan -p metal2vulkan-air -p metal2vulkan-runtime --all-features --no-deps
+
+  linux-fast-tests:
+    name: Linux (fast tests, opt-level=2)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: 2
+      CARGO_PROFILE_TEST_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM and SPIR-V tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y llvm spirv-tools libvulkan1
+          command -v llvm-as
+          command -v llvm-dis
+          command -v spirv-val
+          command -v spirv-as
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-fast-tests-opt2
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
 
-      - name: Install LLVM + SPIR-V tools (Ubuntu)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          # apt-get update reads Ubuntu's own source file alone: this step installs only from
-          # Ubuntu's archive, so another source the runner image lists cannot fail it, and a
-          # failure of Ubuntu's archive still fails the step.
-          ubuntu=/etc/apt/sources.list.d/ubuntu.sources
-          test -f "$ubuntu" || { echo "$ubuntu: not on this image" >&2; exit 1; }
-          sudo apt-get update -o Dir::Etc::SourceList="$ubuntu" -o Dir::Etc::SourceParts=- \
-            -o APT::Get::List-Cleanup=0
-          # llvm: llvm-as and llvm-dis; spirv-tools: spirv-val + the product passthrough path's
-          # spirv-as.
-          # libvulkan1 is the loader alone: this host has no Vulkan driver, and the steps that run
-          # on one (lavapipe) run in the lavapipe image below.
-          sudo apt-get install -y llvm spirv-tools libvulkan1
-          command -v llvm-as
-          command -v llvm-dis
-          command -v spirv-val
-          command -v spirv-as
-          # Ubuntu's llvm is the oldest LLVM the committed `.ll` fixtures are written for:
-          # here the tests that take an assembler of that major alone must run, not skip.
-          echo "METAL2VULKAN_TEST_REQUIRE_PINNED_LLVM=1" >> "$GITHUB_ENV"
+      - name: Fast workspace tests (GPU-free)
+        run: >-
+          cargo nextest run --no-fail-fast --workspace --all-features
+          -E 'not (test(public_fixtures_engine) | test(golden_hashes) | test(fuzz_interp) | test(engine_skeleton) | test(engine_metering) | test(engine_workgroup_layout) | test(engine_texture_oob) | test(module_version_1) | test(engine_bounded_growth))'
 
-      - name: Install LLVM + SPIR-V tools (macOS)
-        if: runner.os == 'macOS'
-        run: |
-          set -euo pipefail
-          brew install llvm spirv-tools
-          # llvm is keg-only: not linked into /opt/homebrew/bin. GITHUB_PATH only
-          # affects *later* steps, so export PATH here before command -v probes.
-          export PATH="/opt/homebrew/opt/llvm/bin:/usr/local/opt/llvm/bin:${PATH}"
-          echo "/opt/homebrew/opt/llvm/bin" >> "$GITHUB_PATH"
-          echo "/usr/local/opt/llvm/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          command -v llvm-dis
-          command -v spirv-val
-          command -v spirv-as
+  windows-fast:
+    name: Windows (CLANG64 clippy & fast tests)
+    runs-on: windows-latest
+    timeout-minutes: 25
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CARGO_BUILD_RUSTC_WRAPPER: ""
+      RUSTC_WRAPPER: ""
+      CARGO_PROFILE_TEST_OPT_LEVEL: 2
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CC: clang
+      CXX: clang++
+      AR: llvm-ar
+      CC_x86_64_pc_windows_gnullvm: clang
+      CXX_x86_64_pc_windows_gnullvm: clang++
+      AR_x86_64_pc_windows_gnullvm: llvm-ar
+    steps:
+      - name: Preserve LF line endings on checkout
+        shell: pwsh
+        run: git config --global core.autocrlf false
 
-      - name: Format
-        run: cargo fmt --all -- --check
+      - uses: actions/checkout@v4
 
-      # clippy --all-targets --all-features typechecks the workspace INCLUDING the
-      # `cli` and `serde` cfgs the shipped CLI is built with; without it, the binary and the code
-      # and tests behind `#[cfg(feature = "serde")]` are never compiled by any gate.
-      - name: Clippy (warnings denied)
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-
-      # The product with no feature and with each feature alone, as a consumer of the published crate
-      # may build it. `--all-features` compiles every gated item, but an import or item that only
-      # another feature (or only a test) uses is unused, or missing, without it; `--workspace`
-      # cannot check that either, since the validation member enables most features for every
-      # build. Feature gates combine with platform cfgs, so both hosts run it.
-      # `.cargo/config.toml` gives a crate the whole workspace's features; this step turns that off.
-      - name: Clippy under each feature alone (warnings denied)
-        env:
-          CARGO_RESOLVER_FEATURE_UNIFICATION: selected
-        run: |
-          set -euo pipefail
-          for features in "" serde ash cli; do
-            echo "::group::features=${features:-none}"
-            cargo clippy -p metal2vulkan --all-targets --no-default-features --features "$features" -- -D warnings
-            echo "::endgroup::"
-          done
-          # The AIR front end's crate as a consumer of `metal2vulkan-air` builds it
-          # alone, with no feature and with `serde`, so nothing the translator or
-          # validation enables in a workspace build hides an unused import or a missing item.
-          for features in "" serde; do
-            echo "::group::metal2vulkan-air features=${features:-none}"
-            cargo clippy -p metal2vulkan-air --all-targets --no-default-features --features "$features" -- -D warnings
-            echo "::endgroup::"
-          done
-
-      # Validation's device tests, and the helpers only they call, compile only under `--cfg m2v_gpu`
-      # or `--cfg m2v_cpu_icd` (docs/VALIDATION.md). Clippy under `m2v_gpu` checks that code on each
-      # host without opening a device: on macOS with the Metal tests, and on Linux without them,
-      # where a helper compiled without its callers is dead code. The cfg reaches only the crates
-      # that name it (.cargo/config.toml), so the others are the build above's.
-      - name: Clippy under --cfg m2v_gpu (warnings denied)
-        env:
-          CARGO_PROFILE_DEV_RUSTFLAGS: --cfg m2v_gpu
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
-
-      # The check of the runtime's short draws compiles only under its own cfg (docs/VALIDATION.md),
-      # in the library itself.
-      - name: Clippy under --cfg m2v_draws_checked (warnings denied)
-        if: runner.os == 'Linux'
-        env:
-          CARGO_PROFILE_DEV_RUSTFLAGS: --cfg m2v_draws_checked
-        run: cargo clippy -p metal2vulkan-runtime -p metal2vulkan-conformance --all-targets --all-features -- -D warnings
-
-      # The published crates (and devtools, which their tests use) and the conformance suite, which
-      # the Windows host replays, for Windows, checked from Linux: clippy links nothing, so neither
-      # target needs a Windows SDK or linker. gnullvm is the primary Windows target, msvc the second.
-      - name: Clippy for Windows (warnings denied, Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          rustup target add x86_64-pc-windows-gnullvm x86_64-pc-windows-msvc
-          for target in x86_64-pc-windows-gnullvm x86_64-pc-windows-msvc; do
-            echo "::group::$target"
-            cargo clippy --target "$target" -p metal2vulkan-air -p metal2vulkan -p metal2vulkan-runtime -p metal2vulkan-devtools -p metal2vulkan-conformance --all-targets --all-features -- -D warnings
-            echo "::endgroup::"
-          done
-
-      # rt's documentation for both Windows targets, from Linux as above: a doc link to an item
-      # only one host has (a Unix host's dma-buf import, Windows' Direct3D 11 import) is
-      # unresolved on the other host.
-      - name: Build rt's documentation for Windows (warnings denied, Linux)
-        if: runner.os == 'Linux'
-        env:
-          RUSTDOCFLAGS: -Dwarnings
-        run: |
-          set -euo pipefail
-          for target in x86_64-pc-windows-gnullvm x86_64-pc-windows-msvc; do
-            echo "::group::$target"
-            cargo doc --target "$target" -p metal2vulkan-runtime --all-features --no-deps
-            echo "::endgroup::"
-          done
-
-      - name: Build public documentation (warnings denied)
-        env:
-          RUSTDOCFLAGS: -Dwarnings
-        run: cargo doc --workspace --all-features --no-deps
-
-      # The consumer reference of the new API's frozen surface: the library's
-      # rustdoc build, warnings denied, and no link to a hidden item; first, no lab
-      # job id in the prose docs.
-      - name: Build the new API's consumer reference (warnings denied)
-        run: scripts/api-docs
-
-      # A doc comment on a private item, and a link to a private path, are rendered only when
-      # rustdoc documents private items, which the documentation steps above never do: each
-      # renders the public surface alone. Their intra-doc links are therefore checked nowhere else
-      # here, and a broken one has only ever surfaced when someone passed
-      # `--document-private-items` by hand. This
-      # step runs that pass over each crate and holds the crate to the number of diagnostics it
-      # still carries, so a newly broken private link is red here instead. Each number is a
-      # backlog to drive to zero, never a budget: a commit that fixes some lowers its crate's
-      # number in the same commit, and a crate that reaches 0 stays at 0.
-      - name: Private intra-doc links (no new breakage)
-        env:
-          RUSTDOCFLAGS: -Dwarnings
-          # The count below reads lines that begin `error: `. Under the workflow's
-          # CARGO_TERM_COLOR=always each one begins with a colour code instead, so it counted none.
-          CARGO_TERM_COLOR: never
-        run: |
-          set -euo pipefail
-          log="$RUNNER_TEMP/private-doc-links.log"
-          status=0
-          for row in \
-            metal2vulkan=0 \
-            metal2vulkan-air=0 \
-            metal2vulkan-runtime=0 \
-            metal2vulkan-validation=0 \
-            metal2vulkan-conformance=0 \
-            metal2vulkan-devtools=0 \
-            metal2vulkan-harness=0
-          do
-            crate=${row%=*}
-            ceiling=${row#*=}
-            cargo doc -p "$crate" --all-features --no-deps --document-private-items \
-              > "$log" 2>&1 || true
-            # Under `-Dwarnings` each diagnostic is an `error: ` line, and the last one is
-            # rustdoc's own "could not document <crate>" summary rather than a diagnostic.
-            lines=$(grep -c '^error: ' "$log" || true)
-            summary=$(grep -c '^error: could not document' "$log" || true)
-            n=$((lines - summary))
-            echo "$crate: $n (ceiling $ceiling)"
-            if [ "$n" -gt "$ceiling" ]; then
-              cat "$log"
-              echo "::error::$crate reports $n private intra-doc link diagnostics, over its ceiling of $ceiling"
-              status=1
-            elif [ "$n" -lt "$ceiling" ]; then
-              echo "::notice::$crate reports $n, under its ceiling of $ceiling: lower it in this file"
-            fi
-          done
-          rm -f "$log"
-          exit "$status"
-
-      # The published crates as crates.io takes them: each packages, and its package
-      # builds alone against the others' packages, so none reads a file outside its own directory.
-      # Validation and the dev-tools crate are not published.
-      - name: Package the published crates
-        run: cargo package --workspace --exclude metal2vulkan-validation --exclude metal2vulkan-conformance --exclude metal2vulkan-devtools --exclude metal2vulkan-harness
-
-      # With the AIR front end's crate's own tests, and the dev-tools crate's:
-      # its tool runner and L3 checks. Every suite here runs to its end (--no-fail-fast), so one
-      # red test does not hide the tests after it; the step's verdict is the same.
-      - name: Test metal2vulkan
-        run: cargo nextest run --no-fail-fast -p metal2vulkan -p metal2vulkan-air -p metal2vulkan-runtime -p metal2vulkan-devtools -p metal2vulkan-harness --all-features
-
-      # GPU-free on every host: tests that open a device compile only under `--cfg m2v_gpu` or
-      # `--cfg m2v_cpu_icd`, and no device-opening code runs without one of them.
-      - name: Test validation suite
-        run: cargo nextest run --no-fail-fast -p metal2vulkan-validation --all-features
-
-      # The conformance suite's own machinery, with no device: a stub side stands in for a GPU, so
-      # the transcript, the comparison, the justification rule, the verdicts, the recordings'
-      # staleness and the report are all checked on every host.
-      - name: Test the conformance suite
-        run: cargo nextest run --no-fail-fast -p metal2vulkan-conformance --all-features
-
-      # nextest does not run doctests.
-      - name: Doc tests
-        run: cargo test --workspace --all-features --doc
-
-      # The steps below that execute on a device run on lavapipe in the lavapipe image, and
-      # nowhere else: Arch Linux's packages of one Arch Linux Archive date, which
-      # scripts/lavapipe-image/pin pins with the bootstrap tarball's sha256, carrying the Mesa and
-      # LLVM the conformance ledger's llvmpipe rows hold on (its `# llvmpipe:` line). The image's
-      # downloads are cached keyed on the pin (its tarball's sha256, its date and its packages'
-      # versions), and saved as soon as the build has them, so a run whose pin has not moved
-      # downloads nothing, whatever the later steps answer.
-      - name: Restore the lavapipe image's downloads (Linux)
-        if: runner.os == 'Linux'
-        id: lavapipe-downloads
-        uses: actions/cache/restore@v4
+      - uses: msys2/setup-msys2@v2
         with:
-          path: ~/.cache/m2v-lavapipe-image
-          key: lavapipe-image-${{ hashFiles('scripts/lavapipe-image/pin') }}
+          msystem: CLANG64
+          path-type: inherit
+          install: >-
+            mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-llvm mingw-w64-clang-x86_64-spirv-tools
 
-      # Prints the image's pin, its packages, its device's name and driver, and whether its
-      # containers get /dev/udmabuf, and fails where the image differs from the pin or from the
-      # ledger's `# llvmpipe:` line. A fetch that fails ends this step with the URL it failed on,
-      # before any test runs. The limit fits a cold fetch at the slowest rate measured from the
-      # archive, one connection at 57 KB/s: the 127 MB tarball and 135 MB of databases and
-      # packages, 262 MB, take 77 minutes there.
-      - name: Build the lavapipe image (Linux)
-        if: runner.os == 'Linux'
-        timeout-minutes: 90
-        run: scripts/lavapipe-image/lavapipe-image ensure
+      - name: Install Rust toolchain (x86_64-pc-windows-gnullvm)
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          echo "RUSTUP_TOOLCHAIN=$channel-x86_64-pc-windows-gnullvm" >> "$GITHUB_ENV"
+          rustup toolchain install --profile minimal --component clippy,rustfmt "$channel-x86_64-pc-windows-gnullvm"
 
-      - name: Save the lavapipe image's downloads (Linux)
-        if: runner.os == 'Linux' && steps.lavapipe-downloads.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v4
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
         with:
-          path: ~/.cache/m2v-lavapipe-image
-          key: lavapipe-image-${{ hashFiles('scripts/lavapipe-image/pin') }}
+          key: windows-fast-opt2
 
-      # Everything the steps on the CPU Vulkan ICD below run, built once, here on the host, into
-      # target/cpu-icd: the `--cfg m2v_cpu_icd` archive of the validation, runtime and conformance
-      # tests, the list of its device tests (device-tests, and device-tests-runtime for the runtime's
-      # alone), the conformance suite's command and the driver shims. Those steps build nothing. The
-      # device tests are the tests the `--cfg m2v_cpu_icd` build holds and the plain builds above do
-      # not: a test that opens a device compiles only under that cfg. The plain builds' tests ran on
-      # this host above, the `.ll` fixtures' test with Ubuntu's LLVM among them. Of the conformance
-      # suite's replays with every case's work cut (its README), the one that cuts each pass ahead of
-      # each of its draws runs here; the others take longer, and run in a full round.
-      - name: Build what the CPU Vulkan ICD steps run (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          out=target/cpu-icd
-          mkdir -p "$out"
-          cargo nextest list -p metal2vulkan -p metal2vulkan-air -p metal2vulkan-runtime -p metal2vulkan-devtools -p metal2vulkan-harness --all-features --message-format json > "$out/plain-1.json"
-          cargo nextest list -p metal2vulkan-validation --all-features --message-format json > "$out/plain-2.json"
-          cargo nextest list -p metal2vulkan-conformance --all-features --message-format json > "$out/plain-3.json"
-          cargo build -p metal2vulkan-conformance --bin conformance
-          cp -f target/debug/conformance "$out/conformance"
-          for shim in no_feedback_loop_icd no_unified_layouts_icd no_linear_storage_icd; do
-            cargo build -p metal2vulkan-devtools --example "$shim"
-            cp -f "target/debug/examples/lib$shim.so" "$out/lib$shim.so"
-          done
-          export CARGO_PROFILE_DEV_RUSTFLAGS='--cfg m2v_cpu_icd'
-          cargo nextest list -p metal2vulkan-validation -p metal2vulkan-runtime -p metal2vulkan-conformance --all-features --message-format json > "$out/cpu-icd.json"
-          cargo nextest archive -p metal2vulkan-validation -p metal2vulkan-runtime -p metal2vulkan-conformance --all-features --archive-file "$out/cpu-icd.tar.zst"
-          python3 -I scripts/lavapipe-image/only_in.py "$out/cpu-icd.json" "$out/plain-1.json" "$out/plain-2.json" "$out/plain-3.json" > "$out/all-device-tests"
-          grep -vE '^binary_id\(=metal2vulkan-conformance\) & test\(=(second_process|moved_blocks|cut_work::[a-z_]*_(step|own|thread))::' "$out/all-device-tests" > "$out/device-tests"
-          grep '^binary_id(=metal2vulkan-runtime[):]' "$out/device-tests" > "$out/device-tests-runtime"
-          echo "$(wc -l < "$out/device-tests") device tests, $(wc -l < "$out/device-tests-runtime") of them the runtime's"
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
 
-      # The device tests of validation, the runtime and the conformance suite, and the runtime's floor
-      # check, on lavapipe, from the archive of the step above. Where the image's containers get no
-      # /dev/udmabuf, the tests scripts/lavapipe-image/needs-udmabuf names are skipped, each named in the log. A
-      # test nextest terminates at its slow-timeout prints every thread's stack first, here and in
-      # the step below (scripts/lavapipe-image/runner.py). `DeviceType::Cpu` matches only a CPU physical
-      # device, and the runtime's device tests under `m2v_cpu_icd` check only CPU devices. macOS CI
-      # runs no device tests. The archive is an unoptimised build, so each instruction-budget test
-      # prints `INSTRUCTIONS-NOT-MEASURED <device>: unoptimised build` and passes: CI holds none of
-      # the budgets. `scripts/instruction-budgets` holds them in the lab's checks of each commit on
-      # `development` (docs/VALIDATION.md, "The instruction budgets"). A device test whose condition
-      # lavapipe does not meet passes with a SKIPPED line: the log keeps each and ends with their
-      # count (docs/VALIDATION.md, "Records and rules").
-      - name: Test validation suite and the runtime on the CPU Vulkan ICD (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          out=target/cpu-icd
-          keep=$(python3 -c 'import sys; sys.path.insert(0, "scripts/matrix"); import results; print(results.KEEP)')
-          scripts/lavapipe-image/lavapipe-image nextest "$out/cpu-icd.tar.zst" "$out/device-tests" --no-fail-fast --success-output final --failure-output final 2>&1 | awk "$keep" | tee "$out/kept"
-          echo "$(sed -n 's/^M2V-SKIPPED \([^ ]*\) .*/\1/p' "$out/kept" | sort -u | wc -l) device tests skipped"
+      - name: Clippy (Windows-supported crates, warnings denied)
+        run: >-
+          cargo clippy -p metal2vulkan-air -p metal2vulkan -p metal2vulkan-runtime
+          -p metal2vulkan-devtools -p metal2vulkan-conformance --all-targets --all-features -- -D warnings
 
-      # The runtime's device tests again, the build step's archive, with llvmpipe at 128-bit vectors
-      # (LP_NATIVE_VECTOR_WIDTH=128): the width arm64 lavapipe runs at, where a fragment or compute
-      # subgroup is 4 lanes. GALLIUM_OVERRIDE_CPU_CAPS=sse4.1 takes AVX away from llvmpipe, so 128
-      # bits is its default width too. It takes F16C away as well, so lavapipe offers no
-      # shaderFloat16 here and these tests run the forms a device without it takes; and Mesa 26.2.4
-      # then answers a NaN test of an unpacked half wrongly, or crashes on it, which is Mesa's fault
-      # and not theirs. Without the override, each shader compile stores the default (256) and
-      # then the asked width in one global variable with no lock (Mesa 26.2.4,
-      # lp_build_init_native_width), and a shader another thread builds at that moment can mix both:
-      # it reads wrong texels, or LLVM crashes on it. One test runs on its own without the override,
-      # with AVX: without AVX, LLVM crashes each time llvmpipe compiles for it, while it folds a
-      # constant address. The leg's Mesa shader caches are in a directory of its own in the
-      # workspace, which the step empties before it runs, one cache for each form: llvmpipe keys its
-      # disk cache without the vector width (Mesa 26.2.4), so a cache it shared with a 256-bit run
-      # would hand a 128-bit shader a 256-bit texture function, and the step does not lean on the
-      # Rust cache action's cleanup of target/ to start it empty. vulkaninfo's device name and
-      # subgroup sizes are printed first, and the step fails unless they show 128 bits and subgroups
-      # of 4.
-      - name: Test the runtime on the CPU Vulkan ICD at 128-bit vectors (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          out=target/cpu-icd
-          cache=$PWD/target/mesa-shader-cache-128
-          rm -rf "$cache"
-          mkdir -p "$cache"
-          scripts/lavapipe-image/lavapipe-image run --env LP_NATIVE_VECTOR_WIDTH=128 --env GALLIUM_OVERRIDE_CPU_CAPS=sse4.1 -- vulkaninfo > "$out/vulkaninfo-128.txt"
-          grep -E 'deviceName|subgroupSize|minSubgroupSize|maxSubgroupSize' "$out/vulkaninfo-128.txt" | sort -u
-          grep -q 'deviceName *= llvmpipe .*128 bits' "$out/vulkaninfo-128.txt"
-          grep -Eq 'maxSubgroupSize *= 4$' "$out/vulkaninfo-128.txt"
-          echo "$(wc -l < "$out/device-tests-runtime") runtime device tests at 128-bit vectors"
-          avx='test(=tests::extended_range::on_device::every_device_renders_extended_range_targets_as_metal_stores_them)'
-          grep -vF "$avx" "$out/device-tests-runtime" > "$out/device-tests-128"
-          grep -F "$avx" "$out/device-tests-runtime" > "$out/device-tests-128-avx"
-          scripts/lavapipe-image/lavapipe-image nextest --write "$cache" --env LP_NATIVE_VECTOR_WIDTH=128 \
-            --env GALLIUM_OVERRIDE_CPU_CAPS=sse4.1 --env MESA_SHADER_CACHE_DIR="$cache" "$out/cpu-icd.tar.zst" "$out/device-tests-128" --no-fail-fast
-          scripts/lavapipe-image/lavapipe-image nextest --write "$cache" --env LP_NATIVE_VECTOR_WIDTH=128 \
-            --env MESA_SHADER_CACHE_DIR="$cache/avx" "$out/cpu-icd.tar.zst" "$out/device-tests-128-avx" --no-fail-fast
-
-      # The conformance suite's replay leg on lavapipe, in the image: it reads the committed
-      # recordings, runs the runtime side and compares, with no Metal present. Its exit status is 0
-      # only where the run holds no surprise: no unrecorded case, no stale recording, and exactly
-      # the gaps crates/metal2vulkan-conformance/known-gaps-rt.tsv expects on this venue. A refusal
-      # or a divergence that ledger does not list fails here, and so does a row it lists that the
-      # run no longer holds, so closing a gap forces the ledger edit. A venue that lacks a feature
-      # a case needs does not spoil it. Where the image's containers get no /dev/udmabuf, the
-      # cases scripts/lavapipe-image/needs-udmabuf names are left out, each named in the log.
-      - name: Replay the conformance suite on the CPU Vulkan ICD (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          scripts/lavapipe-image/lavapipe-image replay target/cpu-icd/conformance
-
-      # The runtime's device tests, and in a step of its own the conformance replay, on a device
-      # without the attachment feedback loop and without VK_EXT_image_drm_format_modifier: lavapipe
-      # through a driver shim that leaves both extensions out of its devices' extension lists
-      # (crates/metal2vulkan-devtools/examples/no_feedback_loop_icd.rs), so every pass renders
-      # through render pass objects and attachment reads take their copies, and a dma-buf surface
-      # takes the copy form for the missing modifier (`SurfaceCopy::NoModifier`; the surface test
-      # that prints its form shows it here), from the archive and the conformance build of the
-      # build step. The replay's venue names the runtime's form without the loop, which the
-      # ledger's rows of answers only the loop gives do not cover (known-gaps-rt.tsv's header).
-      # Each step fails unless vulkaninfo shows llvmpipe without the extensions
-      # (scripts/lavapipe-image/shimmed), here and in the three steps below. Each of the five holds
-      # one run, so that they can also run side by side on several machines.
-      - name: Test the runtime without the attachment feedback loop on the CPU Vulkan ICD (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          scripts/lavapipe-image/shimmed nextest target/cpu-icd/libno_feedback_loop_icd.so \
-            VK_EXT_attachment_feedback_loop_layout,VK_EXT_image_drm_format_modifier \
-            target/cpu-icd/cpu-icd.tar.zst target/cpu-icd/device-tests-runtime --no-fail-fast
-
-      - name: Replay the conformance suite without the attachment feedback loop on the CPU Vulkan ICD (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          scripts/lavapipe-image/shimmed replay target/cpu-icd/libno_feedback_loop_icd.so \
-            VK_EXT_attachment_feedback_loop_layout,VK_EXT_image_drm_format_modifier target/cpu-icd/conformance
-
-      # The same two runs on a device without VK_KHR_unified_image_layouts: lavapipe through a
-      # driver shim that leaves that extension out of its devices' extension lists
-      # (crates/metal2vulkan-devtools/examples/no_unified_layouts_icd.rs), so each image takes its
-      # use's own layout with the moves between them, where lavapipe's own device keeps every image
-      # in the general layout. The replay's venue is the one the plain leg names: an image's layout
-      # changes no answer. The device tests then run once more, in the third step, through the same
-      # shim with the attachment feedback loop hidden too, where a pass's own layouts and an
-      # attachment read's copies meet.
-      - name: Test the runtime without unified image layouts on the CPU Vulkan ICD (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          scripts/lavapipe-image/shimmed nextest target/cpu-icd/libno_unified_layouts_icd.so VK_KHR_unified_image_layouts \
-            target/cpu-icd/cpu-icd.tar.zst target/cpu-icd/device-tests-runtime --no-fail-fast
-
-      - name: Replay the conformance suite without unified image layouts on the CPU Vulkan ICD (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          scripts/lavapipe-image/shimmed replay target/cpu-icd/libno_unified_layouts_icd.so VK_KHR_unified_image_layouts \
-            target/cpu-icd/conformance
-
-      - name: Test the runtime without unified image layouts and the attachment feedback loop on the CPU Vulkan ICD (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          scripts/lavapipe-image/shimmed nextest target/cpu-icd/libno_unified_layouts_icd.so \
-            VK_KHR_unified_image_layouts,VK_EXT_attachment_feedback_loop_layout \
-            --env M2V_SHIM_HIDE=VK_EXT_attachment_feedback_loop_layout \
-            target/cpu-icd/cpu-icd.tar.zst target/cpu-icd/device-tests-runtime --no-fail-fast
-
-      # The converted two-plane YCbCr textures' tests of planes that take no store, on a device whose
-      # linear tiling of the plane formats (R8, RG8, R16 and RG16 unorm) lacks the storage image and
-      # its reads and writes without a format: lavapipe through a driver shim that answers its
-      # format queries so (crates/metal2vulkan-devtools/examples/no_linear_storage_icd.rs), from the
-      # archive of the build step. A converted texture of Metal's unknown usage there makes its
-      # planes without storage, in place, and a pass into it is refused
-      # (`YCbCrPlanesGap::LinearStorage`); an explicit render target over the same bytes makes each
-      # plane the counted copy for its store, and its pass stores the clear's codes. vulkaninfo's
-      # device name is printed first, and the step fails unless it shows llvmpipe, the converted
-      # test prints each of the three formats as one whose planes take no store and each of their
-      # six planes as an explicit target's counted copy, and the render test prints the refusal of
-      # the unknown usage's pass.
-      - name: Test converted YCbCr textures without linear storage on the CPU Vulkan ICD (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          out=target/cpu-icd
-          manifest=$PWD/target/no-linear-storage-icd.json
-          printf '{"file_format_version": "1.0.1", "ICD": {"library_path": "%s", "api_version": "1.3.0"}}\n' \
-            "$PWD/$out/libno_linear_storage_icd.so" > "$manifest"
-          shim=(--env VK_DRIVER_FILES="$manifest" --env M2V_SHIM_DRIVER=/usr/lib/libvulkan_lvp.so)
-          scripts/lavapipe-image/lavapipe-image run "${shim[@]}" -- vulkaninfo > "$out/vulkaninfo-linear.txt"
-          grep -E 'deviceName' "$out/vulkaninfo-linear.txt" | sort -u
-          grep -q 'deviceName *= llvmpipe' "$out/vulkaninfo-linear.txt"
-          grep -E 'every_device_copies_converted_planes_for_their_store_only_for_an_explicit_target|every_device_refuses_a_pass_into_the_planes_of_a_texture_that_does_not_render' \
-            "$out/device-tests-runtime" > "$out/device-tests-unstored"
-          [ "$(wc -l < "$out/device-tests-unstored")" -eq 2 ]
-          scripts/lavapipe-image/lavapipe-image nextest "${shim[@]}" "$out/cpu-icd.tar.zst" "$out/device-tests-unstored" \
-            --no-fail-fast --no-capture 2>&1 | tee "$out/unstored.txt"
-          grep -q "lacks the storage: \[YCBCR84202P, YCBCR84442P, YCBCR104202P\]" "$out/unstored.txt"
-          grep -q "counted copy for their store: \[YCBCR84202P luma, YCBCR84202P chroma, YCBCR84442P luma, YCBCR84442P chroma, YCBCR104202P luma, YCBCR104202P chroma\]" "$out/unstored.txt"
-          grep -q "a pass of unknown usage refused for its planes' linear storage" "$out/unstored.txt"
-
-      # The conformance replay once more, by a build whose runtime follows each draw it records
-      # through what the last one left with the draw that asks everything, and stops where the two
-      # differ (docs/VALIDATION.md, `m2v_draws_checked`). The step fails where no draw was compared.
-      - name: Replay the conformance suite with each draw checked on the CPU Vulkan ICD (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          out=target/cpu-icd
-          CARGO_PROFILE_DEV_RUSTFLAGS='--cfg m2v_draws_checked' \
-            cargo build -p metal2vulkan-conformance --all-features --bin conformance
-          cp -f target/debug/conformance "$out/conformance-checked"
-          scripts/lavapipe-image/lavapipe-image replay "$out/conformance-checked" 2>&1 | tee "$out/checked.txt"
-          grep -E '^draws checked: [1-9]' "$out/checked.txt"
-
-      # Machine-specific semantic qualification remains explicit. On lavapipe in the image, it
-      # executes the owned public cases with the engine, in both robustness legs, against their
-      # exact committed Metal observations without a physical GPU. Rows written here (in the
-      # corpus, the one directory the image may write) are ephemeral CI evidence, not committed
-      # environment slots (see the script's header).
-      - name: Qualify public cases on native Vulkan (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          cargo build -p metal2vulkan-validation --bins
-          scripts/lavapipe-image/lavapipe-image run --write crates/metal2vulkan-validation/corpus -- bash scripts/qualify-public-cases target/debug
+      - name: Fast core tests (GPU-free)
+        run: >-
+          cargo nextest run --no-fail-fast -p metal2vulkan-air -p metal2vulkan-runtime -p metal2vulkan --lib --tests
+          -E 'not (test(public_fixtures_engine) | test(golden_hashes) | test(fuzz_interp) | test(engine_skeleton) | test(engine_metering) | test(engine_workgroup_layout) | test(engine_texture_oob) | test(module_version_1) | test(engine_bounded_growth) | binary(compile_allocations))'

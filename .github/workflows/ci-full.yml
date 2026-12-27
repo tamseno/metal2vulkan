@@ -1,0 +1,156 @@
+name: CI (Full Exhaustive)
+
+on:
+  schedule:
+    - cron: '0 4 * * *'
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-full-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -Dwarnings
+  CARGO_PROFILE_TEST_OPT_LEVEL: 2
+  CARGO_PROFILE_TEST_DEBUG: 0
+
+jobs:
+  linux-features-and-doc:
+    name: Linux (feature matrix, m2v_gpu clippy, rustdoc)
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-features
+
+      - name: Clippy under each feature alone (warnings denied)
+        env:
+          CARGO_RESOLVER_FEATURE_UNIFICATION: selected
+        run: |
+          set -euo pipefail
+          for features in "" serde ash cli; do
+            cargo clippy -p metal2vulkan --all-targets --no-default-features --features "$features" -- -D warnings
+          done
+          for features in "" serde; do
+            cargo clippy -p metal2vulkan-air --all-targets --no-default-features --features "$features" -- -D warnings
+          done
+
+      - name: Clippy under --cfg m2v_gpu (compile check, warnings denied)
+        env:
+          CARGO_PROFILE_DEV_RUSTFLAGS: --cfg m2v_gpu
+        run: cargo clippy -p metal2vulkan-runtime --all-targets -- -D warnings
+
+      - name: Rustdoc (warnings denied)
+        env:
+          RUSTDOCFLAGS: -D warnings
+        run: cargo doc -p metal2vulkan -p metal2vulkan-air -p metal2vulkan-runtime --all-features --no-deps
+
+  linux-full-tests:
+    name: Linux Full Tests (shard ${{ matrix.shard }}/4)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install LLVM and SPIR-V tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y llvm spirv-tools libvulkan1
+          command -v llvm-as
+          command -v llvm-dis
+          command -v spirv-val
+          command -v spirv-as
+
+      - name: Install Rust toolchain
+        run: rustup toolchain install
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-full-opt2
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Full workspace tests (shard ${{ matrix.shard }}/4)
+        run: >-
+          cargo nextest run --no-fail-fast --workspace --all-features
+          --partition count:${{ matrix.shard }}/4
+
+  windows-full-tests:
+    name: Windows CLANG64 Full Tests (shard ${{ matrix.shard }}/2)
+    runs-on: windows-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
+    defaults:
+      run:
+        shell: msys2 {0}
+    env:
+      CARGO_BUILD_RUSTC_WRAPPER: ""
+      RUSTC_WRAPPER: ""
+      CC: clang
+      CXX: clang++
+      AR: llvm-ar
+      CC_x86_64_pc_windows_gnullvm: clang
+      CXX_x86_64_pc_windows_gnullvm: clang++
+      AR_x86_64_pc_windows_gnullvm: llvm-ar
+    steps:
+      - name: Preserve LF line endings on checkout
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: CLANG64
+          path-type: inherit
+          install: >-
+            mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld
+            mingw-w64-clang-x86_64-llvm mingw-w64-clang-x86_64-spirv-tools
+
+      - name: Install Rust toolchain (x86_64-pc-windows-gnullvm)
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
+          echo "RUSTUP_TOOLCHAIN=$channel-x86_64-pc-windows-gnullvm" >> "$GITHUB_ENV"
+          rustup toolchain install --profile minimal --component clippy,rustfmt "$channel-x86_64-pc-windows-gnullvm"
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-full-opt2
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: Full core tests (shard ${{ matrix.shard }}/2)
+        run: >-
+          cargo nextest run --no-fail-fast -p metal2vulkan -p metal2vulkan-air -p metal2vulkan-runtime
+          --lib --tests --partition count:${{ matrix.shard }}/2
