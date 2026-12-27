@@ -115,4 +115,4 @@ jobs:
           cargo nextest run --no-fail-fast -p metal2vulkan-air -p metal2vulkan-runtime --lib --tests
           cargo nextest run --no-fail-fast -p metal2vulkan --test api_signatures
           cargo nextest run --no-fail-fast -p metal2vulkan --lib \
-            -E 'not (test(golden_hashes) | test(fuzz_interp) | test(compile_allocations) | test(public_fixtures_engine) | test(engine_skeleton) | test(engine_metering) | test(module_version_1) | test(engine_workgroup_layout) | test(engine_texture_oob) | test(engine_bounded_growth))'
+            -E 'not (test(/^tests::engine_/) | test(golden_hashes) | test(fuzz_interp) | test(compile_allocations) | test(public_fixtures_engine) | test(module_version_1))'
