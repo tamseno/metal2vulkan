@@ -533,6 +533,9 @@ pub(crate) struct Upload {
     /// The copies of `replaceRegion` calls it has yet to record, which go ahead of whatever else
     /// it records ([`command`](Self::command)).
     replaces: Replaces,
+    /// Whether non-homing transfer/fill commands were recorded into this upload before `submit()`
+    /// runs `last.home()` (`Work::record_upload`).
+    recorded_before_home: bool,
 }
 
 /// The buffer and the range of bytes of a zero fill, or of another ordered write
@@ -694,6 +697,7 @@ impl Upload {
             filled: Vec::new(),
             leading: None,
             replaces: Replaces::default(),
+            recorded_before_home: false,
         }
     }
 
@@ -755,13 +759,39 @@ impl Upload {
             return 0;
         }
         let command = self.command(core);
-        let (restored, homes): (Vec<&Homing>, Vec<&Homing>) =
-            homes.iter().partition(|home| home.restore.is_some());
-        let restores = self.restore(core, &restored);
-        if homes.is_empty() {
+        let device = &core.device;
+        // Fast zero-allocation path for pure layout transitions (no restores, no dma-buf buffer
+        // acquires, no zero-clears): 100% of swapchain acquire_drawable presents and zero-skipped
+        // fresh textures hit this path on the submit thread.
+        const INLINE_HOMES: usize = 8;
+        if homes.len() <= INLINE_HOMES
+            && homes
+                .iter()
+                .all(|home| home.restore.is_none() && home.buffer.is_none() && home.zero.is_none())
+        {
+            let mut moves = [vk::ImageMemoryBarrier2::default(); INLINE_HOMES];
+            for (dst, home) in moves.iter_mut().zip(homes) {
+                *dst = home.first;
+            }
+            let moves = &moves[..homes.len()];
+            let dependency = vk::DependencyInfo::default().image_memory_barriers(moves);
+            // SAFETY: the upload's command buffer is recording, and only this thread records into
+            // it; each image is the device's and held by the upload.
+            unsafe { device.cmd_pipeline_barrier2(command, &dependency) };
+            core.counters.count(Metric::UploadBarriers);
+            core.counters.count_by(Metric::HomeMoves, home_moves(moves));
+            return 1;
+        }
+        let (restores, plain): (u64, Vec<&Homing>) = if homes.iter().any(|h| h.restore.is_some()) {
+            let (restored, plain): (Vec<&Homing>, Vec<&Homing>) =
+                homes.iter().partition(|home| home.restore.is_some());
+            (self.restore(core, &restored), plain)
+        } else {
+            (0, homes.iter().collect())
+        };
+        if plain.is_empty() {
             return restores;
         }
-        let device = &core.device;
         let barrier = |moves: &[vk::ImageMemoryBarrier2<'static>],
                        buffers: &[vk::BufferMemoryBarrier2<'static>]| {
             let dependency = vk::DependencyInfo::default()
@@ -775,14 +805,14 @@ impl Upload {
             core.counters.count(Metric::UploadBarriers);
             core.counters.count_by(Metric::HomeMoves, home_moves(moves));
         };
-        let firsts: Vec<_> = homes.iter().map(|home| home.first).collect();
-        let acquires: Vec<_> = homes.iter().filter_map(|home| home.buffer).collect();
+        let firsts: Vec<_> = plain.iter().map(|home| home.first).collect();
+        let acquires: Vec<_> = plain.iter().filter_map(|home| home.buffer).collect();
         barrier(firsts.as_slice(), acquires.as_slice());
         for _ in &acquires {
             core.counters.count(Metric::ExternalAcquires);
         }
         let recorded = restores + 1;
-        let zeroings: Vec<&Zeroing> = (homes.iter())
+        let zeroings: Vec<&Zeroing> = (plain.iter())
             .filter_map(|home| home.zero.as_ref())
             .collect();
         if zeroings.is_empty() {
@@ -997,6 +1027,64 @@ impl Upload {
     }
 }
 
+/// Whether a fresh plain texture can safely skip its initial GPU zero-clear before a batch.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ZeroSkip {
+    /// First touch in the batch is a read/partial write, or behind an incomplete CB.
+    No,
+    /// First touch is a full overwrite in command buffer `seq` after a prior or same-CB unbound
+    /// read: safe only when the image has no set-1 descriptor index (`!has_set1_index()`).
+    UnindexedOnly(u64),
+    /// First touch is a full overwrite in command buffer `seq` with no prior or same-CB unbound
+    /// read: safe for all plain single-subresource images.
+    All(u64),
+}
+
+/// First-touch summary of fresh plain `Image` pointers used by the command buffers in a batch.
+#[derive(Default)]
+struct BatchUses {
+    images: Vec<(usize, ZeroSkip)>,
+}
+
+impl BatchUses {
+    fn from_batch(batch: &Batch, begun: Option<&Pending>) -> Self {
+        let mut out = Self::default();
+        let mut seen_reads_unbound = false;
+        let iter = (batch.finished.iter())
+            .filter(|(_, pending)| pending.ran())
+            .map(|(_, pending)| (pending, pending.error.is_none()))
+            .chain(begun.map(|pending| (pending, false)));
+        for (pending, complete) in iter {
+            let cb_unbound = pending.gpu.reads_unbound;
+            let full_in_batch = complete && batch.leads.contains(&pending.seq);
+            let unbound_before_or_here = seen_reads_unbound || cb_unbound;
+            for &(key, overwrite) in &pending.gpu.unhomed_uses {
+                if !out.images.iter().any(|&(k, _)| k == key) {
+                    let skip = if overwrite && full_in_batch {
+                        if unbound_before_or_here {
+                            ZeroSkip::UnindexedOnly(pending.seq)
+                        } else {
+                            ZeroSkip::All(pending.seq)
+                        }
+                    } else {
+                        ZeroSkip::No
+                    };
+                    out.images.push((key, skip));
+                }
+            }
+            seen_reads_unbound |= cb_unbound;
+        }
+        out
+    }
+
+    fn lookup(&self, key: usize) -> Option<ZeroSkip> {
+        self.images
+            .iter()
+            .find(|&&(k, _)| k == key)
+            .map(|&(_, skip)| skip)
+    }
+}
+
 /// One queue's group: what one `vkQueueSubmit2` submits of it. The empty one ([`Default`]) is a
 /// submission of no command buffer's: an upload alone.
 #[derive(Default)]
@@ -1082,6 +1170,11 @@ struct Batch {
     /// segment is in where it goes member by member: the leads before it, 0 for the part ahead of
     /// the first lead's ([`cut`]). Empty where none uses any.
     handed: Vec<Vec<Handed>>,
+    /// Fresh plain images whose initial GPU zero-clear was skipped in `take_uploads` because
+    /// command buffer `seq` in this batch was going to overwrite them whole; if `withdraw()`
+    /// strips `seq` on submit OOM, these images are zero-cleared in a recovery upload so they
+    /// never expose uninitialized VRAM.
+    skipped_zeros: Vec<(u64, Arc<Image>)>,
     /// What it flushes before it is submitted, where the Shared type is not host-coherent and
     /// a command buffer with a segment in it or a copy-in it carries reaches Shared memory
     /// (`crate::coherence`); `None` where none does.
@@ -1609,13 +1702,28 @@ impl Work {
         held: [Held; N],
         record: impl FnOnce(&ash::Device, vk::CommandBuffer),
     ) -> Result<(), Error> {
-        self.record_upload(core, stage, held, |device, upload| {
+        self.upload_overwriting(core, stage, held, false, record)
+    }
+
+    /// [`upload`](Self::upload), skipping the initial GPU zero-clear of `held` textures when
+    /// `skip_zero` is true and no command buffer was committed between the texture's creation and
+    /// this full-texture upload (e.g. full-extent `Texture::replace_region`).
+    pub(crate) fn upload_overwriting<const N: usize>(
+        &self,
+        core: &Core,
+        stage: Option<&Stage>,
+        held: [Held; N],
+        skip_zero: bool,
+        record: impl FnOnce(&ash::Device, vk::CommandBuffer),
+    ) -> Result<(), Error> {
+        self.record_upload(core, stage, held, skip_zero, |device, upload| {
             record(device, upload.command(core))
         })
     }
 
     /// [`upload`](Self::upload) of a copy from `stage` into `image`, which the upload keeps with
-    /// those of the calls beside it, all between two barriers (`crate::replaces`).
+    /// those of the calls beside it, all between two barriers (`crate::replaces`), optionally
+    /// skipping the initial GPU zero-clear when `skip_zero` is true.
     ///
     /// Err: as [`upload`](Self::upload).
     pub(crate) fn replace(
@@ -1624,8 +1732,9 @@ impl Work {
         stage: &Stage,
         image: Arc<Image>,
         replace: Replace,
+        skip_zero: bool,
     ) -> Result<(), Error> {
-        self.record_upload(core, Some(stage), [Held::Texture(image)], |_, upload| {
+        self.record_upload(core, Some(stage), [Held::Texture(image)], skip_zero, |_, upload| {
             upload.replace(core, replace)
         })
     }
@@ -1750,9 +1859,10 @@ impl Work {
         core: &Core,
         stage: Option<&Stage>,
         held: [Held; N],
+        skip_zero: bool,
         record: impl FnOnce(&ash::Device, &mut Upload),
     ) -> Result<(), Error> {
-        let recorded = self.record_held(core, stage, held, record);
+        let recorded = self.record_held(core, stage, held, skip_zero, record);
         if let (true, Some(stage)) = (recorded.is_err(), stage) {
             self.give_up(stage);
         }
@@ -1765,14 +1875,16 @@ impl Work {
         core: &Core,
         stage: Option<&Stage>,
         held: [Held; N],
+        skip_zero: bool,
         record: impl FnOnce(&ash::Device, &mut Upload),
     ) -> Result<(), Error> {
         let mut state = self.room(core)?;
         let device = &core.device;
-        let (upload, homes) = state.current_holding(core, &held)?;
+        let (upload, homes) = state.current_holding(core, &held, skip_zero)?;
         upload.home(core, &homes);
         record(device, upload);
         upload.entries += 1;
+        upload.recorded_before_home = true;
         for item in held {
             if upload.held.position(&item).is_none() {
                 upload.held.push(item);
@@ -2127,6 +2239,7 @@ impl Work {
         }
         let upload = state.current(core)?;
         image.owe_home();
+        image.set_created_upload(upload.number);
         if upload.homes.len() >= upload.prune_at {
             upload.homes.retain(|home| home.strong_count() > 0);
             upload.prune_at = (upload.homes.len() * 2).max(HOMES_PRUNE);
@@ -2385,7 +2498,7 @@ impl Work {
         (buffer, start, end): Filled,
         record: impl FnOnce(&ash::Device, vk::CommandBuffer),
     ) -> Result<(), Error> {
-        self.record_upload(core, stage, held, |device, upload| {
+        self.record_upload(core, stage, held, false, |device, upload| {
             let meets = |&(filled, from, to): &Filled| filled == buffer && from < end && start < to;
             if upload.filled.iter().any(meets) {
                 record::barrier(device, upload.command(core), Reach::Commands);
@@ -2684,14 +2797,12 @@ impl WorkState {
         &mut self,
         core: &Core,
         held: &[Held],
+        skip_zero: bool,
     ) -> Result<(&mut Upload, Vec<Homing>), Error> {
         let number = self.current(core)?.number;
         let mut homes = Vec::new();
         for item in held {
             let Held::Texture(image) = item else {
-                continue;
-            };
-            let Some(homing) = image.homing() else {
                 continue;
             };
             let listed = Arc::as_ptr(image);
@@ -2701,13 +2812,17 @@ impl WorkState {
             let sealed = (self.sealed.iter_mut().rev())
                 .filter(|upload| upload.number < number)
                 .find(|upload| (upload.homes.iter()).any(|home| home.as_ptr() == listed));
-            match sealed {
-                Some(upload) => {
+            if let Some(upload) = sealed {
+                if let Some(homing) = image.homing(false) {
                     upload.home(core, &[homing]);
                     upload.entries += 1;
                     upload.held.push(Held::Texture(Arc::clone(image)));
                 }
-                None => homes.push(homing),
+                continue;
+            }
+            let can_skip = skip_zero && image.created_upload() == number;
+            if let Some(homing) = image.homing(can_skip) {
+                homes.push(homing);
             }
         }
         Ok((self.current(core)?, homes))
@@ -2749,6 +2864,8 @@ impl WorkState {
         released: &AtomicU64,
         value: u64,
         through: u64,
+        uses: Option<&BatchUses>,
+        skipped_zeros: &mut Vec<(u64, Arc<Image>)>,
     ) -> Vec<Upload> {
         let within = (self.sealed.iter())
             .take_while(|upload| upload.number <= through)
@@ -2781,8 +2898,19 @@ impl WorkState {
                 }
             }
             for image in upload.homes.drain(..).filter_map(|home| home.upgrade()) {
+                let key = Arc::as_ptr(&image) as usize;
+                let skip_seq = match uses.and_then(|u| u.lookup(key)) {
+                    Some(ZeroSkip::All(seq)) => Some(seq),
+                    Some(ZeroSkip::UnindexedOnly(seq)) if !image.has_set1_index() => Some(seq),
+                    _ => None,
+                };
+                let skip_zero = skip_seq.is_some();
+                let will_skip = skip_zero && image.is_single_subresource() && image.is_fresh_plain();
                 // One an upload copied to or from was moved before its copy, and is held.
-                if let Some(homing) = image.homing() {
+                if let Some(homing) = image.homing(skip_zero) {
+                    if let (true, Some(seq)) = (will_skip, skip_seq) {
+                        skipped_zeros.push((seq, Arc::clone(&image)));
+                    }
                     homes.push(homing);
                     held.push(Held::Texture(image));
                 }
@@ -3717,8 +3845,16 @@ impl WorkState {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         (self.assigned)
             .extend((batch.finished.iter()).map(|(_, pending)| (pending.seq, pending.value)));
+        let uses = BatchUses::from_batch(&batch, fifo.begun());
         let through = through.max(self.raised);
-        let uploads = self.take_uploads(core, released, uploaded, through);
+        let uploads = self.take_uploads(
+            core,
+            released,
+            uploaded,
+            through,
+            Some(&uses),
+            &mut batch.skipped_zeros,
+        );
         Some((value, alone.then_some(uploaded), uploads, batch))
     }
 
@@ -4291,7 +4427,8 @@ fn pass<'a>(core: &'a Core, mut state: MutexGuard<'a, WorkState>) -> MutexGuard<
     };
     if state.flush > 0 && !sent && !state.lost() {
         let (earlier, value) = (state.progress, state.progress + 1);
-        let uploads = state.take_uploads(core, &work.released, value, 0);
+        let mut skipped = Vec::new();
+        let uploads = state.take_uploads(core, &work.released, value, 0, None, &mut skipped);
         if !uploads.is_empty() {
             state.progress = value;
             drop(state);
@@ -4564,6 +4701,7 @@ fn submit(
         held,
         copy_ins,
         mut handed,
+        skipped_zeros,
         flushes,
         lost,
         ..
@@ -4625,6 +4763,7 @@ fn submit(
         let homes = std::mem::take(&mut last.homing);
         let recorded = last.home(core, &homes);
         core.counters.count_by(Metric::SubmitBarriers, recorded);
+        let had_earlier = !earlier.is_empty();
         for upload in earlier {
             // The upload's command buffer was recording under the work lock, which `close` took
             // it out under.
@@ -4643,12 +4782,24 @@ fn submit(
                 + over::record_side(device, last.command, &overs, true, cause, counters);
             counters.count_by(Metric::SubmitBarriers, sides);
         }
+        let has_sides = !backs.is_empty() || !overs.is_empty();
+        // When this single upload only ran pure layout-transition / restore homing (no earlier
+        // uploads, no prior transfer/fill writes, no over-copies, and no zero-clears), `last.home`
+        // already ended with a barrier making every transition/restore visible to all later
+        // commands (and the host for restores), so a trailing `Reach::Host` barrier is redundant.
+        let pure_layout_home = !had_earlier
+            && !last.recorded_before_home
+            && !has_sides
+            && !homes.is_empty()
+            && homes.iter().all(|home| home.zero.is_none());
         (last.held).extend(backs.into_iter().map(|(_, _, image)| Held::Texture(image)));
         let copies = owed.iter().filter_map(|buffer| buffer.held().1.cloned());
         (last.held).extend(copies.map(Held::Copy));
-        record::barrier(device, last.command, Reach::Host);
-        core.counters.count(Metric::UploadBarriers);
-        core.counters.count(Metric::SubmitBarriers);
+        if !pure_layout_home {
+            record::barrier(device, last.command, Reach::Host);
+            core.counters.count(Metric::UploadBarriers);
+            core.counters.count(Metric::SubmitBarriers);
+        }
         let ended = last.end(core);
         ok = ok.and(ended.map_err(DeviceLoss::of("vkEndCommandBuffer")));
     }
@@ -4909,6 +5060,55 @@ fn submit(
                             match withdraw(core, &mut submits[from..], &mut settles) {
                                 Ok(took) => withdrawn = took,
                                 Err(loss) => ok = Err(loss),
+                            }
+                            if ok.is_ok() && !skipped_zeros.is_empty() {
+                                let recover_images: Vec<Arc<Image>> = skipped_zeros
+                                    .into_iter()
+                                    .filter(|(seq, _)| first_withdrawn(&withdrawn, *seq).is_some())
+                                    .map(|(_, image)| image)
+                                    .collect();
+                                if !recover_images.is_empty() {
+                                    let homes: Vec<Homing> = recover_images
+                                        .iter()
+                                        .filter_map(|image| image.zero_from_home())
+                                        .collect();
+                                    if !homes.is_empty() {
+                                        let recorded = record::retried(core, || {
+                                            let mut upload = Upload::begin(core, 0)?;
+                                            let barriers = upload.home(core, &homes);
+                                            record::barrier(
+                                                &core.device,
+                                                upload.command,
+                                                Reach::Host,
+                                            );
+                                            core.counters.count(Metric::UploadBarriers);
+                                            upload
+                                                .ended(core)
+                                                .map(|upload| (upload, barriers + 1))
+                                        });
+                                        match recorded {
+                                            Ok((mut upload, barriers)) => {
+                                                core.counters
+                                                    .count_by(Metric::SubmitBarriers, barriers);
+                                                upload.held.extend(
+                                                    recover_images.into_iter().map(Held::Texture),
+                                                );
+                                                let call = &mut submits[from].1;
+                                                let mut staged = Staged::of(upload.command);
+                                                if let Some(last) = call.last_mut() {
+                                                    staged.signals =
+                                                        std::mem::take(&mut last.signals);
+                                                    if last.is_empty() {
+                                                        call.pop();
+                                                    }
+                                                }
+                                                call.push(staged);
+                                                settles.push(upload);
+                                            }
+                                            Err(loss) => ok = Err(loss),
+                                        }
+                                    }
+                                }
                             }
                             (core.counters)
                                 .count_by(Metric::RuntimeCommandBuffers, settles.len() as u64);
@@ -5315,5 +5515,66 @@ impl Upload {
         crate::complete::Recycle {
             recorder: self.recorder,
         }
+    }
+}
+
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+mod pure_layout_home_gpu_tests {
+    use crate::tests::command::on_device::{each_device, ran};
+    use crate::{
+        ClearColor, LoadAction, PixelFormat, Region, RenderPassDescriptor, StoreAction,
+        TextureDescriptor, TextureType, TextureUsage,
+    };
+
+    #[test]
+    fn pure_layout_home_skips_duplicate_trailing_submit_barrier_and_renders_exact() {
+        each_device(|name, _, device| {
+            let queue = device.new_command_queue(4).expect("queue");
+            let mut desc = TextureDescriptor::new(
+                TextureType::Type2D,
+                PixelFormat::RGBA8Unorm,
+                16,
+                16,
+            );
+            desc.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            let before = device.counters().metrics();
+            // Fresh texture cleared whole via LoadAction::Clear -> zero skipped, upload only
+            // runs the pure layout transition UNDEFINED -> home (zero.is_none()), so the
+            // duplicate trailing Reach::Host barrier is elided (1 submit barrier, not 2).
+            let tex = device.new_texture_for_views(&desc).expect("tex");
+            let cb = queue.command_buffer().expect("cb");
+            let mut rp = RenderPassDescriptor::default();
+            rp.color_attachments[0].texture = Some(tex.clone());
+            rp.color_attachments[0].load_action = LoadAction::Clear;
+            rp.color_attachments[0].store_action = StoreAction::Store;
+            rp.color_attachments[0].clear_color = ClearColor::new(0.0, 1.0, 0.0, 1.0);
+            cb.render_command_encoder(&rp).expect("enc").end_encoding();
+            ran(name, &cb);
+            let after = device.counters().metrics();
+            assert_eq!(
+                after.submit_barriers - before.submit_barriers,
+                1,
+                "{name}: pure-layout homing upload must emit 1 submit barrier, not 2"
+            );
+            assert_eq!(
+                after.texture_clears - before.texture_clears,
+                0,
+                "{name}: full LoadAction::Clear should skip redundant zero-clear"
+            );
+            let mut px = vec![0u8; 16 * 16 * 4];
+            tex.get_bytes(
+                &mut px,
+                16 * 4,
+                0,
+                Region {
+                    origin: [0; 3],
+                    size: [16, 16, 1],
+                },
+                0,
+                0,
+            )
+            .expect("read");
+            assert_eq!(px, [0u8, 255, 0, 255].repeat(16 * 16), "{name}: clear pixels");
+        });
     }
 }

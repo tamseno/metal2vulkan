@@ -1548,6 +1548,15 @@ pub(crate) struct Image {
     /// How the move home zeroes it, for an image the runtime places for a texture of its own
     /// (`Source::Plain`); `None` for every other image.
     zero: Option<Zero>,
+    /// True when this image is a plain, single-subresource (1 mip, 1 layer, depth 1, 1 sample,
+    /// single-plane) texture whose entire contents are covered by a single-subresource whole
+    /// overwrite (`replace_region`, `LoadAction::Clear`, or full-subresource blit).
+    single_subresource: bool,
+    /// True once the texture or any view over this image has been placed into set 1 (making it
+    /// potentially reachable via a resource ID / argument buffer without an explicit encoder hold).
+    has_index: AtomicBool,
+    /// The upload sequence number at which `Work::home` registered this image (`0` before).
+    created_upload: std::sync::atomic::AtomicU64,
     /// Whether its depth may still hold a clear to 0 that a clear to another value must not follow
     /// in the rendering that draws over it ([`TextureInner::clears_depth_apart`]):
     /// [`DEPTH_ZEROED`] and [`DEPTH_CLEARED`], or 0.
@@ -2297,11 +2306,50 @@ impl Image {
         !self.homed.load(Ordering::Relaxed)
     }
 
+    /// Marks that a set-1 descriptor index now names this image (or a view of it).
+    pub(crate) fn note_indexed(&self) {
+        self.has_index.store(true, Ordering::Relaxed);
+    }
+
+    /// Whether any set-1 descriptor index names this image (or a view of it).
+    pub(crate) fn has_set1_index(&self) -> bool {
+        self.has_index.load(Ordering::Relaxed)
+    }
+
+    /// Whether this image is a plain texture that still owes its initial home transition & zero.
+    pub(crate) fn is_fresh_plain(&self) -> bool {
+        self.zero.is_some() && !self.homed.load(Ordering::Relaxed)
+    }
+
+    /// Whether this image is a single-subresource plain image whose entire contents can be
+    /// overwritten by a single whole-subresource write.
+    pub(crate) fn is_single_subresource(&self) -> bool {
+        self.single_subresource
+    }
+
+    /// The image's formats aspects mask.
+    pub(crate) fn aspects(&self) -> vk::ImageAspectFlags {
+        self.aspects
+    }
+
+    /// Records the upload sequence number at which `Work::home` queued this image.
+    pub(crate) fn set_created_upload(&self, number: u64) {
+        self.created_upload.store(number, Ordering::Relaxed);
+    }
+
+    /// The upload sequence number at which `Work::home` queued this image.
+    pub(crate) fn created_upload(&self) -> u64 {
+        self.created_upload.load(Ordering::Relaxed)
+    }
+
     /// The image's move from the layout it is made in to its home layout, where no upload has
     /// recorded it yet: recorded once, by the upload that is to hold the image (a drawable's once
     /// for each acquire, [`Work::home`](crate::submit::Work::home)), with its zeroing between
-    /// two moves where it has one ([`Zero`]). Under the work lock.
-    pub(crate) fn homing(&self) -> Option<Homing> {
+    /// two moves where it has one ([`Zero`]). Skips the initial GPU zero-clear when `skip_zero`
+    /// is true because the immediately following command in the same upload or submission
+    /// overwrites 100% of this single-subresource plain image before any read can observe it.
+    /// Under the work lock.
+    pub(crate) fn homing(&self, skip_zero: bool) -> Option<Homing> {
         // A surface's plane is moved, where it owes a move, by its making's command buffer
         // ([`making_move`](Self::making_move)).
         if self.surface() || self.homed.swap(true, Ordering::Relaxed) {
@@ -2318,7 +2366,12 @@ impl Image {
         };
         let every = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
         let barrier = |old, new| moved(self.image, whole(self.aspects), old, new);
-        let Some(zero) = self.zero else {
+        let skip = skip_zero && self.single_subresource && self.zero.is_some();
+        if skip {
+            self.depth_zeros.fetch_and(!DEPTH_ZEROED, Ordering::Relaxed);
+        }
+        let zero = if skip { None } else { self.zero };
+        let Some(zero) = zero else {
             let first = barrier(first, self.home)
                 .src_stage_mask(vk::PipelineStageFlags2::NONE)
                 .src_access_mask(vk::AccessFlags2::NONE)
@@ -2425,7 +2478,52 @@ impl Image {
                 home: barrier(transfer, self.home)
                     .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
                     .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
-                    .dst_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                    )
+                    .dst_access_mask(every),
+            }),
+            restore: None,
+        })
+    }
+
+    /// Recovery zero-clear for a fresh plain image whose initial zeroing was skipped on behalf of
+    /// a full-overwrite command buffer that was later withdrawn on submit OOM. Because the
+    /// submission's upload already moved the image to `self.home`, this transitions from
+    /// `self.home` into the transfer layout, zeroes the image, and transitions back to `self.home`.
+    pub(crate) fn zero_from_home(&self) -> Option<Homing> {
+        let zero = self.zero?;
+        let every = vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE;
+        let barrier = |old, new| moved(self.image, whole(self.aspects), old, new);
+        let transfer = match self.home {
+            vk::ImageLayout::GENERAL => self.home,
+            _ => self.copy_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL),
+        };
+        if matches!(zero, Zero::DepthStencil)
+            && self.aspects.contains(vk::ImageAspectFlags::DEPTH)
+            && self.single_subresource
+        {
+            self.depth_zeros.fetch_or(DEPTH_ZEROED, Ordering::Relaxed);
+        }
+        Some(Homing {
+            first: barrier(self.home, transfer)
+                .src_stage_mask(vk::PipelineStageFlags2::ALL_COMMANDS)
+                .src_access_mask(every)
+                .dst_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                .dst_access_mask(vk::AccessFlags2::TRANSFER_WRITE),
+            buffer: None,
+            zero: Some(Zeroing {
+                image: self.image,
+                aspects: self.aspects,
+                zero,
+                bytes: self.bytes,
+                layout: transfer,
+                home: barrier(transfer, self.home)
+                    .src_stage_mask(vk::PipelineStageFlags2::ALL_TRANSFER)
+                    .src_access_mask(vk::AccessFlags2::TRANSFER_WRITE)
+                    .dst_stage_mask(
+                        vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                    )
                     .dst_access_mask(every),
             }),
             restore: None,
@@ -2532,6 +2630,9 @@ impl Image {
             waiting: AtomicBool::new(false),
             depth_zeros: AtomicU8::new(0),
             zero: None,
+            single_subresource: false,
+            has_index: AtomicBool::new(false),
+            created_upload: std::sync::atomic::AtomicU64::new(0),
             imported: None,
             drawable: None,
             plane: None,
@@ -3536,6 +3637,9 @@ impl Device {
             depth_zeros: AtomicU8::new(0),
             imported: None,
             zero: None,
+            single_subresource: false,
+            has_index: AtomicBool::new(index.is_some()),
+            created_upload: std::sync::atomic::AtomicU64::new(0),
             drawable: Some(Drawable {
                 turn: Mutex::new(TurnState {
                     turn: Turn::New,
@@ -3995,6 +4099,15 @@ impl Device {
         if let Some(plane) = plane.as_ref().filter(|_| unmoved) {
             plane.homed.store(true, Ordering::Relaxed);
         }
+        let single_subresource = zero.is_some()
+            && plane.is_none()
+            && imported.is_none()
+            && !plan.cube
+            && d.mipmap_level_count == 1
+            && shape.layers == 1
+            && d.depth == 1
+            && d.sample_count == 1;
+        let indexed = index.is_some() || borrowed_index.is_some();
         let image = Arc::new(Image {
             core: Arc::clone(core),
             image,
@@ -4032,6 +4145,9 @@ impl Device {
                 _ => 0,
             }),
             zero,
+            single_subresource,
+            has_index: AtomicBool::new(indexed),
+            created_upload: std::sync::atomic::AtomicU64::new(0),
             drawable: None,
             plane,
             _under: block,
@@ -7110,6 +7226,9 @@ fn second_plane(
         waiting: AtomicBool::new(false),
         depth_zeros: AtomicU8::new(0),
         zero: zeroed.then(|| Zero::of(plan, d.mipmap_level_count, shape)),
+        single_subresource: false,
+        has_index: AtomicBool::new(false),
+        created_upload: std::sync::atomic::AtomicU64::new(0),
         imported: None,
         drawable: None,
         plane: None,
@@ -8629,7 +8748,7 @@ impl TextureInner {
     /// depth included (its barrier names every slice), a compressed level's edge as
     /// [`place`] clamps the region to it. Only an image whose contents are its own
     /// ([`Image::contents_own`]): a copy into any other never discards.
-    fn writes_whole(&self, placed: &Placed, aspect: vk::ImageAspectFlags) -> bool {
+    pub(crate) fn writes_whole(&self, placed: &Placed, aspect: vk::ImageAspectFlags) -> bool {
         let image = self.imaged();
         let own = image.contents_own();
         let Some(level) = placed.level.checked_sub(self.base()[0]) else {
@@ -9136,7 +9255,7 @@ impl TextureInner {
     }
 
     /// Its image: its own, or a view's parent's; `None` for a texture buffer.
-    fn image_of(&self) -> Option<&Arc<Image>> {
+    pub(crate) fn image_of(&self) -> Option<&Arc<Image>> {
         match &self.body {
             Body::Image(image) => Some(image),
             Body::Texels(_) => None,
@@ -9195,7 +9314,7 @@ impl TextureInner {
     /// Its image, on a path a texture buffer never reaches: each call that would take one there
     /// refuses it first (copies and blits, render pass attachments, views, drawables and the
     /// copies over buffers, whose texture is never one), and a texture buffer takes no upload.
-    fn imaged(&self) -> &Arc<Image> {
+    pub(crate) fn imaged(&self) -> &Arc<Image> {
         self.image_of()
             .expect("an image path reached by a texture buffer, which every such call refuses")
     }
@@ -10276,6 +10395,9 @@ impl Texture {
         let (id, heap, place) = (inner.id, inner.heap.clone(), inner.place.clone());
         let device = self.device.clone();
         let finish = move |index: PlacedIndex| {
+            if index.is_some() {
+                image.note_indexed();
+            }
             // It counts live while it lives where its second plane is its element of set 2
             // ([`Gauge::TwoPlaneTextures`]), as a texture's own does.
             let two_plane = index.is_some() && plane_element.is_some();
@@ -10796,7 +10918,15 @@ impl Texture {
             return (named.buffer).modify_rows(start, width * texel, place.bytes_per_row, height);
         }
         let core = &inner.core;
-        for (index, (start, band)) in copy.bands().enumerate() {
+        let whole_image = inner.imaged().is_single_subresource()
+            && inner.writes_whole(&copy.placed, copy.unit.aspect);
+        let mut bands = copy.bands().peekable();
+        let mut index = 0usize;
+        while let Some((start, band)) = bands.next() {
+            // Only skip the initial GPU zero-clear when the entire image lands in a single band:
+            // a multi-band `replace_region` releases the work lock between bands and may fail
+            // partway (leaving later bands unwritten), so multi-band uploads must keep zeroing.
+            let single_band = index == 0 && bands.peek().is_none();
             let stage = core.work.stage(core, band.len(), false)?;
             let host = stage.host.get().as_ptr();
             for (from, to, len) in band.runs() {
@@ -10834,16 +10964,18 @@ impl Texture {
             };
             let image = Arc::clone(inner.imaged());
             let region = band.buffer_image_copy(stage.offset);
+            let skip_zero = single_band && whole_image;
             // No other resource names the texels: the copy may wait for the ones beside it.
             if inner.placement().is_none() && image.contents_own() {
                 let replace = inner.replace(&band, (stage.buffer, region), write);
-                core.work.replace(core, &stage, image, replace)?;
+                core.work.replace(core, &stage, image, replace, skip_zero)?;
                 continue;
             }
-            core.work.upload(
+            core.work.upload_overwriting(
                 core,
                 Some(&stage),
                 [Held::Texture(image)],
+                skip_zero,
                 // SAFETY: recording under the work lock, the upload holding the image and the
                 // stage.
                 |device, command| unsafe {
@@ -10862,6 +10994,7 @@ impl Texture {
                     )
                 },
             )?;
+            index += 1;
         }
         Ok(())
     }
@@ -14777,6 +14910,9 @@ impl Device {
             depth_zeros: AtomicU8::new(0),
             imported: None,
             zero: None,
+            single_subresource: false,
+            has_index: AtomicBool::new(index.is_some()),
+            created_upload: std::sync::atomic::AtomicU64::new(0),
             drawable: None,
             plane: None,
             _under: Some(Under::Surface {
@@ -14924,3 +15060,475 @@ mod sampled_view_tests;
 #[cfg(test)]
 #[path = "tests/memoryless_transient.rs"]
 mod memoryless_transient_tests;
+
+#[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+mod zero_skip_gpu_tests {
+    use crate::tests::command::on_device::{each_device, ran, within};
+    use crate::{
+        BlitOption, BufferLayout, ClearColor, HostBytes, LoadAction, MemoryClass, PixelFormat,
+        Region, RenderPassDescriptor, StorageMode, StoreAction, TextureDescriptor, TexturePlace,
+        TextureType, TextureUsage,
+    };
+
+    #[test]
+    fn full_overwrites_skip_redundant_gpu_clears_while_partials_and_dont_care_keep_zeroing() {
+        const SIDE: u32 = 32;
+        const ROW: u64 = SIDE as u64 * 4;
+        const BYTES: usize = (ROW * SIDE as u64) as usize;
+        let whole = Region {
+            origin: [0; 3],
+            size: [SIDE, SIDE, 1],
+        };
+
+        each_device(|name, _, device| {
+            let counters = device.counters();
+            let _clock = device.core().pool.hold_idle_clock();
+            let queue = device.new_command_queue(8).expect("queue");
+            let mut d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
+            d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            d.storage_mode = StorageMode::Shared;
+
+            // Dirty the texture block memory with 0xA5 first so any missing clear exposes stale data.
+            let base_tex_count = counters.gauges().textures;
+            let poison = device.new_texture_for_views(&d).expect("poison");
+            let a5 = vec![0xA5u8; BYTES];
+            poison
+                .replace_region(whole, 0, 0, HostBytes::from(&a5[..]), ROW, BYTES as u64)
+                .expect("poison replace");
+            let cb = queue.command_buffer().expect("cb");
+            cb.commit().expect("commit");
+            let mut check = vec![0u8; BYTES];
+            poison
+                .get_bytes(&mut check, ROW, BYTES as u64, whole, 0, 0)
+                .expect("poison read");
+            assert!(check.iter().all(|&b| b == 0xA5));
+            drop(poison);
+            within("poison texture freed", || {
+                counters.gauges().textures == base_tex_count
+            });
+
+            // 1. Full-texture `replace_region` skips GPU zero-clear and preserves exact bytes.
+            let before = counters.metrics();
+            let full_rep = device.new_texture_for_views(&d).expect("full_rep");
+            let pat: Vec<u8> = (0..BYTES).map(|i| ((i * 7 + 3) & 0xFF) as u8).collect();
+            full_rep
+                .replace_region(whole, 0, 0, HostBytes::from(&pat[..]), ROW, BYTES as u64)
+                .expect("full replace");
+            let mut got = vec![0u8; BYTES];
+            full_rep
+                .get_bytes(&mut got, ROW, BYTES as u64, whole, 0, 0)
+                .expect("full read");
+            let after = counters.metrics();
+            assert_eq!(got, pat, "{name}: full replace_region bytes");
+            assert_eq!(
+                after.texture_clears - before.texture_clears,
+                0,
+                "{name}: full replace_region must skip GPU zero-clear"
+            );
+            assert_eq!(
+                after.texture_clear_barriers - before.texture_clear_barriers,
+                0,
+                "{name}: full replace_region must emit 0 texture_clear_barriers"
+            );
+            drop(full_rep);
+
+            // 2. Partial-region `replace_region` MUST zero-clear so untouched pixels read 0x00.
+            let before = counters.metrics();
+            let part_rep = device.new_texture_for_views(&d).expect("part_rep");
+            let half = Region {
+                origin: [0, 0, 0],
+                size: [SIDE / 2, SIDE / 2, 1],
+            };
+            let half_row = (SIDE / 2) as u64 * 4;
+            let half_bytes = vec![0x3Cu8; (half_row * (SIDE / 2) as u64) as usize];
+            part_rep
+                .replace_region(
+                    half,
+                    0,
+                    0,
+                    HostBytes::from(&half_bytes[..]),
+                    half_row,
+                    half_bytes.len() as u64,
+                )
+                .expect("partial replace");
+            part_rep
+                .get_bytes(&mut got, ROW, BYTES as u64, whole, 0, 0)
+                .expect("partial read");
+            let after = counters.metrics();
+            assert_eq!(
+                after.texture_clears - before.texture_clears,
+                1,
+                "{name}: partial replace_region must keep GPU zero-clear"
+            );
+            for y in 0..SIDE {
+                for x in 0..SIDE {
+                    let off = ((y * SIDE + x) * 4) as usize;
+                    let expect = if x < SIDE / 2 && y < SIDE / 2 {
+                        [0x3Cu8; 4]
+                    } else {
+                        [0u8; 4]
+                    };
+                    assert_eq!(&got[off..off + 4], &expect, "{name}: partial ({x},{y})");
+                }
+            }
+            drop(part_rep);
+
+            // 3. Full-extent `LoadAction::Clear` skips GPU zero-clear and produces exact colour.
+            let before = counters.metrics();
+            let cleared = device.new_texture_for_views(&d).expect("cleared");
+            let cb = queue.command_buffer().expect("cb");
+            let mut rp = RenderPassDescriptor::default();
+            rp.color_attachments[0].texture = Some(cleared.clone());
+            rp.color_attachments[0].load_action = LoadAction::Clear;
+            rp.color_attachments[0].store_action = StoreAction::Store;
+            rp.color_attachments[0].clear_color = ClearColor {
+                red: 0.0,
+                green: 1.0,
+                blue: 0.0,
+                alpha: 1.0,
+            };
+            cb.render_command_encoder(&rp).expect("enc").end_encoding();
+            ran(name, &cb);
+            let after = counters.metrics();
+            assert_eq!(
+                after.texture_clears - before.texture_clears,
+                0,
+                "{name}: full-extent LoadAction::Clear must skip GPU zero-clear"
+            );
+            cleared
+                .get_bytes(&mut got, ROW, BYTES as u64, whole, 0, 0)
+                .expect("cleared read");
+            assert_eq!(
+                got,
+                [0u8, 255, 0, 255].repeat((SIDE * SIDE) as usize),
+                "{name}: LoadAction::Clear pixels"
+            );
+            drop(cleared);
+
+            // 4. `LoadAction::DontCare` MUST NOT skip zero-clear (visual safety guardrail).
+            let before = counters.metrics();
+            let dont_care = device.new_texture_for_views(&d).expect("dont_care");
+            let cb = queue.command_buffer().expect("cb");
+            let mut rp = RenderPassDescriptor::default();
+            rp.color_attachments[0].texture = Some(dont_care.clone());
+            rp.color_attachments[0].load_action = LoadAction::DontCare;
+            rp.color_attachments[0].store_action = StoreAction::Store;
+            cb.render_command_encoder(&rp).expect("enc").end_encoding();
+            ran(name, &cb);
+            let after = counters.metrics();
+            assert_eq!(
+                after.texture_clears - before.texture_clears,
+                1,
+                "{name}: LoadAction::DontCare must keep GPU zero-clear"
+            );
+            drop(dont_care);
+
+            // 5. `LoadAction::Load` MUST keep GPU zero-clear and read exact 0x00.
+            let before = counters.metrics();
+            let loaded = device.new_texture_for_views(&d).expect("loaded");
+            let cb = queue.command_buffer().expect("cb");
+            let mut rp = RenderPassDescriptor::default();
+            rp.color_attachments[0].texture = Some(loaded.clone());
+            rp.color_attachments[0].load_action = LoadAction::Load;
+            rp.color_attachments[0].store_action = StoreAction::Store;
+            cb.render_command_encoder(&rp).expect("enc").end_encoding();
+            ran(name, &cb);
+            let after = counters.metrics();
+            assert_eq!(
+                after.texture_clears - before.texture_clears,
+                1,
+                "{name}: LoadAction::Load must keep GPU zero-clear"
+            );
+            loaded
+                .get_bytes(&mut got, ROW, BYTES as u64, whole, 0, 0)
+                .expect("loaded read");
+            assert!(got.iter().all(|&b| b == 0), "{name}: LoadAction::Load zeroes");
+            drop(loaded);
+
+            // 6. Combined `Depth32Float_Stencil8`: depth-only clear keeps zero-clear (stencil
+            //    must read 0); clearing BOTH depth AND stencil skips zero-clear.
+            let mut ds_desc = TextureDescriptor::new(
+                TextureType::Type2D,
+                PixelFormat::Depth32FloatStencil8,
+                SIDE,
+                SIDE,
+            );
+            ds_desc.usage = TextureUsage::RENDER_TARGET;
+            ds_desc.storage_mode = StorageMode::Private;
+            let before = counters.metrics();
+            let ds_partial = device.new_texture_for_views(&ds_desc).expect("ds_partial");
+            let st_block = device
+                .take_block(MemoryClass::Shared, (SIDE * SIDE) as u64)
+                .expect("st block");
+            let st_buf = device
+                .new_buffer(st_block.id, 0, (SIDE * SIDE) as u64, None)
+                .expect("st buf");
+            unsafe {
+                st_buf
+                    .contents()
+                    .expect("ptr")
+                    .as_ptr()
+                    .write_bytes(0x77, (SIDE * SIDE) as usize);
+            }
+            let cb = queue.command_buffer().expect("cb");
+            let mut rp = RenderPassDescriptor::default();
+            rp.depth_attachment.texture = Some(ds_partial.clone());
+            rp.depth_attachment.load_action = LoadAction::Clear;
+            rp.depth_attachment.store_action = StoreAction::Store;
+            rp.stencil_attachment.texture = Some(ds_partial.clone());
+            rp.stencil_attachment.load_action = LoadAction::Load;
+            rp.stencil_attachment.store_action = StoreAction::Store;
+            cb.render_command_encoder(&rp).expect("enc").end_encoding();
+            let mut blit = cb.blit_command_encoder().expect("blit");
+            blit.copy_from_texture_to_buffer_with_options(
+                &ds_partial,
+                TexturePlace::default(),
+                [SIDE, SIDE, 1],
+                &st_buf,
+                BufferLayout {
+                    offset: 0,
+                    bytes_per_row: SIDE as u64,
+                    bytes_per_image: 0,
+                },
+                BlitOption::StencilFromDepthStencil,
+            )
+            .expect("stencil copy");
+            blit.end_encoding();
+            ran(name, &cb);
+            let after = counters.metrics();
+            assert_eq!(
+                after.texture_clears - before.texture_clears,
+                1,
+                "{name}: depth-only Clear on Depth32FloatStencil8 must keep zero-clear"
+            );
+            let mut stencil_bytes = vec![0u8; (SIDE * SIDE) as usize];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    st_buf.contents().expect("ptr").as_ptr(),
+                    stencil_bytes.as_mut_ptr(),
+                    stencil_bytes.len(),
+                );
+            }
+            assert!(
+                stencil_bytes.iter().all(|&b| b == 0),
+                "{name}: untouched stencil aspect must read 0"
+            );
+            drop(ds_partial);
+
+            let before = counters.metrics();
+            let ds_both = device.new_texture_for_views(&ds_desc).expect("ds_both");
+            let cb = queue.command_buffer().expect("cb");
+            let mut rp = RenderPassDescriptor::default();
+            rp.depth_attachment.texture = Some(ds_both.clone());
+            rp.depth_attachment.load_action = LoadAction::Clear;
+            rp.depth_attachment.store_action = StoreAction::Store;
+            rp.stencil_attachment.texture = Some(ds_both.clone());
+            rp.stencil_attachment.load_action = LoadAction::Clear;
+            rp.stencil_attachment.clear_stencil = 0x2B;
+            rp.stencil_attachment.store_action = StoreAction::Store;
+            cb.render_command_encoder(&rp).expect("enc").end_encoding();
+            let mut blit = cb.blit_command_encoder().expect("blit");
+            blit.copy_from_texture_to_buffer_with_options(
+                &ds_both,
+                TexturePlace::default(),
+                [SIDE, SIDE, 1],
+                &st_buf,
+                BufferLayout {
+                    offset: 0,
+                    bytes_per_row: SIDE as u64,
+                    bytes_per_image: 0,
+                },
+                BlitOption::StencilFromDepthStencil,
+            )
+            .expect("stencil copy");
+            blit.end_encoding();
+            ran(name, &cb);
+            let after = counters.metrics();
+            assert_eq!(
+                after.texture_clears - before.texture_clears,
+                0,
+                "{name}: full Depth+Stencil Clear must skip GPU zero-clear"
+            );
+            let mut stencil_bytes = vec![0u8; (SIDE * SIDE) as usize];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    st_buf.contents().expect("ptr").as_ptr(),
+                    stencil_bytes.as_mut_ptr(),
+                    stencil_bytes.len(),
+                );
+            }
+            assert!(
+                stencil_bytes.iter().all(|&b| b == 0x2B),
+                "{name}: cleared stencil must equal 0x2B"
+            );
+            drop(ds_both);
+
+            // 7. Full `BlitCommandEncoder::copy_from_buffer` skips GPU zero-clear.
+            let src_block = device
+                .take_block(MemoryClass::Shared, BYTES as u64)
+                .expect("src block");
+            let src_buf = device
+                .new_buffer(src_block.id, 0, BYTES as u64, None)
+                .expect("src buf");
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    pat.as_ptr(),
+                    src_buf.contents().expect("ptr").as_ptr(),
+                    BYTES,
+                );
+            }
+            let before = counters.metrics();
+            let blitted = device.new_texture_for_views(&d).expect("blitted");
+            let cb = queue.command_buffer().expect("cb");
+            let mut blit = cb.blit_command_encoder().expect("blit");
+            blit.copy_from_buffer(
+                &src_buf,
+                BufferLayout {
+                    offset: 0,
+                    bytes_per_row: ROW,
+                    bytes_per_image: 0,
+                },
+                [SIDE, SIDE, 1],
+                &blitted,
+                TexturePlace::default(),
+            )
+            .expect("copy_from_buffer");
+            blit.end_encoding();
+            ran(name, &cb);
+            let after = counters.metrics();
+            assert_eq!(
+                after.texture_clears - before.texture_clears,
+                0,
+                "{name}: full copy_from_buffer must skip GPU zero-clear"
+            );
+            blitted
+                .get_bytes(&mut got, ROW, BYTES as u64, whole, 0, 0)
+                .expect("blitted read");
+            assert_eq!(got, pat, "{name}: full copy_from_buffer pixels");
+            drop(blitted);
+
+            // 8. Immediate `get_bytes` on fresh texture MUST zero-clear and return 0x00.
+            let before = counters.metrics();
+            let fresh_read = device.new_texture_for_views(&d).expect("fresh_read");
+            got.fill(0xEE);
+            fresh_read
+                .get_bytes(&mut got, ROW, BYTES as u64, whole, 0, 0)
+                .expect("fresh get_bytes");
+            let after = counters.metrics();
+            assert_eq!(
+                after.texture_clears - before.texture_clears,
+                1,
+                "{name}: immediate get_bytes must keep GPU zero-clear"
+            );
+            assert!(got.iter().all(|&b| b == 0), "{name}: fresh get_bytes zeroes");
+            drop(fresh_read);
+
+            // 9. OOM-withdrawn full-overwrite CB (`LoadAction::Clear`) MUST roll back its skipped
+            //    zero-clear so a live fresh texture over 0xA5-poisoned memory still reads all 0x00!
+            let base_tex_count = counters.gauges().textures;
+            let poison2 = device.new_texture_for_views(&d).expect("poison2");
+            poison2
+                .replace_region(whole, 0, 0, HostBytes::from(&a5[..]), ROW, BYTES as u64)
+                .expect("poison2 replace");
+            poison2
+                .get_bytes(&mut check, ROW, BYTES as u64, whole, 0, 0)
+                .expect("poison2 read");
+            assert!(check.iter().all(|&b| b == 0xA5));
+            drop(poison2);
+            within("poison2 texture freed", || {
+                counters.gauges().textures == base_tex_count
+            });
+
+            let before = counters.metrics();
+            let withdrawn_tex = device.new_texture_for_views(&d).expect("withdrawn_tex");
+            let cb = queue.command_buffer().expect("cb");
+            let mut rp = RenderPassDescriptor::default();
+            rp.color_attachments[0].texture = Some(withdrawn_tex.clone());
+            rp.color_attachments[0].load_action = LoadAction::Clear;
+            rp.color_attachments[0].store_action = StoreAction::Store;
+            rp.color_attachments[0].clear_color = ClearColor {
+                red: 1.0,
+                green: 0.0,
+                blue: 0.0,
+                alpha: 1.0,
+            };
+            cb.render_command_encoder(&rp).expect("enc").end_encoding();
+            // Force both the initial submit and its OOM retry to fail so `withdraw()` strips `cb`.
+            device
+                .core()
+                .stands
+                .fail_submits
+                .store(2, std::sync::atomic::Ordering::Relaxed);
+            cb.commit().expect("commit");
+            cb.wait_until_completed().expect("wait");
+            assert_eq!(
+                cb.error(),
+                Some(crate::CommandBufferError::OutOfMemory),
+                "{name}: expected OOM withdrawal of LoadAction::Clear CB"
+            );
+            got.fill(0xEE);
+            withdrawn_tex
+                .get_bytes(&mut got, ROW, BYTES as u64, whole, 0, 0)
+                .expect("withdrawn get_bytes");
+            let after = counters.metrics();
+            assert_eq!(
+                after.texture_clears - before.texture_clears,
+                1,
+                "{name}: OOM withdrawal must recover the skipped GPU zero-clear"
+            );
+            assert!(
+                got.iter().all(|&b| b == 0),
+                "{name}: withdrawn fresh texture must read all 0x00, not stale VRAM"
+            );
+
+            // Multi-band `replace_region` (> 4 MiB staging band) must keep its initial GPU
+            // zero-clear so any partial failure or interleaving between bands never exposes
+            // uninitialized VRAM.
+            let mut big_d = TextureDescriptor::new(
+                TextureType::Type2D,
+                PixelFormat::RGBA8Unorm,
+                1024,
+                1028,
+            );
+            big_d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            big_d.storage_mode = StorageMode::Shared;
+            let big_row = 1024u64 * 4;
+            let big_bytes = (big_row * 1028) as usize;
+            let big_whole = Region {
+                origin: [0; 3],
+                size: [1024, 1028, 1],
+            };
+            let before = counters.metrics();
+            let big_tex = device.new_texture_for_views(&big_d).expect("big_tex");
+            let big_src = vec![0x7Au8; big_bytes];
+            big_tex
+                .replace_region(
+                    big_whole,
+                    0,
+                    0,
+                    HostBytes::from(&big_src[..]),
+                    big_row,
+                    big_bytes as u64,
+                )
+                .expect("multi-band replace");
+            let mut big_got = vec![0u8; big_bytes];
+            big_tex
+                .get_bytes(&mut big_got, big_row, big_bytes as u64, big_whole, 0, 0)
+                .expect("multi-band read");
+            let after = counters.metrics();
+            assert_eq!(
+                after.texture_clears - before.texture_clears,
+                1,
+                "{name}: multi-band replace_region (> 4 MiB) must keep initial GPU zero-clear"
+            );
+            assert!(
+                big_got.iter().all(|&b| b == 0x7A),
+                "{name}: multi-band replace_region bytes"
+            );
+            drop((big_tex, withdrawn_tex, src_buf, st_buf, queue));
+            device.release_block(src_block).expect("rel src");
+            device.release_block(st_block).expect("rel st");
+        });
+    }
+}
