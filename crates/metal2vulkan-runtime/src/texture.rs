@@ -14133,12 +14133,14 @@ mod zero_skip_gpu_tests {
                 1,
                 "{name}: depth-only Clear on Depth32FloatStencil8 must keep zero-clear"
             );
-            let stencil_bytes = unsafe {
-                std::slice::from_raw_parts(
+            let mut stencil_bytes = vec![0u8; (SIDE * SIDE) as usize];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
                     st_buf.contents().expect("ptr").as_ptr(),
-                    (SIDE * SIDE) as usize,
-                )
-            };
+                    stencil_bytes.as_mut_ptr(),
+                    stencil_bytes.len(),
+                );
+            }
             assert!(
                 stencil_bytes.iter().all(|&b| b == 0),
                 "{name}: untouched stencil aspect must read 0"
@@ -14179,12 +14181,14 @@ mod zero_skip_gpu_tests {
                 0,
                 "{name}: full Depth+Stencil Clear must skip GPU zero-clear"
             );
-            let stencil_bytes = unsafe {
-                std::slice::from_raw_parts(
+            let mut stencil_bytes = vec![0u8; (SIDE * SIDE) as usize];
+            unsafe {
+                std::ptr::copy_nonoverlapping(
                     st_buf.contents().expect("ptr").as_ptr(),
-                    (SIDE * SIDE) as usize,
-                )
-            };
+                    stencil_bytes.as_mut_ptr(),
+                    stencil_bytes.len(),
+                );
+            }
             assert!(
                 stencil_bytes.iter().all(|&b| b == 0x2B),
                 "{name}: cleared stencil must equal 0x2B"

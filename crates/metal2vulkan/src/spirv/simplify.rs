@@ -98,14 +98,9 @@ pub fn simplify(m: &mut TypedModule, meter: &mut Meter) -> Result<SimplifyReport
     promote_and_forward_vars(m, &mut report, meter)?;
 
     // Phase B: Copy propagation, trivial phi collapsing, and bit-exact aggregate/bitcast folding.
-    for _ in 0..MAX_FOLD_ROUNDS {
-        let (folded, shortened) = fold_and_propagate_round(m, meter)?;
-        report.values_folded = report.values_folded.saturating_add(folded);
-        report.extracts_shortened = report.extracts_shortened.saturating_add(shortened);
-        if folded == 0 && shortened == 0 {
-            break;
-        }
-    }
+    let (folded, shortened) = fold_and_propagate_all(m, meter)?;
+    report.values_folded = report.values_folded.saturating_add(folded);
+    report.extracts_shortened = report.extracts_shortened.saturating_add(shortened);
 
     // Phase C: Cascade DCE (sweeps dead copies, constructs, inserts, shuffles, bitcasts, phis,
     // unused constants, types, and unreachable pure callees).
@@ -113,7 +108,7 @@ pub fn simplify(m: &mut TypedModule, meter: &mut Meter) -> Result<SimplifyReport
 
     // If Phase B/C removed the last loads of any remaining non-escaping `Function` variables,
     // sweep those write-only variables and their now-dead stores, then sweep any newly dead defs.
-    if dead.insts > 0 || dead.phis > 0 {
+    if (dead.insts > 0 || dead.phis > 0) && !m.vars.is_empty() {
         let swept = sweep_write_only_vars(m, &mut report, meter)?;
         if swept > 0 {
             crate::spirv::dead::remove_dead_keeping(m, &[], meter)?;
@@ -123,16 +118,35 @@ pub fn simplify(m: &mut TypedModule, meter: &mut Meter) -> Result<SimplifyReport
     Ok(report)
 }
 
-/// Function CFG over layout positions `0..func.blocks.len()`.
-struct FnGraph {
-    succ: Vec<Vec<u32>>,
+/// Flat CSR adjacency list over dense block positions `0..n`, taking only 2 heap allocations
+/// regardless of block count (instead of `n + 1` allocations for `Vec<Vec<u32>>`).
+struct FlatAdj {
+    offsets: Vec<u32>,
+    data: Vec<u32>,
 }
 
-impl Graph for FnGraph {
+impl FlatAdj {
+    fn slice(&self, node: usize) -> &[u32] {
+        let Some(&start) = self.offsets.get(node) else {
+            return &[];
+        };
+        let Some(&end) = self.offsets.get(node + 1) else {
+            return &[];
+        };
+        self.data.get(start as usize..end as usize).unwrap_or(&[])
+    }
+}
+
+/// Function CFG over layout positions `0..func.blocks.len()`.
+struct FnGraph<'a> {
+    succ: &'a FlatAdj,
+}
+
+impl Graph for FnGraph<'_> {
     type Node = u32;
 
     fn node_count(&self) -> usize {
-        self.succ.len()
+        self.succ.offsets.len().saturating_sub(1)
     }
 
     fn entry(&self) -> u32 {
@@ -140,12 +154,154 @@ impl Graph for FnGraph {
     }
 
     fn successors(&self, node: u32) -> impl Iterator<Item = u32> + '_ {
-        self.succ
-            .get(node as usize)
-            .map_or(&[][..], |s| s.as_slice())
-            .iter()
-            .copied()
+        self.succ.slice(node as usize).iter().copied()
     }
+}
+
+/// Build flat CSR distinct-successor (and optionally predecessor) adjacency lists for `blocks` in
+/// 2 allocations per direction, also optionally flagging loop header & continue blocks.
+fn build_cfg_adj(
+    m: &TypedModule,
+    blocks: &[BlockId],
+    pos_of: &dyn Fn(BlockId) -> Result<u32, Error>,
+    build_preds: bool,
+    mut forbidden_phi: Option<&mut [bool]>,
+    meter: &mut Meter,
+    ledger: &mut usize,
+) -> Result<(FlatAdj, Option<FlatAdj>), Error> {
+    let nb = blocks.len();
+    meter.hold::<u32>(ledger, nb.saturating_add(1))?;
+    let mut succ_offsets = Vec::with_capacity(nb.saturating_add(1));
+    succ_offsets.push(0u32);
+    let mut succ_data: Vec<u32> = Vec::with_capacity(nb.saturating_mul(2));
+    let mut pred_offsets = if build_preds {
+        meter.hold::<u32>(ledger, nb.saturating_add(1))?;
+        vec![0u32; nb.saturating_add(1)]
+    } else {
+        Vec::new()
+    };
+
+    for (p, &b) in blocks.iter().enumerate() {
+        tick(meter, 1)?;
+        let blk = m
+            .blocks
+            .get(b.index())
+            .ok_or_else(|| invariant("block out of range"))?;
+        if let Some(forb) = forbidden_phi.as_deref_mut() {
+            if let Some(Merge::Loop { cont, .. }) = blk.merge {
+                if let Some(f) = forb.get_mut(p) {
+                    *f = true;
+                }
+                let cp = pos_of(cont)? as usize;
+                if let Some(f) = forb.get_mut(cp) {
+                    *f = true;
+                }
+            }
+        }
+        let start = succ_data.len();
+        for t in blk.term.targets() {
+            let tp = pos_of(t)?;
+            if !succ_data.get(start..).is_some_and(|s| s.contains(&tp)) {
+                succ_data.push(tp);
+                if build_preds {
+                    if let Some(c) = pred_offsets.get_mut((tp as usize).saturating_add(1)) {
+                        *c = c.saturating_add(1);
+                    }
+                }
+            }
+        }
+        succ_offsets.push(u32::try_from(succ_data.len()).map_err(|_| invariant("edge count"))?);
+    }
+    meter.hold::<u32>(ledger, succ_data.capacity())?;
+    let succ = FlatAdj {
+        offsets: succ_offsets,
+        data: succ_data,
+    };
+
+    let preds = if build_preds {
+        let mut running = 0u32;
+        for o in &mut pred_offsets {
+            running = running.saturating_add(*o);
+            *o = running;
+        }
+        let total = pred_offsets.last().copied().unwrap_or(0) as usize;
+        meter.hold::<u32>(ledger, total)?;
+        let mut pred_data = vec![0u32; total];
+        for p in 0..nb {
+            let p32 = u32::try_from(p).unwrap_or(NONE);
+            for &tp in succ.slice(p) {
+                if let Some(slot) = pred_offsets.get_mut(tp as usize) {
+                    let dst = *slot as usize;
+                    if let Some(cell) = pred_data.get_mut(dst) {
+                        *cell = p32;
+                    }
+                    *slot = slot.saturating_add(1);
+                }
+            }
+        }
+        pred_offsets.copy_within(0..nb, 1);
+        if let Some(first) = pred_offsets.first_mut() {
+            *first = 0;
+        }
+        Some(FlatAdj {
+            offsets: pred_offsets,
+            data: pred_data,
+        })
+    } else {
+        None
+    };
+
+    Ok((succ, preds))
+}
+
+/// Build flat CSR dominator-tree children over `0..nb` in 2 heap allocations.
+fn build_dom_children(
+    nb: usize,
+    dom: &DomTree<u32>,
+    meter: &mut Meter,
+    ledger: &mut usize,
+) -> Result<FlatAdj, Error> {
+    meter.hold::<u32>(ledger, nb.saturating_add(1))?;
+    let mut offsets = vec![0u32; nb.saturating_add(1)];
+    for p in 1..nb {
+        let p32 = u32::try_from(p).unwrap_or(NONE);
+        if !dom.is_reachable(p32) {
+            continue;
+        }
+        if let Some(idom) = dom.idom(p32) {
+            if let Some(c) = offsets.get_mut((idom as usize).saturating_add(1)) {
+                *c = c.saturating_add(1);
+            }
+        }
+    }
+    let mut running = 0u32;
+    for o in &mut offsets {
+        running = running.saturating_add(*o);
+        *o = running;
+    }
+    let total = offsets.last().copied().unwrap_or(0) as usize;
+    meter.hold::<u32>(ledger, total)?;
+    let mut data = vec![0u32; total];
+    for p in 1..nb {
+        let p32 = u32::try_from(p).unwrap_or(NONE);
+        if !dom.is_reachable(p32) {
+            continue;
+        }
+        if let Some(idom) = dom.idom(p32) {
+            if let Some(slot) = offsets.get_mut(idom as usize) {
+                let dst = *slot as usize;
+                if let Some(cell) = data.get_mut(dst) {
+                    *cell = p32;
+                }
+                *slot = slot.saturating_add(1);
+            }
+        }
+    }
+    offsets.copy_within(0..nb, 1);
+    if let Some(first) = offsets.first_mut() {
+        *first = 0;
+    }
+    Ok(FlatAdj { offsets, data })
 }
 
 fn tick(meter: &mut Meter, units: usize) -> Result<(), Error> {
@@ -257,13 +413,13 @@ fn resolve(replace: &[Value], mut v: Value) -> Value {
 
 /// Rewrite every SSA value operand in `func`'s blocks using `replace`.
 fn rewrite_func_operands(m: &mut TypedModule, func: FuncId, replace: &[Value]) {
-    let blocks: Vec<BlockId> = m
-        .functions
-        .get(func.index())
-        .map(|f| f.blocks.clone())
-        .unwrap_or_default();
-    for b in blocks {
-        let Some(blk) = m.blocks.get_mut(b.index()) else {
+    let Some(f) = m.functions.get(func.index()) else {
+        return;
+    };
+    let blocks = &f.blocks;
+    let blk_slice = &mut m.blocks;
+    for &b in blocks {
+        let Some(blk) = blk_slice.get_mut(b.index()) else {
             continue;
         };
         for phi in &mut blk.phis {
@@ -454,41 +610,20 @@ fn promote_function_with_slots(
 
     // Build CFG, distinct successors/predecessors, and forbidden phi blocks (loop headers and
     // loop continue blocks).
-    meter.hold::<Vec<u32>>(ledger, nb.saturating_mul(2))?;
     meter.hold::<bool>(ledger, nb)?;
-    let mut succ = Vec::with_capacity(nb);
-    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); nb];
     let mut forbidden_phi = vec![false; nb];
-    for (p, &b) in blocks.iter().enumerate() {
-        tick(meter, 1)?;
-        let blk = m
-            .blocks
-            .get(b.index())
-            .ok_or_else(|| invariant("block out of range"))?;
-        if let Some(Merge::Loop { cont, .. }) = blk.merge {
-            if let Some(f) = forbidden_phi.get_mut(p) {
-                *f = true;
-            }
-            let cp = pos_of(cont)? as usize;
-            if let Some(f) = forbidden_phi.get_mut(cp) {
-                *f = true;
-            }
-        }
-        let mut s = Vec::new();
-        for t in blk.term.targets() {
-            let tp = pos_of(t)?;
-            if !s.contains(&tp) {
-                s.push(tp);
-                if let Some(pr) = preds.get_mut(tp as usize) {
-                    pr.push(u32::try_from(p).unwrap_or(NONE));
-                }
-            }
-        }
-        meter.hold::<u32>(ledger, s.len().saturating_mul(2))?;
-        succ.push(s);
-    }
+    let (succ, preds) = build_cfg_adj(
+        m,
+        blocks,
+        &pos_of,
+        true,
+        Some(&mut forbidden_phi),
+        meter,
+        ledger,
+    )?;
+    let preds = preds.ok_or_else(|| invariant("missing preds"))?;
 
-    let graph = FnGraph { succ: succ.clone() };
+    let graph = FnGraph { succ: &succ };
     let cfg = Cfg::build(&graph, meter)?;
     let dom = match DomTree::compute(&cfg, meter) {
         Ok(d) => d,
@@ -526,8 +661,8 @@ fn promote_with_dom(
     var_ptrs: &[(VarId, Value, TypeId, Option<crate::spirv::ids::ConstId>)],
     protected: &BTreeSet<VarId>,
     var_slots: &[u32],
-    succ: &[Vec<u32>],
-    preds: &[Vec<u32>],
+    succ: &FlatAdj,
+    preds: &FlatAdj,
     forbidden_phi: &[bool],
     dom: &DomTree<u32>,
     keep_var: &mut [bool],
@@ -654,59 +789,59 @@ fn promote_with_dom(
     }
 
     // Build dominance frontiers and dominator-tree children for reachable blocks.
-    meter.hold::<Vec<u32>>(ledger, nb.saturating_mul(2))?;
+    let dom_children = build_dom_children(nb, dom, meter, ledger)?;
+    let need_df = scans
+        .iter()
+        .any(|s| !s.escaped && s.has_load_reachable && !s.use_before_def.is_empty());
+    let mut df: Vec<Vec<u32>> = if need_df {
+        meter.hold::<Vec<u32>>(ledger, nb)?;
+        vec![Vec::new(); nb]
+    } else {
+        Vec::new()
+    };
     meter.hold::<bool>(ledger, nb)?;
-    let mut df: Vec<Vec<u32>> = vec![Vec::new(); nb];
-    let mut dom_children: Vec<Vec<u32>> = vec![Vec::new(); nb];
     let mut all_preds_reachable = vec![true; nb];
 
-    for p in 0..nb {
-        let p32 = u32::try_from(p).unwrap_or(NONE);
-        if !dom.is_reachable(p32) {
-            continue;
-        }
-        if p > 0 {
-            if let Some(idom) = dom.idom(p32) {
-                if let Some(ch) = dom_children.get_mut(idom as usize) {
-                    ch.push(p32);
-                }
-            }
-        }
-        let Some(p_preds) = preds.get(p) else {
-            continue;
-        };
-        let mut rcount = 0usize;
-        for &pr in p_preds {
-            if dom.is_reachable(pr) {
-                rcount += 1;
-            } else if let Some(apr) = all_preds_reachable.get_mut(p) {
-                *apr = false;
-            }
-        }
-        if rcount >= 2 {
-            let Some(idom_p) = dom.idom(p32) else {
+    if need_df {
+        for p in 0..nb {
+            let p32 = u32::try_from(p).unwrap_or(NONE);
+            if !dom.is_reachable(p32) {
                 continue;
-            };
+            }
+            let p_preds = preds.slice(p);
+            let mut rcount = 0usize;
             for &pr in p_preds {
-                if !dom.is_reachable(pr) {
-                    continue;
+                if dom.is_reachable(pr) {
+                    rcount += 1;
+                } else if let Some(apr) = all_preds_reachable.get_mut(p) {
+                    *apr = false;
                 }
-                let mut runner = pr;
-                let mut steps = 0usize;
-                while runner != idom_p && steps < nb {
-                    if let Some(f) = df.get_mut(runner as usize) {
-                        if !f.contains(&p32) {
-                            f.push(p32);
+            }
+            if rcount >= 2 {
+                let Some(idom_p) = dom.idom(p32) else {
+                    continue;
+                };
+                for &pr in p_preds {
+                    if !dom.is_reachable(pr) {
+                        continue;
+                    }
+                    let mut runner = pr;
+                    let mut steps = 0usize;
+                    while runner != idom_p && steps < nb {
+                        if let Some(f) = df.get_mut(runner as usize) {
+                            if !f.contains(&p32) {
+                                f.push(p32);
+                            }
                         }
+                        let Some(next) = dom.idom(runner) else {
+                            break;
+                        };
+                        if next == runner {
+                            break;
+                        }
+                        runner = next;
+                        steps += 1;
                     }
-                    let Some(next) = dom.idom(runner) else {
-                        break;
-                    };
-                    if next == runner {
-                        break;
-                    }
-                    runner = next;
-                    steps += 1;
                 }
             }
         }
@@ -774,10 +909,7 @@ fn promote_with_dom(
             live_work.push(u);
         }
         while let Some(b) = live_work.pop() {
-            let Some(b_preds) = preds.get(b as usize) else {
-                continue;
-            };
-            for &pr in b_preds {
+            for &pr in preds.slice(b as usize) {
                 if !dom.is_reachable(pr) {
                     continue;
                 }
@@ -906,8 +1038,8 @@ fn promote_with_dom(
         })
         .collect();
 
-    // Dead instruction indices per block `p`.
-    let mut dead_insts: Vec<Vec<usize>> = vec![Vec::new(); nb];
+    // Flat dead instruction list `(block_pos, inst_index)` (1 alloc instead of per-block Vecs).
+    let mut dead_insts: Vec<(u32, usize)> = Vec::new();
 
     // Reaching-definition stacks for each `full_vars` entry.
     let mut stacks: Vec<Vec<Value>> = Vec::with_capacity(nf);
@@ -921,26 +1053,31 @@ fn promote_with_dom(
 
     // Iterative dominator-tree DFS renaming from entry block 0.
     if nf > 0 || has_local {
-        // Scratch for `local_only` vars inside one block (reused per block, tracked by `touched`).
-        let mut local_cur: Vec<Option<Value>> = vec![None; nv];
-        let mut local_unread_store: Vec<Option<usize>> = vec![None; nv];
+        // Scratch for `local_only` vars inside one block (allocated only when `has_local`).
+        let mut local_cur: Vec<Option<Value>> = if has_local { vec![None; nv] } else { Vec::new() };
+        let mut local_unread_store: Vec<Option<usize>> = if has_local {
+            vec![None; nv]
+        } else {
+            Vec::new()
+        };
         let mut local_touched: Vec<usize> = Vec::new();
 
-        // Explicit DFS frame: `(block_pos, next_child_idx, pushed_vars_for_cleanup)`.
-        let mut dfs: Vec<(u32, usize, Vec<usize>)> = Vec::new();
-        dfs.push((0, 0, Vec::new()));
+        // Explicit DFS frame: `(block_pos, next_child_idx, pushed_mark)` with one flat cleanup stack.
+        let mut pushed_stack: Vec<usize> = Vec::new();
+        let mut dfs: Vec<(u32, usize, usize)> = Vec::new();
+        dfs.push((0, 0, 0));
 
         while let Some(frame) = dfs.last_mut() {
             let p = frame.0;
             let p_idx = p as usize;
             if frame.1 == 0 {
                 // First visit to `p`: push new phis, scan instructions, fill successor phis.
-                let pushed = &mut frame.2;
+                frame.2 = pushed_stack.len();
                 if let Some(bp) = block_phis.get(p_idx) {
                     for &(full_idx, phi_val) in bp {
                         if let Some(st) = stacks.get_mut(full_idx) {
                             st.push(phi_val);
-                            pushed.push(full_idx);
+                            pushed_stack.push(full_idx);
                         }
                     }
                 }
@@ -969,9 +1106,7 @@ fn promote_with_dom(
                                         }
                                         any_rewrite = true;
                                     }
-                                    if let Some(di) = dead_insts.get_mut(p_idx) {
-                                        di.push(inst_idx);
-                                    }
+                                    dead_insts.push((p, inst_idx));
                                     report.loads_removed = report.loads_removed.saturating_add(1);
                                 } else if local_only.get(slot).copied().unwrap_or(false) {
                                     if local_cur.get(slot).and_then(|x| *x).is_none()
@@ -986,9 +1121,7 @@ fn promote_with_dom(
                                                     *r = prev;
                                                 }
                                                 any_rewrite = true;
-                                                if let Some(di) = dead_insts.get_mut(p_idx) {
-                                                    di.push(inst_idx);
-                                                }
+                                                dead_insts.push((p, inst_idx));
                                                 report.loads_removed =
                                                     report.loads_removed.saturating_add(1);
                                             }
@@ -1011,11 +1144,9 @@ fn promote_with_dom(
                                 if let Some(full_idx) = full_slot.get(slot).copied().flatten() {
                                     if let Some(st) = stacks.get_mut(full_idx) {
                                         st.push(resolved);
-                                        pushed.push(full_idx);
+                                        pushed_stack.push(full_idx);
                                     }
-                                    if let Some(di) = dead_insts.get_mut(p_idx) {
-                                        di.push(inst_idx);
-                                    }
+                                    dead_insts.push((p, inst_idx));
                                     report.stores_removed = report.stores_removed.saturating_add(1);
                                 } else if local_only.get(slot).copied().unwrap_or(false) {
                                     if local_cur.get(slot).and_then(|x| *x).is_none()
@@ -1026,9 +1157,7 @@ fn promote_with_dom(
                                     if let Some(old_store) =
                                         local_unread_store.get(slot).copied().flatten()
                                     {
-                                        if let Some(di) = dead_insts.get_mut(p_idx) {
-                                            di.push(old_store);
-                                        }
+                                        dead_insts.push((p, old_store));
                                         report.stores_removed =
                                             report.stores_removed.saturating_add(1);
                                     }
@@ -1053,34 +1182,30 @@ fn promote_with_dom(
                     }
                 }
                 // Fill incoming edges for newly inserted phis in every distinct successor of `p`.
-                if let Some(p_succ) = succ.get(p_idx) {
-                    for &s in p_succ {
-                        if let (Some(bp), Some(np)) =
-                            (block_phis.get(s as usize), new_phis.get_mut(s as usize))
-                        {
-                            for (&(full_idx, _), phi) in bp.iter().zip(np.iter_mut()) {
-                                let reaching = stacks
-                                    .get(full_idx)
-                                    .and_then(|st| st.last().copied())
-                                    .ok_or_else(|| {
-                                        invariant("definitely-assigned var missing phi incoming")
-                                    })?;
-                                phi.incoming.push((reaching, bid));
-                            }
+                for &s in succ.slice(p_idx) {
+                    if let (Some(bp), Some(np)) =
+                        (block_phis.get(s as usize), new_phis.get_mut(s as usize))
+                    {
+                        for (&(full_idx, _), phi) in bp.iter().zip(np.iter_mut()) {
+                            let reaching = stacks
+                                .get(full_idx)
+                                .and_then(|st| st.last().copied())
+                                .ok_or_else(|| {
+                                    invariant("definitely-assigned var missing phi incoming")
+                                })?;
+                            phi.incoming.push((reaching, bid));
                         }
                     }
                 }
             }
 
-            let next_child = dom_children
-                .get(p_idx)
-                .and_then(|ch| ch.get(frame.1).copied());
+            let next_child = dom_children.slice(p_idx).get(frame.1).copied();
             if let Some(child) = next_child {
                 frame.1 += 1;
-                dfs.push((child, 0, Vec::new()));
-            } else {
-                if let Some((_, _, popped)) = dfs.pop() {
-                    for full_idx in popped.into_iter().rev() {
+                dfs.push((child, 0, 0));
+            } else if let Some((_, _, mark)) = dfs.pop() {
+                while pushed_stack.len() > mark {
+                    if let Some(full_idx) = pushed_stack.pop() {
                         if let Some(st) = stacks.get_mut(full_idx) {
                             st.pop();
                         }
@@ -1114,9 +1239,7 @@ fn promote_with_dom(
                     Inst::Store { ptr, .. } => {
                         if let Some(slot) = slot_of(*ptr) {
                             if full_slot.get(slot).copied().flatten().is_some() {
-                                if let Some(di) = dead_insts.get_mut(p) {
-                                    di.push(inst_idx);
-                                }
+                                dead_insts.push((p32, inst_idx));
                                 report.stores_removed = report.stores_removed.saturating_add(1);
                             }
                         }
@@ -1137,11 +1260,25 @@ fn promote_with_dom(
                 blk.phis.append(np);
             }
         }
-        if let Some(di) = dead_insts.get_mut(p) {
-            if !di.is_empty() {
-                di.sort_unstable();
-                di.dedup();
-                drop_indices(&mut blk.insts, di);
+    }
+    if !dead_insts.is_empty() {
+        dead_insts.sort_unstable();
+        dead_insts.dedup();
+        let mut scratch: Vec<usize> = Vec::new();
+        let mut i = 0usize;
+        while let Some(&(p, _)) = dead_insts.get(i) {
+            scratch.clear();
+            while let Some(&(dp, idx)) = dead_insts.get(i) {
+                if dp != p {
+                    break;
+                }
+                scratch.push(idx);
+                i += 1;
+            }
+            if let Some(&bid) = blocks.get(p as usize) {
+                if let Some(blk) = m.blocks.get_mut(bid.index()) {
+                    drop_indices(&mut blk.insts, &scratch);
+                }
             }
         }
     }
@@ -1190,9 +1327,10 @@ fn always_dominates_block(m: &TypedModule, v: Value) -> bool {
     )
 }
 
-/// One linear pass of trivial-phi collapsing, copy propagation, and bit-exact aggregate/bitcast
-/// folding over every function of `m`.
-fn fold_and_propagate_round(m: &mut TypedModule, meter: &mut Meter) -> Result<(u32, u32), Error> {
+/// Run up to [`MAX_FOLD_ROUNDS`] of trivial-phi collapsing, copy propagation, and bit-exact
+/// aggregate/bitcast folding over every function of `m`, reusing `places`, `replace`, and
+/// `extract_updates` across rounds.
+fn fold_and_propagate_all(m: &mut TypedModule, meter: &mut Meter) -> Result<(u32, u32), Error> {
     let nv = m.values.len();
     let mut ledger = 0usize;
     meter.hold::<u32>(&mut ledger, nv)?;
@@ -1201,230 +1339,282 @@ fn fold_and_propagate_round(m: &mut TypedModule, meter: &mut Meter) -> Result<(u
     let mut replace: Vec<Value> = (0..nv)
         .map(|i| Value::new(u32::try_from(i).unwrap_or(NONE)))
         .collect();
-    let mut folded = 0u32;
-    let mut shortened = 0u32;
-    // Pending in-place `CompositeExtract` shortenings: `(block, inst_index, new_comp, new_idx)`.
     let mut extract_updates: Vec<(BlockId, usize, Value, Box<[u32]>)> = Vec::new();
+    let mut total_folded = 0u32;
+    let mut total_shortened = 0u32;
 
-    for fi in 0..m.functions.len() {
-        let Some(f) = m.functions.get(fi) else {
-            continue;
-        };
-        let blocks = f.blocks.clone();
-        // Build block layout positions for fast dominance-safe trivial phi checks.
-        let mut bpos: Vec<(BlockId, u32)> = blocks
-            .iter()
-            .enumerate()
-            .map(|(i, b)| (*b, u32::try_from(i).unwrap_or(NONE)))
-            .collect();
-        bpos.sort_unstable_by_key(|(b, _)| *b);
-        let pos_of = |b: BlockId| -> Option<u32> {
-            bpos.binary_search_by_key(&b, |(k, _)| *k)
-                .ok()
-                .and_then(|i| bpos.get(i))
-                .map(|(_, p)| *p)
-        };
-
-        // Compute DomTree only if the function has any phis (most shaders have few/none before
-        // Phase A, and this keeps trivial-phi dominance checking 100% airtight!).
-        let has_phis = blocks
-            .iter()
-            .any(|b| m.blocks.get(b.index()).is_some_and(|blk| !blk.phis.is_empty()));
-        let dom_pair = if has_phis {
-            let mut succ = Vec::with_capacity(blocks.len());
-            for &b in &blocks {
-                let mut s = Vec::new();
-                if let Some(blk) = m.blocks.get(b.index()) {
-                    for t in blk.term.targets() {
-                        if let Some(tp) = pos_of(t) {
-                            if !s.contains(&tp) {
-                                s.push(tp);
-                            }
-                        }
-                    }
-                }
-                succ.push(s);
+    for round in 0..MAX_FOLD_ROUNDS {
+        if round > 0 {
+            for (i, r) in replace.iter_mut().enumerate() {
+                *r = Value::new(u32::try_from(i).unwrap_or(NONE));
             }
-            let g = FnGraph { succ };
-            let cfg = Cfg::build(&g, meter)?;
-            let dom = match DomTree::compute(&cfg, meter) {
-                Ok(d) => d,
-                Err(e) => {
-                    meter.release(cfg.ledger_bytes());
-                    meter.release(ledger);
-                    return Err(e.into());
-                }
-            };
-            Some((cfg, dom))
-        } else {
-            None
-        };
+            extract_updates.clear();
+        }
+        let mut folded = 0u32;
+        let mut shortened = 0u32;
 
-        for (p_idx, &bid) in blocks.iter().enumerate() {
-            let p32 = u32::try_from(p_idx).unwrap_or(NONE);
-            let Some(blk) = m.blocks.get(bid.index()) else {
+        for fi in 0..m.functions.len() {
+            let Some(f) = m.functions.get(fi) else {
                 continue;
             };
-            tick(meter, blk.insts.len().saturating_add(blk.phis.len()).saturating_add(1))?;
+            let blocks = f.blocks.as_slice();
+            let has_phis = blocks
+                .iter()
+                .any(|b| m.blocks.get(b.index()).is_some_and(|blk| !blk.phis.is_empty()));
 
-            // 1) Trivial `OpPhi` collapsing: all non-self incoming values equal one dominating value.
-            if let Some((_, ref dom)) = dom_pair {
-                if dom.is_reachable(p32) {
-                    for phi in &blk.phis {
-                        let mut sole: Option<Value> = None;
-                        let mut trivial = true;
-                        for &(v, _) in &phi.incoming {
-                            let rv = resolve(&replace, v);
-                            if rv == phi.result {
-                                continue;
-                            }
-                            match sole {
-                                None => sole = Some(rv),
-                                Some(prev) if prev == rv => {}
-                                Some(_) => {
-                                    trivial = false;
-                                    break;
+            let mut fn_ledger = 0usize;
+            let (bpos, dom_pair) = if has_phis {
+                let mut bpos: Vec<(BlockId, u32)> = blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| (*b, u32::try_from(i).unwrap_or(NONE)))
+                    .collect();
+                bpos.sort_unstable_by_key(|(b, _)| *b);
+                let pos_of = |b: BlockId| -> Result<u32, Error> {
+                    bpos.binary_search_by_key(&b, |(k, _)| *k)
+                        .ok()
+                        .and_then(|i| bpos.get(i))
+                        .map(|(_, p)| *p)
+                        .ok_or_else(|| invariant("block not in function"))
+                };
+                let (succ, _) = match build_cfg_adj(
+                    m,
+                    blocks,
+                    &pos_of,
+                    false,
+                    None,
+                    meter,
+                    &mut fn_ledger,
+                ) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        meter.release(fn_ledger);
+                        meter.release(ledger);
+                        return Err(e);
+                    }
+                };
+                let g = FnGraph { succ: &succ };
+                let cfg = match Cfg::build(&g, meter) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        meter.release(fn_ledger);
+                        meter.release(ledger);
+                        return Err(e.into());
+                    }
+                };
+                let dom = match DomTree::compute(&cfg, meter) {
+                    Ok(d) => d,
+                    Err(e) => {
+                        meter.release(cfg.ledger_bytes());
+                        meter.release(fn_ledger);
+                        meter.release(ledger);
+                        return Err(e.into());
+                    }
+                };
+                (bpos, Some((cfg, dom)))
+            } else {
+                (Vec::new(), None)
+            };
+
+            let pos_of_opt = |b: BlockId| -> Option<u32> {
+                bpos.binary_search_by_key(&b, |(k, _)| *k)
+                    .ok()
+                    .and_then(|i| bpos.get(i))
+                    .map(|(_, p)| *p)
+            };
+
+            for (p_idx, &bid) in blocks.iter().enumerate() {
+                let p32 = u32::try_from(p_idx).unwrap_or(NONE);
+                let Some(blk) = m.blocks.get(bid.index()) else {
+                    continue;
+                };
+                if let Err(e) = tick(
+                    meter,
+                    blk.insts
+                        .len()
+                        .saturating_add(blk.phis.len())
+                        .saturating_add(1),
+                ) {
+                    if let Some((cfg, dom)) = dom_pair {
+                        meter.release(dom.ledger_bytes());
+                        meter.release(cfg.ledger_bytes());
+                    }
+                    meter.release(fn_ledger);
+                    meter.release(ledger);
+                    return Err(e);
+                }
+
+                // 1) Trivial `OpPhi` collapsing: all non-self incoming values equal one dominating value.
+                if let Some((_, ref dom)) = dom_pair {
+                    if dom.is_reachable(p32) {
+                        for phi in &blk.phis {
+                            let mut sole: Option<Value> = None;
+                            let mut trivial = true;
+                            for &(v, _) in &phi.incoming {
+                                let rv = resolve(&replace, v);
+                                if rv == phi.result {
+                                    continue;
+                                }
+                                match sole {
+                                    None => sole = Some(rv),
+                                    Some(prev) if prev == rv => {}
+                                    Some(_) => {
+                                        trivial = false;
+                                        break;
+                                    }
                                 }
                             }
-                        }
-                        if trivial {
-                            if let Some(target) = sole {
-                                let dominates = always_dominates_block(m, target)
-                                    || match m.values.get(target.index()).map(|d| d.origin) {
-                                        Some(ValueOrigin::Inst(d) | ValueOrigin::Phi(d)) => {
-                                            pos_of(d).is_some_and(|dp| {
-                                                dp != p32 && dom.strictly_dominates(dp, p32)
-                                            })
+                            if trivial {
+                                if let Some(target) = sole {
+                                    let dominates = always_dominates_block(m, target)
+                                        || match m.values.get(target.index()).map(|d| d.origin) {
+                                            Some(ValueOrigin::Inst(d) | ValueOrigin::Phi(d)) => {
+                                                pos_of_opt(d).is_some_and(|dp| {
+                                                    dp != p32 && dom.strictly_dominates(dp, p32)
+                                                })
+                                            }
+                                            _ => false,
+                                        };
+                                    if dominates && can_replace(m, phi.result, target) {
+                                        if let Some(r) = replace.get_mut(phi.result.index()) {
+                                            *r = target;
                                         }
-                                        _ => false,
-                                    };
-                                if dominates && can_replace(m, phi.result, target) {
-                                    if let Some(r) = replace.get_mut(phi.result.index()) {
-                                        *r = target;
+                                        folded = folded.saturating_add(1);
                                     }
-                                    folded = folded.saturating_add(1);
                                 }
                             }
                         }
                     }
                 }
-            }
 
-            // 2) Instruction folding & copy propagation.
-            for (inst_idx, node) in blk.insts.iter().enumerate() {
-                let Some(res) = node.result else {
-                    continue;
-                };
-                match &node.inst {
-                    Inst::Unary {
-                        op: UnOp::CopyObject,
-                        a,
-                    } => {
-                        let ra = resolve(&replace, *a);
-                        if can_replace(m, res, ra) {
-                            if let Some(r) = replace.get_mut(res.index()) {
-                                *r = ra;
+                // 2) Instruction folding & copy propagation.
+                for (inst_idx, node) in blk.insts.iter().enumerate() {
+                    let Some(res) = node.result else {
+                        continue;
+                    };
+                    match &node.inst {
+                        Inst::Unary {
+                            op: UnOp::CopyObject,
+                            a,
+                        } => {
+                            let ra = resolve(&replace, *a);
+                            if can_replace(m, res, ra) {
+                                if let Some(r) = replace.get_mut(res.index()) {
+                                    *r = ra;
+                                }
+                                folded = folded.saturating_add(1);
                             }
-                            folded = folded.saturating_add(1);
                         }
-                    }
-                    Inst::Convert {
-                        op: ConvOp::Bitcast,
-                        a,
-                        ..
-                    } => {
-                        let ra = resolve(&replace, *a);
-                        if can_replace(m, res, ra) {
-                            if let Some(r) = replace.get_mut(res.index()) {
-                                *r = ra;
-                            }
-                            folded = folded.saturating_add(1);
-                        } else if let Some(inner_node) = m.placed(&places, ra) {
-                            if let Inst::Convert {
-                                op: ConvOp::Bitcast,
-                                a: inner_a,
-                                ..
-                            } = inner_node.inst
-                            {
-                                let rinner = resolve(&replace, inner_a);
-                                if can_replace(m, res, rinner) {
-                                    if let Some(r) = replace.get_mut(res.index()) {
-                                        *r = rinner;
+                        Inst::Convert {
+                            op: ConvOp::Bitcast,
+                            a,
+                            ..
+                        } => {
+                            let ra = resolve(&replace, *a);
+                            if can_replace(m, res, ra) {
+                                if let Some(r) = replace.get_mut(res.index()) {
+                                    *r = ra;
+                                }
+                                folded = folded.saturating_add(1);
+                            } else if let Some(inner_node) = m.placed(&places, ra) {
+                                if let Inst::Convert {
+                                    op: ConvOp::Bitcast,
+                                    a: inner_a,
+                                    ..
+                                } = inner_node.inst
+                                {
+                                    let rinner = resolve(&replace, inner_a);
+                                    if can_replace(m, res, rinner) {
+                                        if let Some(r) = replace.get_mut(res.index()) {
+                                            *r = rinner;
+                                        }
+                                        folded = folded.saturating_add(1);
                                     }
-                                    folded = folded.saturating_add(1);
                                 }
                             }
                         }
-                    }
-                    Inst::VectorShuffle { a, b, components } => {
-                        let ra = resolve(&replace, *a);
-                        let rb = resolve(&replace, *b);
-                        if let Some(target) = fold_vector_shuffle(m, &places, &replace, res, ra, rb, components) {
-                            if let Some(r) = replace.get_mut(res.index()) {
-                                *r = target;
-                            }
-                            folded = folded.saturating_add(1);
-                        }
-                    }
-                    Inst::CompositeConstruct { parts } => {
-                        if let Some(target) = fold_identity_construct(m, &places, &replace, res, parts) {
-                            if let Some(r) = replace.get_mut(res.index()) {
-                                *r = target;
-                            }
-                            folded = folded.saturating_add(1);
-                        }
-                    }
-                    Inst::CompositeExtract { composite, indices } => {
-                        let rcomp = resolve(&replace, *composite);
-                        match fold_composite_extract(m, &places, &replace, res, rcomp, indices) {
-                            ExtractFold::Value(target) => {
+                        Inst::VectorShuffle { a, b, components } => {
+                            let ra = resolve(&replace, *a);
+                            let rb = resolve(&replace, *b);
+                            if let Some(target) =
+                                fold_vector_shuffle(m, &places, &replace, res, ra, rb, components)
+                            {
                                 if let Some(r) = replace.get_mut(res.index()) {
                                     *r = target;
                                 }
                                 folded = folded.saturating_add(1);
                             }
-                            ExtractFold::Shortened(new_comp, new_idx) => {
-                                extract_updates.push((bid, inst_idx, new_comp, new_idx));
-                                shortened = shortened.saturating_add(1);
-                            }
-                            ExtractFold::None => {}
                         }
+                        Inst::CompositeConstruct { parts } => {
+                            if let Some(target) =
+                                fold_identity_construct(m, &places, &replace, res, parts)
+                            {
+                                if let Some(r) = replace.get_mut(res.index()) {
+                                    *r = target;
+                                }
+                                folded = folded.saturating_add(1);
+                            }
+                        }
+                        Inst::CompositeExtract { composite, indices } => {
+                            let rcomp = resolve(&replace, *composite);
+                            match fold_composite_extract(m, &places, &replace, res, rcomp, indices)
+                            {
+                                ExtractFold::Value(target) => {
+                                    if let Some(r) = replace.get_mut(res.index()) {
+                                        *r = target;
+                                    }
+                                    folded = folded.saturating_add(1);
+                                }
+                                ExtractFold::Shortened(new_comp, new_idx) => {
+                                    extract_updates.push((bid, inst_idx, new_comp, new_idx));
+                                    shortened = shortened.saturating_add(1);
+                                }
+                                ExtractFold::None => {}
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
+            }
+
+            if let Some((cfg, dom)) = dom_pair {
+                meter.release(dom.ledger_bytes());
+                meter.release(cfg.ledger_bytes());
+            }
+            meter.release(fn_ledger);
+        }
+
+        // Apply in-place `CompositeExtract` shortenings.
+        for (bid, inst_idx, new_comp, new_idx) in extract_updates.drain(..) {
+            if let Some(node) = m
+                .blocks
+                .get_mut(bid.index())
+                .and_then(|b| b.insts.get_mut(inst_idx))
+            {
+                node.inst = Inst::CompositeExtract {
+                    composite: resolve(&replace, new_comp),
+                    indices: new_idx,
+                };
             }
         }
 
-        if let Some((cfg, dom)) = dom_pair {
-            meter.release(dom.ledger_bytes());
-            meter.release(cfg.ledger_bytes());
+        // Rewrite all operands if anything folded.
+        if folded > 0 {
+            for fi in 0..m.functions.len() {
+                let func = FuncId::new(u32::try_from(fi).unwrap_or(NONE));
+                rewrite_func_operands(m, func, &replace);
+            }
         }
-    }
 
-    // Apply in-place `CompositeExtract` shortenings.
-    for (bid, inst_idx, new_comp, new_idx) in extract_updates {
-        if let Some(node) = m
-            .blocks
-            .get_mut(bid.index())
-            .and_then(|b| b.insts.get_mut(inst_idx))
-        {
-            node.inst = Inst::CompositeExtract {
-                composite: resolve(&replace, new_comp),
-                indices: new_idx,
-            };
-        }
-    }
-
-    // Rewrite all operands if anything folded.
-    if folded > 0 {
-        for fi in 0..m.functions.len() {
-            let func = FuncId::new(u32::try_from(fi).unwrap_or(NONE));
-            rewrite_func_operands(m, func, &replace);
+        total_folded = total_folded.saturating_add(folded);
+        total_shortened = total_shortened.saturating_add(shortened);
+        if folded == 0 && shortened == 0 {
+            break;
         }
     }
 
     meter.release(ledger);
-    Ok((folded, shortened))
+    Ok((total_folded, total_shortened))
 }
 
 /// Checks whether `OpVectorShuffle(ra, rb, components)` is an identity on `ra`, `rb`, or (through
@@ -1547,6 +1737,90 @@ enum ExtractFold {
     Shortened(Value, Box<[u32]>),
 }
 
+/// Stack-backed index path for `fold_composite_extract` (zero heap allocations for all common
+/// composite extract depths `<= 4`).
+enum IdxBuf {
+    Inline { data: [u32; 4], start: usize, len: usize },
+    Heap(Vec<u32>),
+}
+
+impl IdxBuf {
+    fn from_slice(s: &[u32]) -> Self {
+        if s.len() <= 4 {
+            let mut data = [0u32; 4];
+            for (dst, &v) in data.iter_mut().zip(s.iter()) {
+                *dst = v;
+            }
+            Self::Inline {
+                data,
+                start: 0,
+                len: s.len(),
+            }
+        } else {
+            Self::Heap(s.to_vec())
+        }
+    }
+
+    fn as_slice(&self) -> &[u32] {
+        match self {
+            Self::Inline { data, start, len } => data.get(*start..*start + *len).unwrap_or(&[]),
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => *len,
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    fn first(&self) -> Option<u32> {
+        self.as_slice().first().copied()
+    }
+
+    fn drop_prefix(&mut self, n: usize) {
+        match self {
+            Self::Inline { start, len, .. } => {
+                let d = n.min(*len);
+                *start += d;
+                *len -= d;
+            }
+            Self::Heap(v) => {
+                let d = n.min(v.len());
+                v.drain(..d);
+            }
+        }
+    }
+
+    fn set_single(&mut self, idx: u32) {
+        match self {
+            Self::Inline { data, start, len } => {
+                data[0] = idx;
+                *start = 0;
+                *len = 1;
+            }
+            Self::Heap(v) => {
+                v.clear();
+                v.push(idx);
+            }
+        }
+    }
+
+    fn into_boxed_slice(self) -> Box<[u32]> {
+        match self {
+            Self::Inline { data, start, len } => {
+                data.get(start..start + len).unwrap_or(&[]).into()
+            }
+            Self::Heap(v) => v.into_boxed_slice(),
+        }
+    }
+}
+
 /// Walks `OpCompositeExtract(cur_comp, cur_idx)` through `OpCompositeConstruct`,
 /// `OpCompositeInsert`, `OpVectorShuffle`, `OpCopyObject`, and plain composite constants.
 fn fold_composite_extract(
@@ -1561,14 +1835,14 @@ fn fold_composite_extract(
         return ExtractFold::None;
     }
     let mut cur_comp = orig_comp;
-    let mut cur_idx: Vec<u32> = orig_indices.to_vec();
+    let mut cur_idx = IdxBuf::from_slice(orig_indices);
     let mut stepped = false;
 
     for _ in 0..MAX_EXTRACT_DEPTH {
         if cur_idx.is_empty() {
             break;
         }
-        let Some(first_idx) = cur_idx.first().copied() else {
+        let Some(first_idx) = cur_idx.first() else {
             break;
         };
         // Plain constant composite extraction (zero new constants allocated).
@@ -1584,7 +1858,7 @@ fn fold_composite_extract(
                                 break;
                             }
                             cur_comp = part_val;
-                            cur_idx.remove(0);
+                            cur_idx.drop_prefix(1);
                             stepped = true;
                             continue;
                         }
@@ -1639,8 +1913,7 @@ fn fold_composite_extract(
                             break;
                         }
                         cur_comp = part_val;
-                        cur_idx.clear();
-                        cur_idx.push(local_idx);
+                        cur_idx.set_single(local_idx);
                         stepped = true;
                     }
                     Type::Struct { .. } | Type::Array { .. } | Type::Matrix { .. } => {
@@ -1658,7 +1931,7 @@ fn fold_composite_extract(
                             break;
                         }
                         cur_comp = rp;
-                        cur_idx.remove(0);
+                        cur_idx.drop_prefix(1);
                         stepped = true;
                     }
                     _ => break,
@@ -1676,16 +1949,15 @@ fn fold_composite_extract(
                     }
                     break;
                 }
-                if cur_idx.len() > ins_idx.len() && cur_idx.starts_with(ins_idx) {
+                if cur_idx.len() > ins_idx.len() && cur_idx.as_slice().starts_with(ins_idx) {
                     let obj = resolve(replace, *object);
                     if m.non_uniform.contains(&cur_comp) && !m.non_uniform.contains(&obj) {
                         break;
                     }
-                    let tail = cur_idx.get(ins_idx.len()..).unwrap_or(&[]).to_vec();
                     cur_comp = obj;
-                    cur_idx = tail;
+                    cur_idx.drop_prefix(ins_idx.len());
                     stepped = true;
-                } else if cur_idx.iter().zip(ins_idx.iter()).any(|(a, b)| a != b) {
+                } else if cur_idx.as_slice().iter().zip(ins_idx.iter()).any(|(a, b)| a != b) {
                     let rb = resolve(replace, *base);
                     if m.non_uniform.contains(&cur_comp) && !m.non_uniform.contains(&rb) {
                         break;
@@ -1710,16 +1982,14 @@ fn fold_composite_extract(
                         break;
                     }
                     cur_comp = ra;
-                    cur_idx.clear();
-                    cur_idx.push(lane);
+                    cur_idx.set_single(lane);
                     stepped = true;
                 } else if lane - len_a < len_b {
                     if m.non_uniform.contains(&cur_comp) && !m.non_uniform.contains(&rb) {
                         break;
                     }
                     cur_comp = rb;
-                    cur_idx.clear();
-                    cur_idx.push(lane - len_a);
+                    cur_idx.set_single(lane - len_a);
                     stepped = true;
                 } else {
                     break;
@@ -1885,17 +2155,51 @@ fn sweep_write_only_vars(
 pub fn simplify_post_roll(m: &mut TypedModule, meter: &mut Meter) -> Result<PostRollReport, Error> {
     let mut report = PostRollReport::default();
 
-    for _ in 0..MAX_POST_ROLL_ROUNDS {
-        let mut const_ledger = 0usize;
-        let const_lookup = build_plain_const_lookup(m, meter, &mut const_ledger)?;
+    let mut const_ledger = 0usize;
+    let const_lookup = build_plain_const_lookup(m, meter, &mut const_ledger)?;
+
+    for round in 0..MAX_POST_ROLL_ROUNDS {
+        // `places` and `replace` are shared across all functions in one round (operands are
+        // rewritten in place without changing instruction positions).
+        let nv = m.values.len();
+        let mut round_ledger = 0usize;
+        if let Err(e) = meter.hold::<u32>(&mut round_ledger, nv) {
+            drop(const_lookup);
+            meter.release(const_ledger);
+            return Err(e.into());
+        }
+        let places = m.places();
+        if let Err(e) = meter.hold::<Value>(&mut round_ledger, nv) {
+            meter.release(round_ledger);
+            drop(const_lookup);
+            meter.release(const_ledger);
+            return Err(e.into());
+        }
+        let mut replace: Vec<Value> = (0..nv)
+            .map(|i| Value::new(u32::try_from(i).unwrap_or(NONE)))
+            .collect();
+
         let mut round_gvn = 0u32;
         let mut round_loads = 0u32;
         let mut round_alg = 0u32;
 
         for fi in 0..m.functions.len() {
+            if fi > 0 && (round_gvn > 0 || round_loads > 0 || round_alg > 0) {
+                for (i, r) in replace.iter_mut().enumerate() {
+                    *r = Value::new(u32::try_from(i).unwrap_or(NONE));
+                }
+            }
             let func = FuncId::new(u32::try_from(fi).map_err(|_| invariant("function count"))?);
             let mut ledger = 0usize;
-            let res = gvn_function(m, func, &const_lookup, meter, &mut ledger);
+            let res = gvn_function(
+                m,
+                func,
+                &places,
+                &mut replace,
+                &const_lookup,
+                meter,
+                &mut ledger,
+            );
             meter.release(ledger);
             match res {
                 Ok((g, l, a)) => {
@@ -1904,14 +2208,16 @@ pub fn simplify_post_roll(m: &mut TypedModule, meter: &mut Meter) -> Result<Post
                     round_alg = round_alg.saturating_add(a);
                 }
                 Err(e) => {
+                    meter.release(round_ledger);
                     drop(const_lookup);
                     meter.release(const_ledger);
                     return Err(e);
                 }
             }
         }
-        drop(const_lookup);
-        meter.release(const_ledger);
+        drop(replace);
+        drop(places);
+        meter.release(round_ledger);
 
         report.gvn_eliminated = report.gvn_eliminated.saturating_add(round_gvn);
         report.immutable_loads_cse = report.immutable_loads_cse.saturating_add(round_loads);
@@ -1920,30 +2226,56 @@ pub fn simplify_post_roll(m: &mut TypedModule, meter: &mut Meter) -> Result<Post
         let mut round_folded = 0u32;
         let mut round_shortened = 0u32;
         if round_gvn > 0 || round_loads > 0 || round_alg > 0 {
-            for _ in 0..MAX_FOLD_ROUNDS {
-                let (f, s) = fold_and_propagate_round(m, meter)?;
-                round_folded = round_folded.saturating_add(f);
-                round_shortened = round_shortened.saturating_add(s);
-                if f == 0 && s == 0 {
-                    break;
+            let (f, s) = match fold_and_propagate_all(m, meter) {
+                Ok(v) => v,
+                Err(e) => {
+                    drop(const_lookup);
+                    meter.release(const_ledger);
+                    return Err(e);
                 }
-            }
+            };
+            round_folded = f;
+            round_shortened = s;
             report.values_folded = report.values_folded.saturating_add(round_folded);
             report.extracts_shortened = report.extracts_shortened.saturating_add(round_shortened);
-            crate::spirv::dead::remove_dead_keeping(m, &[], meter)?;
+            if let Err(e) = crate::spirv::dead::remove_dead_keeping(m, &[], meter) {
+                drop(const_lookup);
+                meter.release(const_ledger);
+                return Err(e);
+            }
         }
 
-        if round_gvn == 0
-            && round_loads == 0
-            && round_alg == 0
-            && round_folded == 0
-            && round_shortened == 0
+        if round + 1 == MAX_POST_ROLL_ROUNDS
+            || (round_gvn == 0
+                && round_loads == 0
+                && round_alg == 0
+                && round_folded == 0
+                && round_shortened == 0)
         {
             break;
         }
     }
 
+    drop(const_lookup);
+    meter.release(const_ledger);
     Ok(report)
+}
+
+/// Compact sorted lookup table `(type_index, bits) -> first declared plain constant Value`.
+/// Built in a single heap allocation and queried via binary search (zero HashMap reallocs).
+struct PlainConstTable {
+    entries: Vec<((u32, u64), u32, Value)>,
+}
+
+impl PlainConstTable {
+    fn get(&self, ty: TypeId, bits: u64) -> Option<Value> {
+        let key = (u32::try_from(ty.index()).ok()?, bits);
+        self.entries
+            .binary_search_by_key(&key, |&(k, _, _)| k)
+            .ok()
+            .and_then(|i| self.entries.get(i))
+            .map(|&(_, _, v)| v)
+    }
 }
 
 /// Maps `(scalar_type_id, bits)` -> existing declared plain constant `Value` for `Bool` and `Int`
@@ -1952,11 +2284,33 @@ fn build_plain_const_lookup(
     m: &TypedModule,
     meter: &mut Meter,
     ledger: &mut usize,
-) -> Result<HashMap<(TypeId, u64), Value>, Error> {
-    let mut map = HashMap::new();
-    let entry_bytes = size_of::<((TypeId, u64), Value)>() + 1;
-    let mut charged = 0usize;
+) -> Result<PlainConstTable, Error> {
+    let mut count = 0usize;
     for decl in &m.decls {
+        let Decl::Const(cid) = *decl else {
+            continue;
+        };
+        let Ok(cdef) = m.consts.get(cid) else {
+            continue;
+        };
+        let is_scalar = match &cdef.kind {
+            ConstKind::Plain(Constant::Scalar { ty, .. } | Constant::Null { ty }) => {
+                matches!(m.types.get(*ty), Ok(Type::Bool | Type::Int { .. }))
+            }
+            _ => false,
+        };
+        if is_scalar && m.const_value(cid).is_ok() {
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return Ok(PlainConstTable {
+            entries: Vec::new(),
+        });
+    }
+    meter.hold::<((u32, u64), u32, Value)>(ledger, count)?;
+    let mut entries = Vec::with_capacity(count);
+    for (decl_idx, decl) in m.decls.iter().enumerate() {
         let Decl::Const(cid) = *decl else {
             continue;
         };
@@ -1970,34 +2324,26 @@ fn build_plain_const_lookup(
             ConstKind::Plain(Constant::Scalar { ty, bits })
                 if matches!(m.types.get(*ty), Ok(Type::Bool | Type::Int { .. })) =>
             {
-                (*ty, bits.0)
+                let Ok(ti) = u32::try_from(ty.index()) else {
+                    continue;
+                };
+                (ti, bits.0)
             }
             ConstKind::Plain(Constant::Null { ty })
                 if matches!(m.types.get(*ty), Ok(Type::Bool | Type::Int { .. })) =>
             {
-                (*ty, 0u64)
+                let Ok(ti) = u32::try_from(ty.index()) else {
+                    continue;
+                };
+                (ti, 0u64)
             }
             _ => continue,
         };
-        if map.len() >= map.capacity() && !map.contains_key(&key) {
-            let next = (map.capacity().max(4).saturating_mul(2))
-                .next_power_of_two()
-                .saturating_mul(entry_bytes);
-            if next > charged {
-                let delta = next - charged;
-                if let Err(e) = meter.charge(delta) {
-                    drop(map);
-                    meter.release(*ledger);
-                    *ledger = 0;
-                    return Err(e.into());
-                }
-                *ledger = ledger.saturating_add(delta);
-                charged = next;
-            }
-        }
-        map.entry(key).or_insert(val);
+        entries.push((key, u32::try_from(decl_idx).unwrap_or(u32::MAX), val));
     }
-    Ok(map)
+    entries.sort_unstable_by_key(|&(k, idx, _)| (k, idx));
+    entries.dedup_by_key(|e| e.0);
+    Ok(PlainConstTable { entries })
 }
 
 fn int_width_mask(width: u8) -> u64 {
@@ -2091,7 +2437,7 @@ fn fold_bit_exact_alg(
     m: &TypedModule,
     places: &[u32],
     replace: &[Value],
-    consts: &HashMap<(TypeId, u64), Value>,
+    consts: &PlainConstTable,
     res: Value,
     inst: &Inst,
 ) -> Option<Value> {
@@ -2139,7 +2485,7 @@ fn fold_bit_exact_alg(
                         }
                         _ => return None,
                     };
-                    consts.get(&(res_ty, folded)).copied()
+                    consts.get(res_ty, folded)
                 }
                 _ => None,
             }
@@ -2206,7 +2552,7 @@ fn fold_bit_exact_alg(
                     _ => None,
                 };
                 if let Some(bits) = folded {
-                    if let Some(&existing) = consts.get(&(res_ty, bits)) {
+                    if let Some(existing) = consts.get(res_ty, bits) {
                         if can_replace(m, res, existing) {
                             return Some(existing);
                         }
@@ -2243,7 +2589,7 @@ fn fold_bit_exact_alg(
                     }
                     BinOp::LogicalEqual => {
                         if ra == rb {
-                            consts.get(&(res_ty, 1)).copied()
+                            consts.get(res_ty, 1)
                         } else if is_plain_splat_bits(m, rb, 1) {
                             Some(ra)
                         } else if is_plain_splat_bits(m, ra, 1) {
@@ -2254,7 +2600,7 @@ fn fold_bit_exact_alg(
                     }
                     BinOp::LogicalNotEqual => {
                         if ra == rb {
-                            consts.get(&(res_ty, 0)).copied()
+                            consts.get(res_ty, 0)
                         } else if is_plain_splat_bits(m, rb, 0) {
                             Some(ra)
                         } else if is_plain_splat_bits(m, ra, 0) {
@@ -2280,7 +2626,7 @@ fn fold_bit_exact_alg(
                         if is_plain_splat_bits(m, rb, 0) {
                             Some(ra)
                         } else if ra == rb {
-                            consts.get(&(res_ty, 0)).copied()
+                            consts.get(res_ty, 0)
                         } else {
                             None
                         }
@@ -2314,7 +2660,7 @@ fn fold_bit_exact_alg(
                         } else if is_plain_splat_bits(m, ra, 0) {
                             Some(rb)
                         } else if ra == rb {
-                            consts.get(&(res_ty, 0)).copied()
+                            consts.get(res_ty, 0)
                         } else {
                             None
                         }
@@ -2342,7 +2688,7 @@ fn fold_bit_exact_alg(
                     | BinOp::SGreaterThanEqual
                         if ra == rb =>
                     {
-                        consts.get(&(res_ty, 1)).copied()
+                        consts.get(res_ty, 1)
                     }
                     BinOp::INotEqual
                     | BinOp::ULessThan
@@ -2351,7 +2697,7 @@ fn fold_bit_exact_alg(
                     | BinOp::SGreaterThan
                         if ra == rb =>
                     {
-                        consts.get(&(res_ty, 0)).copied()
+                        consts.get(res_ty, 0)
                     }
                     _ => None,
                 }
@@ -2371,12 +2717,76 @@ enum GvnScope {
     Bounded,
 }
 
+const GVN_INLINE_CAP: usize = 4;
+
+/// Inline-first `u32` sequence for [`GvnKey`]: zero heap allocations for lengths `<= 4`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SmallU32 {
+    Inline { len: u8, data: [u32; GVN_INLINE_CAP] },
+    Heap(Box<[u32]>),
+}
+
+impl SmallU32 {
+    fn from_slice(s: &[u32]) -> Self {
+        if s.len() <= GVN_INLINE_CAP {
+            let mut data = [0u32; GVN_INLINE_CAP];
+            for (dst, &v) in data.iter_mut().zip(s.iter()) {
+                *dst = v;
+            }
+            Self::Inline {
+                len: s.len() as u8,
+                data,
+            }
+        } else {
+            Self::Heap(s.into())
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Heap(v) => std::mem::size_of_val::<[u32]>(v),
+        }
+    }
+}
+
+/// Inline-first `Value` sequence for [`GvnKey`]: zero heap allocations for lengths `<= 4`.
+#[derive(Clone, PartialEq, Eq, Hash)]
+enum SmallVal {
+    Inline { len: u8, data: [Value; GVN_INLINE_CAP] },
+    Heap(Box<[Value]>),
+}
+
+impl SmallVal {
+    fn from_resolved(slice: &[Value], replace: &[Value]) -> Self {
+        if slice.len() <= GVN_INLINE_CAP {
+            let mut data = [Value::new(0); GVN_INLINE_CAP];
+            for (dst, &v) in data.iter_mut().zip(slice.iter()) {
+                *dst = resolve(replace, v);
+            }
+            Self::Inline {
+                len: slice.len() as u8,
+                data,
+            }
+        } else {
+            Self::Heap(slice.iter().map(|&v| resolve(replace, v)).collect())
+        }
+    }
+
+    fn heap_bytes(&self) -> usize {
+        match self {
+            Self::Inline { .. } => 0,
+            Self::Heap(v) => std::mem::size_of_val::<[Value]>(v),
+        }
+    }
+}
+
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum GvnKey {
     AccessChain {
         ty: TypeId,
         base: Value,
-        indices: Box<[Value]>,
+        indices: SmallVal,
         nu_inst: bool,
         nu_res: bool,
     },
@@ -2389,7 +2799,7 @@ enum GvnKey {
     CompositeExtract {
         ty: TypeId,
         composite: Value,
-        indices: Box<[u32]>,
+        indices: SmallU32,
         nu_res: bool,
     },
     Unary {
@@ -2438,14 +2848,14 @@ enum GvnKey {
     },
     CompositeConstruct {
         ty: TypeId,
-        parts: Box<[Value]>,
+        parts: SmallVal,
         nu_res: bool,
     },
     CompositeInsert {
         ty: TypeId,
         object: Value,
         composite: Value,
-        indices: Box<[u32]>,
+        indices: SmallU32,
         nu_res: bool,
     },
     VectorExtractDynamic {
@@ -2465,13 +2875,13 @@ enum GvnKey {
         ty: TypeId,
         a: Value,
         b: Value,
-        components: Box<[u32]>,
+        components: SmallU32,
         nu_res: bool,
     },
     Glsl {
         ty: TypeId,
         op: GlslOp,
-        args: Box<[Value]>,
+        args: SmallVal,
         contract: Contraction,
         nu_res: bool,
     },
@@ -2483,10 +2893,10 @@ impl GvnKey {
         match self {
             GvnKey::AccessChain { indices: v, .. }
             | GvnKey::CompositeConstruct { parts: v, .. }
-            | GvnKey::Glsl { args: v, .. } => std::mem::size_of_val::<[Value]>(v),
+            | GvnKey::Glsl { args: v, .. } => v.heap_bytes(),
             GvnKey::CompositeExtract { indices: v, .. }
             | GvnKey::CompositeInsert { indices: v, .. }
-            | GvnKey::VectorShuffle { components: v, .. } => std::mem::size_of_val::<[u32]>(v),
+            | GvnKey::VectorShuffle { components: v, .. } => v.heap_bytes(),
             _ => 0,
         }
     }
@@ -2569,7 +2979,7 @@ fn gvn_key_of(
             GvnKey::AccessChain {
                 ty,
                 base: r(*base),
-                indices: indices.iter().map(|&v| r(v)).collect(),
+                indices: SmallVal::from_resolved(indices, replace),
                 nu_inst: *non_uniform,
                 nu_res,
             },
@@ -2613,7 +3023,7 @@ fn gvn_key_of(
             GvnKey::CompositeExtract {
                 ty,
                 composite: r(*composite),
-                indices: indices.clone(),
+                indices: SmallU32::from_slice(indices),
                 nu_res,
             },
             GvnScope::Full,
@@ -2711,7 +3121,7 @@ fn gvn_key_of(
         Inst::CompositeConstruct { parts } => Some((
             GvnKey::CompositeConstruct {
                 ty,
-                parts: parts.iter().map(|&v| r(v)).collect(),
+                parts: SmallVal::from_resolved(parts, replace),
                 nu_res,
             },
             GvnScope::Bounded,
@@ -2726,7 +3136,7 @@ fn gvn_key_of(
                 ty,
                 object: r(*object),
                 composite: r(*composite),
-                indices: indices.clone(),
+                indices: SmallU32::from_slice(indices),
                 nu_res,
             },
             GvnScope::Bounded,
@@ -2762,7 +3172,7 @@ fn gvn_key_of(
                 ty,
                 a: r(*a),
                 b: r(*b),
-                components: components.clone(),
+                components: SmallU32::from_slice(components),
                 nu_res,
             },
             GvnScope::Bounded,
@@ -2780,7 +3190,7 @@ fn gvn_key_of(
                 GvnKey::Glsl {
                     ty,
                     op: *op,
-                    args: args.iter().map(|&v| r(v)).collect(),
+                    args: SmallVal::from_resolved(args, replace),
                     contract: *contract,
                     nu_res,
                 },
@@ -2797,204 +3207,291 @@ fn gvn_key_of(
 fn gvn_function(
     m: &mut TypedModule,
     func: FuncId,
-    const_lookup: &HashMap<(TypeId, u64), Value>,
+    places: &[u32],
+    replace: &mut [Value],
+    const_lookup: &PlainConstTable,
     meter: &mut Meter,
     ledger: &mut usize,
 ) -> Result<(u32, u32, u32), Error> {
-    let blocks = m
+    let nb = m
         .functions
         .get(func.index())
-        .map(|f| f.blocks.clone())
-        .unwrap_or_default();
-    let nb = blocks.len();
+        .map_or(0, |f| f.blocks.len());
     if nb == 0 {
         return Ok((0, 0, 0));
     }
 
-    meter.hold::<(BlockId, u32)>(ledger, nb)?;
-    let mut bpos: Vec<(BlockId, u32)> = blocks
-        .iter()
-        .enumerate()
-        .map(|(i, b)| u32::try_from(i).map(|i| (*b, i)))
-        .collect::<Result<_, _>>()
-        .map_err(|_| invariant("block count exceeds u32"))?;
-    bpos.sort_unstable_by_key(|(b, _)| *b);
-    let pos_of = |b: BlockId| -> Result<u32, Error> {
-        bpos.binary_search_by_key(&b, |(k, _)| *k)
-            .ok()
-            .and_then(|i| bpos.get(i))
-            .map(|(_, p)| *p)
-            .ok_or_else(|| invariant("block not in function"))
-    };
-
-    meter.hold::<Vec<u32>>(ledger, nb.saturating_mul(3))?;
-    let mut succ = Vec::with_capacity(nb);
-    let mut preds: Vec<Vec<u32>> = vec![Vec::new(); nb];
-    for (p, &b) in blocks.iter().enumerate() {
-        tick(meter, 1)?;
-        let blk = m
-            .blocks
-            .get(b.index())
-            .ok_or_else(|| invariant("block out of range"))?;
-        let mut s = Vec::new();
-        for t in blk.term.targets() {
-            let tp = pos_of(t)?;
-            if !s.contains(&tp) {
-                s.push(tp);
-                if let Some(pr) = preds.get_mut(tp as usize) {
-                    pr.push(u32::try_from(p).unwrap_or(NONE));
-                }
-            }
+    // Single-block fast path: skip CFG, DomTree, loop analysis, and undo stack completely.
+    if nb == 1 {
+        let Some(bid) = m
+            .functions
+            .get(func.index())
+            .and_then(|f| f.blocks.first().copied())
+        else {
+            return Ok((0, 0, 0));
+        };
+        let (g, l, a) =
+            gvn_single_block(m, bid, places, replace, const_lookup, meter, ledger)?;
+        if g > 0 || l > 0 || a > 0 {
+            rewrite_func_operands(m, func, replace);
         }
-        meter.hold::<u32>(ledger, s.len().saturating_mul(2))?;
-        succ.push(s);
+        return Ok((g, l, a));
     }
 
-    let graph = FnGraph { succ: succ.clone() };
-    let cfg = Cfg::build(&graph, meter)?;
-    let dom = match DomTree::compute(&cfg, meter) {
-        Ok(d) => d,
-        Err(e) => {
-            meter.release(cfg.ledger_bytes());
-            return Err(e.into());
-        }
+    let (g, l, a) = {
+        let Some(f) = m.functions.get(func.index()) else {
+            return Ok((0, 0, 0));
+        };
+        let blocks = f.blocks.as_slice();
+
+        meter.hold::<(BlockId, u32)>(ledger, nb)?;
+        let mut bpos: Vec<(BlockId, u32)> = blocks
+            .iter()
+            .enumerate()
+            .map(|(i, b)| u32::try_from(i).map(|i| (*b, i)))
+            .collect::<Result<_, _>>()
+            .map_err(|_| invariant("block count exceeds u32"))?;
+        bpos.sort_unstable_by_key(|(b, _)| *b);
+        let pos_of = |b: BlockId| -> Result<u32, Error> {
+            bpos.binary_search_by_key(&b, |(k, _)| *k)
+                .ok()
+                .and_then(|i| bpos.get(i))
+                .map(|(_, p)| *p)
+                .ok_or_else(|| invariant("block not in function"))
+        };
+
+        let (succ, preds) = build_cfg_adj(m, blocks, &pos_of, true, None, meter, ledger)?;
+        let preds = preds.ok_or_else(|| invariant("missing preds"))?;
+
+        let graph = FnGraph { succ: &succ };
+        let cfg = Cfg::build(&graph, meter)?;
+        let dom = match DomTree::compute(&cfg, meter) {
+            Ok(d) => d,
+            Err(e) => {
+                meter.release(cfg.ledger_bytes());
+                return Err(e.into());
+            }
+        };
+
+        let res = gvn_with_dom(
+            m,
+            blocks,
+            &succ,
+            &preds,
+            &dom,
+            places,
+            replace,
+            const_lookup,
+            meter,
+            ledger,
+        );
+        meter.release(dom.ledger_bytes());
+        meter.release(cfg.ledger_bytes());
+        res?
     };
 
-    let res = gvn_with_dom(
-        m,
-        func,
-        &blocks,
-        &succ,
-        &preds,
-        &dom,
-        const_lookup,
-        meter,
-        ledger,
-    );
-    meter.release(dom.ledger_bytes());
-    meter.release(cfg.ledger_bytes());
-    res
+    if g > 0 || l > 0 || a > 0 {
+        rewrite_func_operands(m, func, replace);
+    }
+
+    Ok((g, l, a))
+}
+
+/// Fast single-block GVN + algebraic folding (zero CFG/DomTree/loop/undo allocations).
+fn gvn_single_block(
+    m: &TypedModule,
+    bid: BlockId,
+    places: &[u32],
+    replace: &mut [Value],
+    const_lookup: &PlainConstTable,
+    meter: &mut Meter,
+    ledger: &mut usize,
+) -> Result<(u32, u32, u32), Error> {
+    let Some(blk) = m.blocks.get(bid.index()) else {
+        return Ok((0, 0, 0));
+    };
+    tick(meter, blk.insts.len().saturating_add(1))?;
+    if blk.insts.is_empty() {
+        return Ok((0, 0, 0));
+    }
+    let mut table: HashMap<GvnKey, Value> = HashMap::new();
+    let table_slot_bytes = size_of::<(GvnKey, Value)>() + 1;
+    let mut table_charged = 0usize;
+    let mut gvn_eliminated = 0u32;
+    let mut immutable_loads_cse = 0u32;
+    let mut algebraic_folded = 0u32;
+
+    for node in &blk.insts {
+        let Some(res) = node.result else {
+            continue;
+        };
+        if let Some(folded) =
+            fold_bit_exact_alg(m, places, replace, const_lookup, res, &node.inst)
+        {
+            if let Some(r) = replace.get_mut(res.index()) {
+                *r = folded;
+            }
+            algebraic_folded = algebraic_folded.saturating_add(1);
+            continue;
+        }
+        let Some((key, _scope, is_load)) = gvn_key_of(m, places, replace, node, res) else {
+            continue;
+        };
+        if let Some(&existing) = table.get(&key) {
+            if can_replace(m, res, existing) {
+                if let Some(r) = replace.get_mut(res.index()) {
+                    *r = existing;
+                }
+                if is_load {
+                    immutable_loads_cse = immutable_loads_cse.saturating_add(1);
+                } else {
+                    gvn_eliminated = gvn_eliminated.saturating_add(1);
+                }
+                continue;
+            }
+            table.insert(key, res);
+        } else {
+            if table.len() >= table.capacity() {
+                let new_buckets = (table.capacity().max(4).saturating_mul(2)).next_power_of_two();
+                let new_bytes = new_buckets.saturating_mul(table_slot_bytes);
+                let rehash_peak = table_charged.saturating_add(new_bytes);
+                let peak_delta = rehash_peak.saturating_sub(table_charged);
+                if peak_delta > 0 {
+                    meter.charge(peak_delta)?;
+                    *ledger = ledger.saturating_add(peak_delta);
+                }
+                let old_charged = table_charged;
+                table_charged = rehash_peak;
+                let hb = key.heap_bytes();
+                if hb > 0 {
+                    meter.charge(hb)?;
+                    *ledger = ledger.saturating_add(hb);
+                }
+                table.insert(key, res);
+                if old_charged > 0 {
+                    meter.release(old_charged);
+                    *ledger = ledger.saturating_sub(old_charged);
+                    table_charged = new_bytes;
+                }
+            } else {
+                let hb = key.heap_bytes();
+                if hb > 0 {
+                    meter.charge(hb)?;
+                    *ledger = ledger.saturating_add(hb);
+                }
+                table.insert(key, res);
+            }
+        }
+    }
+
+    Ok((gvn_eliminated, immutable_loads_cse, algebraic_folded))
 }
 
 #[allow(clippy::too_many_arguments)]
 fn gvn_with_dom(
-    m: &mut TypedModule,
-    func: FuncId,
+    m: &TypedModule,
     blocks: &[BlockId],
-    succ: &[Vec<u32>],
-    preds: &[Vec<u32>],
+    succ: &FlatAdj,
+    preds: &FlatAdj,
     dom: &DomTree<u32>,
-    const_lookup: &HashMap<(TypeId, u64), Value>,
+    places: &[u32],
+    replace: &mut [Value],
+    const_lookup: &PlainConstTable,
     meter: &mut Meter,
     ledger: &mut usize,
 ) -> Result<(u32, u32, u32), Error> {
     let nb = blocks.len();
-    let nv = m.values.len();
 
     // Build dominator-tree children and dominator depth.
-    meter.hold::<u32>(ledger, nb.saturating_mul(2))?;
-    let mut dom_children: Vec<Vec<u32>> = vec![Vec::new(); nb];
+    let dom_children = build_dom_children(nb, dom, meter, ledger)?;
+    meter.hold::<u32>(ledger, nb)?;
     let mut dom_depth = vec![0u32; nb];
-    for p in 1..nb {
-        let p32 = u32::try_from(p).unwrap_or(NONE);
-        if !dom.is_reachable(p32) {
-            continue;
-        }
-        if let Some(idom) = dom.idom(p32) {
-            if let Some(ch) = dom_children.get_mut(idom as usize) {
-                ch.push(p32);
-            }
-        }
-    }
     let mut depth_stack = vec![0u32];
     while let Some(u) = depth_stack.pop() {
         let d = dom_depth.get(u as usize).copied().unwrap_or(0);
-        if let Some(ch) = dom_children.get(u as usize) {
-            for &c in ch {
-                if let Some(cd) = dom_depth.get_mut(c as usize) {
-                    *cd = d.saturating_add(1);
-                }
-                depth_stack.push(c);
+        for &c in dom_children.slice(u as usize) {
+            if let Some(cd) = dom_depth.get_mut(c as usize) {
+                *cd = d.saturating_add(1);
             }
+            depth_stack.push(c);
         }
     }
 
     // Identify natural loops via back-edges `u -> h` where `h` dominates `u`, and label every
     // block with its innermost enclosing loop header (`NONE` outside loops).
-    let mut back_edges: HashMap<u32, Vec<u32>> = HashMap::new();
-    for (u, s) in succ.iter().enumerate() {
+    let mut back_edges: Vec<(u32, u32)> = Vec::new();
+    for u in 0..nb {
         let u32_u = u32::try_from(u).unwrap_or(NONE);
         if !dom.is_reachable(u32_u) {
             continue;
         }
-        for &h in s {
+        for &h in succ.slice(u) {
             if dom.dominates(h, u32_u) {
-                back_edges.entry(h).or_default().push(u32_u);
+                back_edges.push((h, u32_u));
             }
         }
     }
-    let mut headers: Vec<u32> = back_edges.keys().copied().collect();
-    // Outermost loops first (ascending dom_depth) so inner loops overwrite `innermost_loop`.
-    headers.sort_unstable_by_key(|&h| (dom_depth.get(h as usize).copied().unwrap_or(0), h));
 
-    let mut innermost_loop = vec![NONE; nb];
-    let mut seen_loop = vec![0u32; nb];
-    let mut loop_epoch = 0u32;
-    let mut work = Vec::new();
-    for h in headers {
-        loop_epoch = loop_epoch.wrapping_add(1);
-        if loop_epoch == 0 {
-            seen_loop.fill(0);
-            loop_epoch = 1;
-        }
-        if let Some(sl) = seen_loop.get_mut(h as usize) {
-            *sl = loop_epoch;
-        }
-        if let Some(il) = innermost_loop.get_mut(h as usize) {
-            *il = h;
-        }
-        work.clear();
-        if let Some(sources) = back_edges.get(&h) {
-            for &u in sources {
+    let innermost_loop = if back_edges.is_empty() {
+        Vec::new()
+    } else {
+        // Outermost loops first (ascending dom_depth) so inner loops overwrite `innermost_loop`.
+        back_edges.sort_unstable_by_key(|&(h, u)| {
+            (dom_depth.get(h as usize).copied().unwrap_or(0), h, u)
+        });
+        let mut innermost = vec![NONE; nb];
+        let mut seen_loop = vec![0u32; nb];
+        let mut loop_epoch = 0u32;
+        let mut work = Vec::new();
+        let mut i = 0usize;
+        while let Some(&(h, _)) = back_edges.get(i) {
+            loop_epoch = loop_epoch.wrapping_add(1);
+            if loop_epoch == 0 {
+                seen_loop.fill(0);
+                loop_epoch = 1;
+            }
+            if let Some(sl) = seen_loop.get_mut(h as usize) {
+                *sl = loop_epoch;
+            }
+            if let Some(il) = innermost.get_mut(h as usize) {
+                *il = h;
+            }
+            work.clear();
+            while let Some(&(bh, u)) = back_edges.get(i) {
+                if bh != h {
+                    break;
+                }
                 if seen_loop.get(u as usize).copied() != Some(loop_epoch) {
                     if let Some(sl) = seen_loop.get_mut(u as usize) {
                         *sl = loop_epoch;
                     }
-                    if let Some(il) = innermost_loop.get_mut(u as usize) {
+                    if let Some(il) = innermost.get_mut(u as usize) {
                         *il = h;
                     }
                     work.push(u);
                 }
+                i += 1;
             }
-        }
-        while let Some(b) = work.pop() {
-            tick(meter, 1)?;
-            let Some(b_preds) = preds.get(b as usize) else {
-                continue;
-            };
-            for &pr in b_preds {
-                if !dom.is_reachable(pr) || !dom.dominates(h, pr) {
-                    continue;
-                }
-                if seen_loop.get(pr as usize).copied() != Some(loop_epoch) {
-                    if let Some(sl) = seen_loop.get_mut(pr as usize) {
-                        *sl = loop_epoch;
+            while let Some(b) = work.pop() {
+                tick(meter, 1)?;
+                for &pr in preds.slice(b as usize) {
+                    if !dom.is_reachable(pr) || !dom.dominates(h, pr) {
+                        continue;
                     }
-                    if let Some(il) = innermost_loop.get_mut(pr as usize) {
-                        *il = h;
+                    if seen_loop.get(pr as usize).copied() != Some(loop_epoch) {
+                        if let Some(sl) = seen_loop.get_mut(pr as usize) {
+                            *sl = loop_epoch;
+                        }
+                        if let Some(il) = innermost.get_mut(pr as usize) {
+                            *il = h;
+                        }
+                        work.push(pr);
                     }
-                    work.push(pr);
                 }
             }
         }
-    }
-
-    meter.hold::<u32>(ledger, nv)?;
-    let places = m.places();
-    meter.hold::<Value>(ledger, nv)?;
-    let mut replace: Vec<Value> = (0..nv)
-        .map(|i| Value::new(u32::try_from(i).unwrap_or(NONE)))
-        .collect();
+        innermost
+    };
 
     // Scoped dominator-tree DFS table:
     // `GvnKey -> (value, def_block, def_dom_depth, def_loop)`.
@@ -3030,7 +3527,7 @@ fn gvn_with_dom(
                             continue;
                         };
                         if let Some(folded) =
-                            fold_bit_exact_alg(m, &places, &replace, const_lookup, res, &node.inst)
+                            fold_bit_exact_alg(m, places, replace, const_lookup, res, &node.inst)
                         {
                             if let Some(r) = replace.get_mut(res.index()) {
                                 *r = folded;
@@ -3039,7 +3536,7 @@ fn gvn_with_dom(
                             continue;
                         }
                         let Some((key, scope, is_load)) =
-                            gvn_key_of(m, &places, &replace, node, res)
+                            gvn_key_of(m, places, replace, node, res)
                         else {
                             continue;
                         };
@@ -3169,9 +3666,7 @@ fn gvn_with_dom(
             }
         }
 
-        let next_child = dom_children
-            .get(p_idx)
-            .and_then(|ch| ch.get(frame.1).copied());
+        let next_child = dom_children.slice(p_idx).get(frame.1).copied();
         if let Some(child) = next_child {
             frame.1 += 1;
             dfs.push((child, 0, false, 0));
@@ -3189,10 +3684,6 @@ fn gvn_with_dom(
                 }
             }
         }
-    }
-
-    if gvn_eliminated > 0 || immutable_loads_cse > 0 || algebraic_folded > 0 {
-        rewrite_func_operands(m, func, &replace);
     }
 
     Ok((gvn_eliminated, immutable_loads_cse, algebraic_folded))

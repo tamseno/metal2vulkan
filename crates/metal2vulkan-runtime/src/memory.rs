@@ -5719,8 +5719,11 @@ mod unit_len_and_long_fit_tests {
                 .expect("m->d");
             blit.end_encoding();
             ran(name, &cb);
-            // SAFETY: `ran` waited for GPU completion; `shared` is still live.
-            let out = unsafe { std::slice::from_raw_parts(ptr.add(4096), 4096) };
+            // SAFETY: `ran` waited for GPU completion; `shared` is still live and disjoint from `out`.
+            let mut out = [0u8; 4096];
+            unsafe {
+                std::ptr::copy_nonoverlapping(ptr.add(4096), out.as_mut_ptr(), 4096);
+            }
             assert!(out.iter().all(|&b| b == 0x5A), "{name}: round-trip bytes");
             drop((src, mid, dst, priv_block, shared));
         });
