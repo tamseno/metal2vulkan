@@ -44,8 +44,12 @@ use std::sync::Mutex;
 /// larger unit, with no such data has such a length already.
 pub(crate) const IMAGE_UNIT: u64 = 256;
 
-/// The length of the blocks a set takes for places no longer than it.
-const BLOCK_LEN: u64 = MemoryClass::Private.block_len();
+/// Returns the pooled block length for texture places on `pool` (scales with `DEVICE_LOCAL`
+/// VRAM on discrete GPUs via [`crate::memory::Pool::unit_len`]).
+#[inline]
+fn block_len(pool: &Pool) -> u64 {
+    pool.unit_len(MemoryClass::Private)
+}
 
 /// What an image asks of a texture block.
 #[derive(Clone, Copy, Debug)]
@@ -141,7 +145,7 @@ impl PlaceBlock {
 
     /// The place `fits` asks for in it, and its memory; `None` where it has no room on its kind's
     /// side ([`Sides`]).
-    fn take(&mut self, counters: &Counters, fits: Fits) -> Option<(Place, Memory)> {
+    fn take(&mut self, counters: &Counters, unit: u64, fits: Fits) -> Option<(Place, Memory)> {
         let sides = &mut self.memory.sides;
         let len = fits.len;
         let offset = match fits.depth_stencil {
@@ -149,13 +153,13 @@ impl PlaceBlock {
             false => self.free.take_below(len, fits.align, sides.high)?,
         };
         sides.note(fits, offset);
-        self.count(counters, len, true);
+        self.count(counters, unit, len, true);
         let block = self.memory.id;
         Some((Place { block, offset, len }, self.memory))
     }
 
     /// Takes or frees a place of `len` bytes (`taken`), moving the sparse gauges with it.
-    fn count(&mut self, counters: &Counters, len: u64, taken: bool) {
+    fn count(&mut self, counters: &Counters, unit: u64, len: u64, taken: bool) {
         let was = self.sparse();
         match taken {
             true => {
@@ -169,7 +173,7 @@ impl PlaceBlock {
                 counters.fall_by(Gauge::TextureBlockBytes, len);
             }
         }
-        count_unit(counters, len, taken);
+        count_unit(counters, unit, len, taken);
         match (was, self.sparse()) {
             (false, true) => {
                 counters.rise(Gauge::TextureBlockSparseBlocks);
@@ -186,17 +190,22 @@ impl PlaceBlock {
 
 /// The place `fits` asks for in the first of `blocks`, a set's, in the order they were taken, that
 /// has it, and its memory: in one of the block length, as a longer block is its one place's alone.
-fn place_in(blocks: &mut [PlaceBlock], counters: &Counters, fits: Fits) -> Option<(Place, Memory)> {
+fn place_in(
+    blocks: &mut [PlaceBlock],
+    counters: &Counters,
+    unit: u64,
+    fits: Fits,
+) -> Option<(Place, Memory)> {
     (blocks.iter_mut())
-        .filter(|block| block.memory.len == BLOCK_LEN)
-        .find_map(|block| block.take(counters, fits))
+        .filter(|block| block.memory.len == unit)
+        .find_map(|block| block.take(counters, unit, fits))
 }
 
 /// Moves [`Gauges::private_unit_used_bytes`](crate::Gauges::private_unit_used_bytes) with a place
 /// of `len` bytes taken or freed (`taken`), where it lies in a block of the block length, which
 /// fills a unit of the pool: a place no longer than that length.
-fn count_unit(counters: &Counters, len: u64, taken: bool) {
-    match (len <= BLOCK_LEN, taken) {
+fn count_unit(counters: &Counters, unit: u64, len: u64, taken: bool) {
+    match (len <= unit, taken) {
         (true, true) => counters.rise_by(Gauge::PrivateUnitUsedBytes, len),
         (true, false) => counters.fall_by(Gauge::PrivateUnitUsedBytes, len),
         (false, _) => {}
@@ -250,12 +259,13 @@ impl Places {
         fits: Fits,
         take: impl FnOnce(u64, Fits) -> Result<Memory, Error>,
     ) -> Result<(Place, Memory), Error> {
+        let unit = block_len(pool);
         let len = fits.len.next_multiple_of(IMAGE_UNIT);
         let fits = Fits { len, ..fits };
-        if let Some(placed) = place_in(&mut lock(&self.blocks), counters, fits) {
+        if let Some(placed) = place_in(&mut lock(&self.blocks), counters, unit, fits) {
             return Ok(placed);
         }
-        let memory = match take(len.max(BLOCK_LEN), fits) {
+        let memory = match take(len.max(unit), fits) {
             Ok(memory) => memory,
             // Refused by the consumer's host-memory limit: no place, and the texture's memory of
             // its own, shorter than a block, may stay within it.
@@ -269,7 +279,7 @@ impl Places {
         let mut placed = None;
         if !memory.spilled() {
             let mut blocks = lock(&self.blocks);
-            placed = place_in(&mut blocks, counters, fits);
+            placed = place_in(&mut blocks, counters, unit, fits);
             if placed.is_none() {
                 let mut block = PlaceBlock {
                     memory,
@@ -277,7 +287,7 @@ impl Places {
                     live: 0,
                     placed: 0,
                 };
-                if let Some(first) = block.take(counters, fits) {
+                if let Some(first) = block.take(counters, unit, fits) {
                     counters.rise_by(Gauge::TextureBlockHeldBytes, memory.len);
                     blocks.push(block);
                     return Ok(first);
@@ -295,15 +305,16 @@ impl Places {
 
     /// As [`release`](Self::release), to `pool`.
     pub(crate) fn release_to(&self, counters: &Counters, pool: &Pool, place: Place) {
+        let unit = block_len(pool);
         let mut blocks = lock(&self.blocks);
         let Some(index) = (blocks.iter()).position(|block| block.memory.id == place.block) else {
             counters.fall_by(Gauge::TextureBlockBytes, place.len);
-            count_unit(counters, place.len, false);
+            count_unit(counters, unit, place.len, false);
             return;
         };
         let block = &mut blocks[index];
         block.free.give(place.offset, place.len);
-        block.count(counters, place.len, false);
+        block.count(counters, unit, place.len, false);
         if block.live == 0 {
             let emptied = blocks.remove(index);
             drop(blocks);
