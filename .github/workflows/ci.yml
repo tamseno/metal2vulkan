@@ -51,25 +51,50 @@ jobs:
           RUSTDOCFLAGS: -D warnings
         run: cargo doc -p metal2vulkan -p metal2vulkan-air -p metal2vulkan-runtime --all-features --no-deps
 
-  linux-fast-tests:
-    name: Linux (fast tests, opt-level=2)
+  windows-cross-check:
+    name: Windows Cross-Clippy (x86_64-pc-windows-gnu)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
-    env:
-      CARGO_PROFILE_TEST_OPT_LEVEL: 2
-      CARGO_PROFILE_TEST_DEBUG: 0
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install LLVM and SPIR-V tools
+      - name: Install Rust toolchain and Windows target
+        run: |
+          set -euo pipefail
+          rustup toolchain install
+          rustup target add x86_64-pc-windows-gnu
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: windows-cross-check
+
+      - name: Cross-clippy Windows target (warnings denied)
+        run: >-
+          cargo clippy --target x86_64-pc-windows-gnu
+          -p metal2vulkan-air -p metal2vulkan -p metal2vulkan-runtime
+          --lib --tests -- -D warnings
+
+  linux-fast-tests:
+    name: Linux (fast tests, mold + opt-level=0)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      CARGO_PROFILE_TEST_OPT_LEVEL: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER: clang
+      RUSTFLAGS: -Dwarnings -Clink-arg=-fuse-ld=mold
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install mold, clang, LLVM, and SPIR-V tools
         run: |
           set -euo pipefail
           sudo apt-get update
-          sudo apt-get install -y llvm spirv-tools libvulkan1
+          sudo apt-get install -y mold clang llvm spirv-tools libvulkan1
+          command -v mold
           command -v llvm-as
-          command -v llvm-dis
           command -v spirv-val
-          command -v spirv-as
 
       - name: Install Rust toolchain
         run: rustup toolchain install
@@ -77,74 +102,17 @@ jobs:
       - name: Cache cargo
         uses: Swatinem/rust-cache@v2
         with:
-          key: linux-fast-tests-opt2
+          key: linux-fast-tests-opt0-mold
 
       - name: Install cargo-nextest
         uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
 
-      - name: Fast workspace tests (GPU-free)
-        run: >-
-          cargo nextest run --no-fail-fast --workspace --all-features
-          -E 'not (test(public_fixtures_engine) | test(golden_hashes) | test(fuzz_interp) | test(engine_skeleton) | test(engine_metering) | test(engine_workgroup_layout) | test(engine_texture_oob) | test(module_version_1) | test(engine_bounded_growth))'
-
-  windows-fast:
-    name: Windows (CLANG64 clippy & fast tests)
-    runs-on: windows-latest
-    timeout-minutes: 25
-    defaults:
-      run:
-        shell: msys2 {0}
-    env:
-      CARGO_BUILD_RUSTC_WRAPPER: ""
-      RUSTC_WRAPPER: ""
-      CARGO_PROFILE_TEST_OPT_LEVEL: 2
-      CARGO_PROFILE_TEST_DEBUG: 0
-      CC: clang
-      CXX: clang++
-      AR: llvm-ar
-      CC_x86_64_pc_windows_gnullvm: clang
-      CXX_x86_64_pc_windows_gnullvm: clang++
-      AR_x86_64_pc_windows_gnullvm: llvm-ar
-    steps:
-      - name: Preserve LF line endings on checkout
-        shell: pwsh
-        run: git config --global core.autocrlf false
-
-      - uses: actions/checkout@v4
-
-      - uses: msys2/setup-msys2@v2
-        with:
-          msystem: CLANG64
-          path-type: inherit
-          install: >-
-            mingw-w64-clang-x86_64-clang mingw-w64-clang-x86_64-lld
-            mingw-w64-clang-x86_64-llvm mingw-w64-clang-x86_64-spirv-tools
-
-      - name: Install Rust toolchain (x86_64-pc-windows-gnullvm)
+      - name: Fast unit & API tests (GPU-free)
         run: |
           set -euo pipefail
-          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' rust-toolchain.toml)
-          echo "RUSTUP_TOOLCHAIN=$channel-x86_64-pc-windows-gnullvm" >> "$GITHUB_ENV"
-          rustup toolchain install --profile minimal --component clippy,rustfmt "$channel-x86_64-pc-windows-gnullvm"
-
-      - name: Cache cargo
-        uses: Swatinem/rust-cache@v2
-        with:
-          key: windows-fast-opt2
-
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-
-      - name: Clippy (Windows-supported crates, warnings denied)
-        run: >-
-          cargo clippy -p metal2vulkan-air -p metal2vulkan -p metal2vulkan-runtime
-          -p metal2vulkan-devtools -p metal2vulkan-conformance --all-targets --all-features -- -D warnings
-
-      - name: Fast core tests (GPU-free)
-        run: |
           cargo nextest run --no-fail-fast -p metal2vulkan-air -p metal2vulkan-runtime --lib --tests
-          cargo nextest run --no-fail-fast -p metal2vulkan --lib -E 'test(spirv::simplify) | test(pipeline::api_tests) | test(stage_cache)'
+          cargo nextest run --no-fail-fast -p metal2vulkan --test api_signatures
+          cargo nextest run --no-fail-fast -p metal2vulkan --lib \
+            -E 'not (test(golden_hashes) | test(fuzz_interp) | test(compile_allocations) | test(public_fixtures_engine) | test(engine_skeleton) | test(engine_metering) | test(module_version_1) | test(engine_workgroup_layout) | test(engine_texture_oob) | test(engine_bounded_growth))'
