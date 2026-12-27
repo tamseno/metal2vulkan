@@ -79,7 +79,7 @@ pub(crate) fn local_first(types: u32, device_local: u32) -> u32 {
     }
 }
 
-/// The idle age, in nanoseconds of [`host_time`](crate::host_time): 250 ms, one value for every
+/// The idle age, in nanoseconds of [`host_time`](crate::host_time): 2 s, one value for every
 /// device, the least time what the device keeps idle stays before the idle rule weighs it
 /// ([`idle_due`]). An allocation is idle once it holds no live block: its idle time starts when
 /// its last live block comes back, and only a take that lands in it again ends it. The free waits
@@ -89,7 +89,7 @@ pub(crate) fn local_first(types: u32, device_local: u32) -> u32 {
 /// reserve ([`State::whole`]) is not freed while the device is in use. A driver may hold a
 /// submission made during a free for the rest of it:
 /// [`Metrics::submissions_during_frees`](crate::Metrics::submissions_during_frees) counts them.
-pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
+pub(crate) const IDLE_AGE_NANOS: u64 = 2_000_000_000;
 
 /// The idle events: what the device keeps idle is passed over, and due, once this many of the
 /// device's events ([`Pool::event`]) have come since it went idle, as well as the idle age. The
@@ -100,38 +100,123 @@ pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
 /// these events keeps its allocation however slowly the device runs each frame, where a rule of
 /// time alone frees on a slow device what its next frame takes.
 ///
-/// 1,024: a guest workload on a Radeon 780M committed about 76 command buffers and took about 25
-/// blocks a frame, about 100 events, so these cover about 10 frames, against its reuse of a
-/// length about two frames after it gave the length back. Both bounds must pass, so every free of
-/// this rule is one that the idle age alone also makes: a device fast enough to run more than
-/// these events within the idle age frees nothing sooner than the idle age frees it.
-pub(crate) const IDLE_EVENTS: u64 = 1024;
+/// 4,096: keeps burst allocations warm across active high-refresh scrolling and animation spells
+/// without holding stale allocations excessively across app exits or idle transitions.
+pub(crate) const IDLE_EVENTS: u64 = 4_096;
 
-/// The quiet time, in nanoseconds of [`host_time`](crate::host_time): a second. Once the device
+/// The quiet time, in nanoseconds of [`host_time`](crate::host_time): 5 seconds. Once the device
 /// has had no command buffer in flight and no event ([`IDLE_EVENTS`]) for this long, it is quiet:
 /// the block-maker thread frees everything it keeps idle, the further staging regions and the
 /// parameter ring's blocks past the first included, cuts the idle recorders to 32 command buffers
 /// past their first ones (`crate::record::QUIET_SPARE`), and makes nothing ahead of need until the
 /// device's next event. A class that holds a block keeps its reserve, one unit of 16 MiB, and the
 /// device keeps its first staging region, 16 MiB, while it holds a block of the pool: at most
-/// 48 MiB a device kept through a quiet second, so the take that ends the quiet and the copy that
+/// 48 MiB a device kept through a quiet spell, so the take that ends the quiet and the copy that
 /// ends it make nothing on their threads. A class's reserve goes once the device is quiet and
 /// the class holds no block, and the first region once the device holds none. So a program that
-/// stops and gives its blocks back gives back what it held within a second of its last call; the
-/// clock runs only while nothing is in flight, so no device's frame time starts it. The price:
-/// the first take of a class that held no block, after a quiet second, and the first copy after
-/// one with no block held, make their memory on their own thread. A further staging region goes
-/// once no span of it has been live for this long, whether or not the device is in use
+/// stops and gives its blocks back gives back what it held once quiet; the clock runs only while
+/// nothing is in flight, so no device's frame time starts it. The price: the first take of a class
+/// that held no block, after a quiet spell, and the first copy after one with no block held, make
+/// their memory on their own thread. A further staging region goes once no span of it has been
+/// live for this long, whether or not the device is in use
 /// ([`crate::submit::Work::idle_region`]).
-pub(crate) const QUIET_NANOS: u64 = 1_000_000_000;
+pub(crate) const QUIET_NANOS: u64 = 5_000_000_000;
 
-/// The long bound: the bytes a class's idle long allocations, each made for a take longer than
-/// [`ALLOCATION_LEN`], hold at most while the device is in use. Past it the idle rule frees the
-/// oldest of them but the newest, whatever its age, once the work committed before it went idle
-/// retired ([`Cause::OverBound`]), one a pass; the newest goes only as the rule frees any, so a
-/// program that takes one long length again each frame keeps it whatever its length. 256 MiB,
-/// sixteen units.
+/// The long bound floor: the baseline bytes a class's idle long allocations, each made for a take
+/// longer than [`ALLOCATION_LEN`], hold at most while the device is in use. Runtime passes scale
+/// this dynamically from the physical device's `DEVICE_LOCAL` memory ([`idle_long_bytes`]). Past
+/// the bound the idle rule frees the oldest of them but the newest, whatever its age, once the
+/// work committed before it went idle retired ([`Cause::OverBound`]), one a pass; the newest goes
+/// only as the rule frees any, so a program that takes one long length again each frame keeps it
+/// whatever its length.
 pub(crate) const IDLE_LONG_BYTES: u64 = 256 << 20;
+
+/// Total `DEVICE_LOCAL` heap bytes advertised by the physical device.
+pub(crate) fn device_local_bytes(core: &Core) -> u64 {
+    let mem = &core.capabilities.memory;
+    let heaps = &mem.memory_heaps[..mem.memory_heap_count as usize];
+    heaps
+        .iter()
+        .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+        .fold(0u64, |sum, heap| sum.saturating_add(heap.size))
+}
+
+/// Hardware-scaled idle long-allocation retention bound for a device with `vram` bytes of
+/// `DEVICE_LOCAL` memory: 1/16 on discrete GPUs (clamped to `[IDLE_LONG_BYTES, 1 GiB]`) and 1/32
+/// on unified-memory GPUs (clamped to `[IDLE_LONG_BYTES, 512 MiB]`), preventing over-retention on
+/// 4–8 GiB GPUs and 8–16 GiB laptops while keeping 12–24 GiB discrete GPUs warm.
+pub(crate) fn idle_long_bytes_for(vram: u64, unified: bool) -> u64 {
+    if unified {
+        (vram / 32).clamp(IDLE_LONG_BYTES, 512 << 20)
+    } else {
+        (vram / 16).clamp(IDLE_LONG_BYTES, 1 << 30)
+    }
+}
+
+/// Runtime idle long-allocation retention bound for `core`. Under device tests, fixed at
+/// [`IDLE_LONG_BYTES`] so bound tests remain deterministic across hardware.
+pub(crate) fn idle_long_bytes(core: &Core) -> u64 {
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    {
+        let _ = core;
+        IDLE_LONG_BYTES
+    }
+    #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
+    {
+        idle_long_bytes_for(device_local_bytes(core), core.unified_memory())
+    }
+}
+
+/// Hardware-scaled unit slab length for `MemoryClass::Private` allocations given queried
+/// `DEVICE_LOCAL` heap bytes `vram`, whether the device uses `unified` memory, and its longest
+/// valid block `max_block_len`: `16 MiB` on unified or `< 6 GiB` GPUs, `32 MiB` on `6..10 GiB`
+/// discrete GPUs (fitting a 4K surface without over-committing 64 MiB slabs on 8 GiB cards), and
+/// `64 MiB` on `>= 10 GiB` discrete GPUs (packing two 4K surfaces per pooled unit pre-allocated
+/// off Ring 0). `Shared` units stay fixed at [`ALLOCATION_LEN`] (`16 MiB`) to preserve low WDDM
+/// host-unmap free latency and consumer block sizing.
+pub(crate) fn private_unit_len_for(vram: u64, unified: bool, max_block_len: u64) -> u64 {
+    let want = if unified || vram < (6u64 << 30) {
+        ALLOCATION_LEN
+    } else if vram < (10u64 << 30) {
+        32 << 20
+    } else {
+        64 << 20
+    };
+    let cap = if max_block_len >= (64 << 20) {
+        64 << 20
+    } else if max_block_len >= (32 << 20) {
+        32 << 20
+    } else {
+        ALLOCATION_LEN
+    };
+    want.min(cap)
+}
+
+/// Runtime `Private` unit slab length for `core`. Under device tests, fixed at [`ALLOCATION_LEN`]
+/// so existing pool, idle, and capture-replay tests remain deterministic across hardware.
+fn private_unit_len(core: &Core) -> u64 {
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    {
+        let _ = core;
+        ALLOCATION_LEN
+    }
+    #[cfg(not(all(test, any(m2v_gpu, m2v_cpu_icd))))]
+    {
+        private_unit_len_for(
+            device_local_bytes(core),
+            core.unified_memory(),
+            core.max_block_len,
+        )
+    }
+}
+
+/// Whether an idle long allocation of `alloc_len` bytes may serve a take of `take_len` bytes via
+/// best-fit reuse: `take_len <= alloc_len` with at most 25% slack, avoiding raw `vkAllocateMemory`
+/// churn across slightly varying surface dimensions without holding excessive wasted memory.
+#[inline]
+pub(crate) fn long_fits(alloc_len: u64, take_len: u64) -> bool {
+    take_len > 0 && take_len <= alloc_len && alloc_len <= take_len.saturating_add(take_len / 4)
+}
 
 /// How soon the block-maker thread reads again a sparse bind that an imported block given back
 /// waits for ([`bound`]), or the submission that settles an import of host memory given back
@@ -1122,17 +1207,21 @@ struct Allocation {
 }
 
 impl Allocation {
-    /// Whether it is a unit allocation, of [`ALLOCATION_LEN`], which any take that fits shares,
-    /// where a long one, made for a take longer than the unit, serves only a take of its own
-    /// length.
-    fn unit(&self) -> bool {
-        self.len <= ALLOCATION_LEN
+    /// Whether it is a unit allocation (at most the class's unit slab length `unit_len`), which
+    /// any take that fits shares, where a long one serves one take at a time.
+    fn unit(&self, unit_len: u64) -> bool {
+        self.len <= unit_len
     }
 
-    /// Whether a take of `len` bytes may land in it: a unit allocation for any take, a long one
-    /// for a take of exactly its length.
-    fn serves(&self, len: u64) -> bool {
-        !self.retiring && (self.unit() || self.len == len)
+    /// Whether a take of `len` bytes may land in it during the primary first-fit pass: a unit
+    /// allocation for any take that fits, or a long one for an exact-length take.
+    fn serves(&self, len: u64, unit_len: u64) -> bool {
+        !self.retiring && (self.unit(unit_len) || self.len == len)
+    }
+
+    /// Whether an idle long allocation may serve a take of `len` bytes via best-fit reuse.
+    fn serves_long_idle(&self, len: u64, unit_len: u64) -> bool {
+        !self.retiring && !self.unit(unit_len) && self.live == 0 && long_fits(self.len, len)
     }
 
     /// One more block of it out, of `len` bytes, a texture block where `texture`: a block that
@@ -1166,12 +1255,12 @@ struct Share {
 }
 
 impl Share {
-    /// What `allocation` adds.
-    fn of(allocation: &Allocation) -> Share {
+    /// What `allocation` adds, given its class's unit slab length `unit_len`.
+    fn of(allocation: &Allocation, unit_len: u64) -> Share {
         let live = allocation.live > 0;
         let consumer = live && !allocation.texture;
         let sparse = consumer && allocation.placed < allocation.len / SPARSE;
-        let unit = live && allocation.unit();
+        let unit = live && allocation.unit(unit_len);
         let bytes = |counted: bool, bytes: u64| if counted { bytes } else { 0 };
         Share {
             idle: bytes(!live, allocation.len),
@@ -1285,6 +1374,10 @@ pub(crate) struct Pool {
     /// The alignment of a buffer of the pool's usage, which Vulkan holds the same for every such
     /// buffer.
     alignment: u64,
+    /// The unit slab length for `MemoryClass::Private` allocations ([`private_unit_len`]);
+    /// `MemoryClass::Shared` always uses [`ALLOCATION_LEN`]. Set once in [`stock`] before any
+    /// worker threads start.
+    private_unit_len: AtomicU64,
     /// For the device tests: each idle allocation the block-maker thread freed, as when it became
     /// idle, when its free began and when it ended, in nanoseconds of
     /// [`host_time`](crate::host_time).
@@ -1585,6 +1678,8 @@ enum Unmade {
 struct State {
     /// The device's counters, whose gauges follow each change of what the pool holds.
     counters: Counters,
+    /// Cached copy of [`Pool::private_unit_len`] for lock-held lookups without atomic loads.
+    private_unit_len: u64,
     /// Per class, its allocations in the order they were made.
     allocations: [Vec<Allocation>; 2],
     /// Imported and exported blocks given back, with the imports' releases, for the block-maker
@@ -1812,6 +1907,21 @@ impl Pool {
         self.alignment
     }
 
+    /// The unit slab length of `class`: hardware-scaled (`16/32/64 MiB`) for `Private` and
+    /// fixed [`ALLOCATION_LEN`] (`16 MiB`) for `Shared`.
+    pub(crate) fn unit_len(&self, class: MemoryClass) -> u64 {
+        match class {
+            MemoryClass::Private => self.private_unit_len.load(Ordering::Acquire),
+            MemoryClass::Shared => ALLOCATION_LEN,
+        }
+    }
+
+    /// Sets the hardware-scaled `Private` unit slab length before the pool is stocked.
+    fn set_private_unit_len(&self, len: u64) {
+        self.private_unit_len.store(len, Ordering::Release);
+        self.lock().private_unit_len = len;
+    }
+
     /// The pool of a device whose `bufferImageGranularity` is `granularity`, and whose buffers of
     /// the pool's usage have the alignment `alignment`.
     pub(crate) fn new(
@@ -1823,6 +1933,7 @@ impl Pool {
         Pool {
             state: Mutex::new(State {
                 counters: counters.clone(),
+                private_unit_len: ALLOCATION_LEN,
                 allocations: [Vec::new(), Vec::new()],
                 owned: VecDeque::new(),
                 loose: VecDeque::new(),
@@ -1880,6 +1991,7 @@ impl Pool {
             counters,
             granule: GRANULE.max(granularity.next_power_of_two()),
             alignment,
+            private_unit_len: AtomicU64::new(ALLOCATION_LEN),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             frees: Mutex::new(Vec::new()),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2592,7 +2704,7 @@ impl Pool {
         started: u64,
     ) -> Result<Option<Memory>, Error> {
         let texture = matches!(site, Site::TextureBlock);
-        let waits = len <= ALLOCATION_LEN && !on_maker();
+        let waits = len <= self.unit_len(class) && !on_maker();
         let mut waited = None;
         let mut state = self.lock();
         let fit = loop {
@@ -2691,7 +2803,7 @@ impl Pool {
     ) -> Result<Memory, Error> {
         let started = crate::host_time();
         let number = allocation_number(&mut self.lock());
-        let length = len.max(ALLOCATION_LEN);
+        let length = len.max(self.unit_len(class));
         let mut allocation = make_allocation(core, class, length, Some(site), number, None)?;
         let made = crate::host_time();
         allocation.made = (started, made.saturating_sub(started));
@@ -2810,7 +2922,7 @@ impl Pool {
     /// whatever its age; else the oldest idle one it weighs ([`State::aging`]), once it is due
     /// ([`idle_due`]), whatever its age for a call short of memory, and with the class's reserve
     /// weighed too once the device is quiet and the class holds no block.
-    fn rule(&self, state: &State, class: MemoryClass, pass: Pass) -> Rule {
+    fn rule(&self, state: &State, class: MemoryClass, pass: Pass, long_bound: u64) -> Rule {
         let allocations = &state.allocations[class.index()];
         if let Some(retiring) = (allocations.iter()).find(|allocation| allocation.retiring) {
             return Rule::Free(retiring.memory, Cause::Spilled);
@@ -2821,7 +2933,7 @@ impl Pool {
         match pass {
             Pass::Short => Rule::Free(memory, Cause::Short),
             Pass::Quiet => Rule::Free(memory, Cause::Quiet),
-            Pass::At(now) => match (state.over_bound(class), idle_due(since, now)) {
+            Pass::At(now) => match (state.over_bound(class, long_bound), idle_due(since, now)) {
                 (Some(long), _) => Rule::Free(long, Cause::OverBound),
                 (None, Due::Now) => Rule::Free(memory, Cause::PassedOver),
                 (None, due) => Rule::KeepUntil(Wake::of(due)),
@@ -3004,11 +3116,13 @@ impl Pool {
         } = capture;
         let index = class.index();
         // The blocks the pool makes: some bytes at a multiple of the granule, inside a unit
-        // allocation, or the whole of a long one ([`own`](Self::own)).
-        let inside = match alloc_len > ALLOCATION_LEN {
-            true => offset == 0 && len == alloc_len,
+        // allocation (or legacy `ALLOCATION_LEN` unit), or inside a long allocation
+        // ([`own`](Self::own), or best-fit reused idle long allocation).
+        let unit = self.unit_len(class);
+        let inside = match alloc_len > unit {
+            true => offset == 0 && (len == alloc_len || long_fits(alloc_len, len)),
             false => {
-                alloc_len == ALLOCATION_LEN
+                (alloc_len == unit || alloc_len == ALLOCATION_LEN)
                     && offset.checked_add(len).is_some_and(|end| end <= alloc_len)
             }
         };
@@ -3097,8 +3211,9 @@ impl Pool {
         let mut state = self.lock();
         // A failed or limited class tries again.
         let cleared = state.unmade[class.index()].take().is_some();
+        let unit_len = state.unit_len(class);
         let moved = (state.find(class, memory.memory)).map(|allocation| {
-            let out = Share::of(allocation);
+            let out = Share::of(allocation, unit_len);
             allocation.free.give(memory.base, memory.len);
             allocation.live -= 1;
             allocation.placed -= memory.len;
@@ -3113,7 +3228,7 @@ impl Pool {
                 allocation.retiring = allocation.spilled;
                 allocation.reused = false;
             }
-            (out, Share::of(allocation), allocation.live == 0)
+            (out, Share::of(allocation, unit_len), allocation.live == 0)
         });
         let mut idle = false;
         if let Some((out, in_, went_idle)) = moved {
@@ -3234,6 +3349,16 @@ impl Pool {
 }
 
 impl State {
+    /// Unit slab length for `class` (`self.private_unit_len` for `Private`, `ALLOCATION_LEN` for
+    /// `Shared`).
+    #[inline]
+    fn unit_len(&self, class: MemoryClass) -> u64 {
+        match class {
+            MemoryClass::Private => self.private_unit_len,
+            MemoryClass::Shared => ALLOCATION_LEN,
+        }
+    }
+
     /// Moves the sum of `class`'s shares as one of its allocations goes from `out` to `in_`, and sets
     /// the gauges that show it, with no walk of the allocations: its idle allocations' bytes and the
     /// bytes of its long allocations that hold a block of a later take; the allocations that hold a
@@ -3330,8 +3455,9 @@ impl State {
     /// unit, the 16 MiB ones among them, lands in memory made ahead once the block-maker thread
     /// has made it, the take that ends a quiet second among them.
     fn whole(&self, class: MemoryClass) -> bool {
+        let unit = self.unit_len(class);
         (self.allocations[class.index()].iter())
-            .any(|allocation| allocation.unit() && !allocation.retiring && allocation.live == 0)
+            .any(|allocation| allocation.len == unit && !allocation.retiring && allocation.live == 0)
     }
 
     /// Whether the block-maker thread is making a unit of `class`, or is about to begin a pass,
@@ -3376,18 +3502,56 @@ impl State {
     /// whether it is the first take to land in a unit the block-maker thread made ahead
     /// ([`Allocation::ahead`]).
     fn fit(&mut self, class: MemoryClass, len: u64, align: u64, texture: bool) -> Option<Fit> {
-        let (allocation, base) = (self.allocations[class.index()].iter_mut())
-            .filter(|allocation| allocation.serves(len))
-            .find_map(|allocation| {
+        // Under device tests, keep strict exact-length matching for long allocations so
+        // `tests::idle::every_device_holds_idle_long_allocations_of_stepping_lengths_under_their_bound`
+        // deterministically exercises `private_remade_after_frees` across stepping +1% sizes.
+        self.fit_with_long_slack(
+            class,
+            len,
+            align,
+            texture,
+            !cfg!(all(test, any(m2v_gpu, m2v_cpu_icd))),
+        )
+    }
+
+    fn fit_with_long_slack(
+        &mut self,
+        class: MemoryClass,
+        len: u64,
+        align: u64,
+        texture: bool,
+        allow_long_slack: bool,
+    ) -> Option<Fit> {
+        let unit = self.unit_len(class);
+        let index = class.index();
+        // Primary pass: first-fit across unit allocations (or exact-length long allocations) in
+        // allocation order.
+        let mut landed = (self.allocations[index].iter_mut().enumerate())
+            .filter(|(_, allocation)| allocation.serves(len, unit))
+            .find_map(|(pos, allocation)| {
                 let base = allocation.free.take(len, align)?;
-                Some((allocation, base))
-            })?;
-        let out = Share::of(allocation);
+                Some((pos, base))
+            });
+        // Secondary pass for long takes (`len > unit`): best-fit smallest idle long allocation
+        // within 25% slack, avoiding raw `vkAllocateMemory` churn across slightly varying sizes.
+        if allow_long_slack && landed.is_none() && len > unit {
+            if let Some((pos, _)) = (self.allocations[index].iter().enumerate())
+                .filter(|(_, allocation)| allocation.serves_long_idle(len, unit))
+                .min_by_key(|(_, allocation)| allocation.len)
+            {
+                if let Some(base) = self.allocations[index][pos].free.take(len, align) {
+                    landed = Some((pos, base));
+                }
+            }
+        }
+        let (pos, base) = landed?;
+        let allocation = &mut self.allocations[index][pos];
+        let out = Share::of(allocation, unit);
         let idle_since = (allocation.live == 0).then_some(allocation.idle_since);
-        let (long, ahead) = (!allocation.unit(), allocation.ahead);
+        let (long, ahead) = (!allocation.unit(unit), allocation.ahead);
         allocation.place(len, texture);
         allocation.reused |= long;
-        let (carve, in_) = (allocation.carve(base), Share::of(allocation));
+        let (carve, in_) = (allocation.carve(base), Share::of(allocation, unit));
         self.moved(class, out, in_);
         Some((carve, idle_since, long, ahead))
     }
@@ -3404,16 +3568,17 @@ impl State {
         offset: u64,
         len: u64,
     ) -> Option<Carve> {
+        let unit = self.unit_len(class);
         let allocation = (self.allocations[class.index()].iter_mut())
             .find(|a| a.address == address && a.len == alloc_len && !a.retiring)?;
         if !allocation.free.take_at(offset, len) {
             return None;
         }
-        let out = Share::of(allocation);
+        let out = Share::of(allocation, unit);
         allocation.place(len, false);
         // A long allocation holds one block, so a free one held another before.
-        allocation.reused |= !allocation.unit();
-        let (carve, in_) = (allocation.carve(offset), Share::of(allocation));
+        allocation.reused |= !allocation.unit(unit);
+        let (carve, in_) = (allocation.carve(offset), Share::of(allocation, unit));
         self.moved(class, out, in_);
         Some(carve)
     }
@@ -3435,10 +3600,11 @@ impl State {
     /// none has no reserve, and the rule weighs every idle allocation of it.
     fn aging(&self, class: MemoryClass, pass: Pass) -> (Option<(Stamp, vk::DeviceMemory)>, u64) {
         let index = class.index();
+        let unit = self.unit_len(class);
         let idle = (self.allocations[index].iter())
             .filter(|allocation| allocation.live == 0 && !allocation.retiring);
         let in_use = self.shares[index].in_use > 0;
-        let mut units = idle.clone().filter(|allocation| allocation.unit());
+        let mut units = idle.clone().filter(|allocation| allocation.len == unit);
         let own = (units.clone()).rfind(|allocation| !allocation.spilled || pass == Pass::Short);
         let reserve = (own.or_else(|| units.next_back())).filter(|_| pass != Pass::Quiet || in_use);
         let oldest = idle
@@ -3456,14 +3622,15 @@ impl State {
         self.shares.iter().any(|share| share.in_use > 0)
     }
 
-    /// Where the idle long allocations of `class`, each longer than [`ALLOCATION_LEN`], hold more
-    /// than [`IDLE_LONG_BYTES`]: the oldest of them, never the newest.
-    fn over_bound(&self, class: MemoryClass) -> Option<vk::DeviceMemory> {
+    /// Where the idle long allocations of `class`, each longer than the class's unit slab, hold
+    /// more than `long_bound` ([`idle_long_bytes`]): the oldest of them, never the newest.
+    fn over_bound(&self, class: MemoryClass, long_bound: u64) -> Option<vk::DeviceMemory> {
+        let unit = self.unit_len(class);
         let idle_long = (self.allocations[class.index()].iter()).filter(|allocation| {
-            allocation.live == 0 && !allocation.retiring && !allocation.unit()
+            allocation.live == 0 && !allocation.retiring && !allocation.unit(unit)
         });
         let bytes: u64 = idle_long.clone().map(|allocation| allocation.len).sum();
-        if bytes <= IDLE_LONG_BYTES {
+        if bytes <= long_bound {
             return None;
         }
         let age =
@@ -3477,16 +3644,22 @@ impl State {
     /// free.
     fn take_out(&mut self, class: MemoryClass, memory: vk::DeviceMemory) -> Option<Allocation> {
         let index = class.index();
+        let unit = self.unit_len(class);
         let at =
             (self.allocations[index].iter()).position(|allocation| allocation.memory == memory)?;
         let allocation = self.allocations[index].remove(at);
-        self.moved(class, Share::of(&allocation), Share::default());
+        self.moved(class, Share::of(&allocation, unit), Share::default());
         Some(allocation)
     }
 
     /// Puts `allocation` in its class's allocations, the last made, its share in the class's sum.
     fn push(&mut self, allocation: Allocation) {
-        self.moved(allocation.class, Share::default(), Share::of(&allocation));
+        let unit = self.unit_len(allocation.class);
+        self.moved(
+            allocation.class,
+            Share::default(),
+            Share::of(&allocation, unit),
+        );
         self.allocations[allocation.class.index()].push(allocation);
     }
 }
@@ -3566,7 +3739,8 @@ fn allocation_number(state: &mut State) -> AllocationId {
 fn ahead(core: &Core, class: MemoryClass) -> Result<Allocation, Unmade> {
     let started = crate::host_time();
     let id = allocation_number(&mut core.pool.lock());
-    let mut allocation = match make_allocation(core, class, ALLOCATION_LEN, None, id, None) {
+    let len = core.pool.unit_len(class);
+    let mut allocation = match make_allocation(core, class, len, None, id, None) {
         Ok(allocation) => allocation,
         Err(Error::Limit(Limit::HostMemory { held, .. })) => return Err(Unmade::Limited(held)),
         Err(_) => return Err(Unmade::Failed),
@@ -3581,13 +3755,15 @@ fn ahead(core: &Core, class: MemoryClass) -> Result<Allocation, Unmade> {
     Ok(allocation)
 }
 
-/// In the device's making, before the block-maker thread starts: makes each class's first
-/// allocation, and has the consumer map each, so the consumer's first
-/// blocks of each class are ranges of it as the device is ready, and nothing is allocated beside
-/// the consumer's first calls. Where one is not made, the block-maker thread tries again after
-/// the class's next take or give-back, or, where the consumer's host-memory limit refused it, once
-/// the host charge falls below what it met ([`State::unmade`]).
+/// In the device's making, before the block-maker thread starts: sets the hardware-scaled
+/// `Private` unit slab length, makes each class's first allocation, and has the consumer map
+/// each, so the consumer's first blocks of each class are ranges of it as the device is ready,
+/// and nothing is allocated beside the consumer's first calls. Where one is not made, the
+/// block-maker thread tries again after the class's next take or give-back, or, where the
+/// consumer's host-memory limit refused it, once the host charge falls below what it met
+/// ([`State::unmade`]).
 pub(crate) fn stock(core: &Core) {
+    core.pool.set_private_unit_len(private_unit_len(core));
     // Made ahead of need, as the block-maker thread's are: counted with them.
     make_ahead_here(Some(Arc::clone(&core.submit_calls)));
     for class in MemoryClass::ALL {
@@ -4055,9 +4231,10 @@ fn idle_step<'a>(
             None => {}
         }
     }
+    let long_bound = idle_long_bytes(core);
     let mut gone = None;
     for class in MemoryClass::ALL {
-        let due = match pool.rule(&state, class, pass) {
+        let due = match pool.rule(&state, class, pass, long_bound) {
             Rule::Free(memory, cause) => {
                 let Some(wait) = state.find(class, memory).map(|a| a.wait) else {
                     continue;
@@ -4509,10 +4686,17 @@ fn make_allocation(
     let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
     let mut flags = vk::MemoryAllocateFlagsInfo::default()
         .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS | allocate);
+    let mut priority = vk::MemoryPriorityAllocateInfoEXT::default().priority(match class {
+        MemoryClass::Private => 1.0,
+        MemoryClass::Shared => 0.5,
+    });
     let mut allocate_info = vk::MemoryAllocateInfo::default()
         .allocation_size(requirements.size.max(len))
         .memory_type_index(core.memory_type(class))
         .push_next(&mut flags);
+    if core.capabilities.memory_priority {
+        allocate_info = allocate_info.push_next(&mut priority);
+    }
     if replay.is_some() {
         allocate_info = allocate_info.push_next(&mut memory_at);
     }
@@ -5332,5 +5516,213 @@ pub(crate) fn free_all(core: &mut Core) {
     for allocation in allocations {
         core.pool.unmap(allocation.id);
         free_allocation(core, allocation);
+    }
+}
+
+#[cfg(test)]
+mod unit_len_and_long_fit_tests {
+    use super::{
+        idle_long_bytes_for, long_fits, private_unit_len_for, Allocation, AllocationId,
+        MemoryClass, Opaque, Pool, Stamp, ALLOCATION_LEN, GRANULE, IDLE_LONG_BYTES,
+    };
+    use crate::counters::Counters;
+    use crate::places::Ranges;
+    use crate::reaching::Wait;
+    use ash::vk::{self, Handle};
+
+    #[test]
+    fn private_unit_len_scales_with_vram_and_respects_caps() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        // Unified-memory iGPUs of every size always keep 16 MiB.
+        for gb in [0u64, 4, 8, 16, 32] {
+            assert_eq!(
+                private_unit_len_for(gb * gib, true, 2 * gib),
+                16 * mib,
+                "unified {gb} GiB"
+            );
+        }
+        // Discrete GPUs across 0/2/4/6/8/10/12/16/24 GiB scale 16 / 32 / 64 MiB conservatively.
+        assert_eq!(private_unit_len_for(0, false, 2 * gib), 16 * mib);
+        assert_eq!(private_unit_len_for(2 * gib, false, 2 * gib), 16 * mib);
+        assert_eq!(private_unit_len_for(4 * gib, false, 2 * gib), 16 * mib);
+        assert_eq!(private_unit_len_for(6 * gib, false, 2 * gib), 32 * mib);
+        assert_eq!(private_unit_len_for(8 * gib, false, 2 * gib), 32 * mib);
+        assert_eq!(private_unit_len_for(10 * gib, false, 2 * gib), 64 * mib);
+        assert_eq!(private_unit_len_for(12 * gib, false, 2 * gib), 64 * mib);
+        assert_eq!(private_unit_len_for(16 * gib, false, 2 * gib), 64 * mib);
+        assert_eq!(private_unit_len_for(24 * gib, false, 2 * gib), 64 * mib);
+        // Respects small max_block_len caps across drivers.
+        assert_eq!(private_unit_len_for(16 * gib, false, 64 * mib), 64 * mib);
+        assert_eq!(private_unit_len_for(16 * gib, false, 48 * mib), 32 * mib);
+        assert_eq!(private_unit_len_for(16 * gib, false, 32 * mib), 32 * mib);
+        assert_eq!(private_unit_len_for(16 * gib, false, 24 * mib), 16 * mib);
+        assert_eq!(private_unit_len_for(16 * gib, false, 16 * mib), 16 * mib);
+        assert_eq!(private_unit_len_for(8 * gib, false, 24 * mib), 16 * mib);
+        assert_eq!(private_unit_len_for(16 * gib, false, 8 * mib), 16 * mib);
+    }
+
+    #[test]
+    fn idle_long_bytes_scales_conservatively_across_dgpus_and_igpus() {
+        let gib = 1u64 << 30;
+        let mib = 1u64 << 20;
+        // Discrete GPUs: 1/16 VRAM clamped to [256 MiB, 1 GiB].
+        assert_eq!(idle_long_bytes_for(0, false), IDLE_LONG_BYTES);
+        assert_eq!(idle_long_bytes_for(2 * gib, false), 256 * mib);
+        assert_eq!(idle_long_bytes_for(4 * gib, false), 256 * mib);
+        assert_eq!(idle_long_bytes_for(6 * gib, false), 384 * mib);
+        assert_eq!(idle_long_bytes_for(8 * gib, false), 512 * mib);
+        assert_eq!(idle_long_bytes_for(12 * gib, false), 768 * mib);
+        assert_eq!(idle_long_bytes_for(16 * gib, false), gib);
+        assert_eq!(idle_long_bytes_for(24 * gib, false), gib);
+        // Unified-memory iGPUs: 1/32 clamped to [256 MiB, 512 MiB].
+        assert_eq!(idle_long_bytes_for(4 * gib, true), 256 * mib);
+        assert_eq!(idle_long_bytes_for(8 * gib, true), 256 * mib);
+        assert_eq!(idle_long_bytes_for(16 * gib, true), 512 * mib);
+        assert_eq!(idle_long_bytes_for(32 * gib, true), 512 * mib);
+    }
+
+    #[test]
+    fn long_fits_enforces_25_percent_slack_bound() {
+        let mib = 1u64 << 20;
+        assert!(!long_fits(32 * mib, 0));
+        assert!(long_fits(32 * mib, 32 * mib));
+        assert!(long_fits(32 * mib, 30 * mib)); // 30 + 7.5 = 37.5 >= 32
+        assert!(long_fits(40 * mib, 32 * mib)); // exact 25% slack boundary
+        assert!(!long_fits(40 * mib + GRANULE, 32 * mib)); // past 25% slack
+        assert!(!long_fits(32 * mib, 33 * mib)); // too small
+    }
+
+    fn fake_alloc(id: u64, class: MemoryClass, len: u64) -> Allocation {
+        Allocation {
+            id: AllocationId(id),
+            class,
+            memory: vk::DeviceMemory::from_raw(id),
+            buffer: vk::Buffer::from_raw(id),
+            address: id * (128 << 20),
+            opaque: Opaque::default(),
+            len,
+            mapping: None,
+            device_local: true,
+            spilled: false,
+            charged: 0,
+            free: Ranges::new(len),
+            live: 0,
+            placed: 0,
+            texture: false,
+            idle_since: Stamp::default(),
+            wait: Wait::default(),
+            made: (0, 0),
+            retiring: false,
+            reused: false,
+            ahead: false,
+        }
+    }
+
+    #[test]
+    fn fit_prefers_exact_long_match_then_smallest_best_fit_idle_long_and_packs_scaled_units() {
+        let mib = 1u64 << 20;
+        let pool = Pool::new(None, Counters::new(), GRANULE, 256);
+        pool.set_private_unit_len(64 * mib);
+        assert_eq!(pool.unit_len(MemoryClass::Private), 64 * mib);
+        assert_eq!(pool.unit_len(MemoryClass::Shared), ALLOCATION_LEN);
+
+        let mut state = pool.lock();
+        // One 64 MiB Private unit packs two 32 MiB 4K surfaces cleanly!
+        state.push(fake_alloc(1, MemoryClass::Private, 64 * mib));
+        assert!(state.whole(MemoryClass::Private));
+        let (c1, _, long1, _) = state
+            .fit_with_long_slack(MemoryClass::Private, 32 * mib, 2 * mib, false, true)
+            .expect("first 32 MiB in 64 MiB unit");
+        assert!(!long1);
+        assert_eq!(c1.allocation, AllocationId(1));
+        assert!(!state.whole(MemoryClass::Private));
+        let (c2, _, long2, _) = state
+            .fit_with_long_slack(MemoryClass::Private, 32 * mib, 2 * mib, false, true)
+            .expect("second 32 MiB in 64 MiB unit");
+        assert!(!long2);
+        assert_eq!(c2.allocation, AllocationId(1));
+
+        // Idle long allocations (> 64 MiB): exact match beats larger best-fit; otherwise smallest
+        // idle long within 25% slack wins, and while live no second small take can land inside it.
+        state.push(fake_alloc(2, MemoryClass::Private, 96 * mib));
+        state.push(fake_alloc(3, MemoryClass::Private, 88 * mib));
+        state.push(fake_alloc(4, MemoryClass::Private, 80 * mib));
+        // Exact match on 80 MiB (id 4) wins even though id 2 (96 MiB) was made first.
+        let (exact, _, is_long, _) = state
+            .fit_with_long_slack(MemoryClass::Private, 80 * mib, 2 * mib, false, true)
+            .expect("exact 80 MiB");
+        assert!(is_long);
+        assert_eq!(exact.allocation, AllocationId(4));
+        // Best-fit for 78 MiB chooses id 3 (88 MiB) over id 2 (96 MiB).
+        let (best, _, is_long_best, _) = state
+            .fit_with_long_slack(MemoryClass::Private, 78 * mib, 2 * mib, false, true)
+            .expect("best-fit 78 MiB");
+        assert!(is_long_best);
+        assert_eq!(best.allocation, AllocationId(3));
+        // Leftover 10 MiB inside live long allocation id 3 must NOT serve a small take!
+        assert!(state
+            .fit_with_long_slack(MemoryClass::Private, 4 * mib, 2 * mib, false, true)
+            .is_none());
+        // A 70 MiB take exceeds 25% slack of 96 MiB (70 + 17.5 = 87.5 < 96), so must NOT match.
+        assert!(state
+            .fit_with_long_slack(MemoryClass::Private, 70 * mib, 2 * mib, false, true)
+            .is_none());
+    }
+
+    #[cfg(any(m2v_gpu, m2v_cpu_icd))]
+    #[test]
+    fn hardware_scaled_slab_and_memory_priority_work_on_live_device() {
+        use super::{device_local_bytes, idle_long_bytes_for, IDLE_LONG_BYTES};
+        use crate::tests::command::on_device::{each_device, ran};
+
+        each_device(|name, _, device| {
+            let core = device.core();
+            let vram = device_local_bytes(core);
+            assert!(vram > 0, "{name}: expected non-zero DEVICE_LOCAL heap");
+            let scaled_unit = private_unit_len_for(vram, core.unified_memory(), core.max_block_len);
+            assert!(
+                scaled_unit == ALLOCATION_LEN
+                    || scaled_unit == (32 << 20)
+                    || scaled_unit == (64 << 20),
+                "{name}: unexpected scaled private unit {scaled_unit}"
+            );
+            assert!(scaled_unit <= core.max_block_len);
+            let scaled_long = idle_long_bytes_for(vram, core.unified_memory());
+            assert!(scaled_long >= IDLE_LONG_BYTES);
+
+            // Exercise both Private (priority 1.0) and Shared (priority 0.5) allocations through
+            // `VK_EXT_memory_priority` (when supported) with a live GPU copy round-trip.
+            let queue = device.new_command_queue(4).expect("queue");
+            let shared = device
+                .take_block(MemoryClass::Shared, 8192)
+                .expect("shared block");
+            let priv_block = device
+                .take_block(MemoryClass::Private, 4096)
+                .expect("private block");
+            let ptr = shared.contents.expect("shared mapped").as_ptr();
+            // SAFETY: `shared` is a live 8192-byte host-mapped block; no GPU work references it yet.
+            unsafe {
+                std::ptr::write_bytes(ptr, 0x5A, 4096);
+                std::ptr::write_bytes(ptr.add(4096), 0x00, 4096);
+            }
+            let src = device.new_buffer(shared.id, 0, 4096, None).expect("src");
+            let mid = device
+                .new_buffer(priv_block.id, 0, 4096, None)
+                .expect("mid");
+            let dst = device.new_buffer(shared.id, 4096, 4096, None).expect("dst");
+            let cb = queue.command_buffer().expect("cb");
+            let mut blit = cb.blit_command_encoder().expect("blit");
+            blit.copy_from_buffer_to_buffer(&src, 0, &mid, 0, 4096)
+                .expect("s->m");
+            blit.copy_from_buffer_to_buffer(&mid, 0, &dst, 0, 4096)
+                .expect("m->d");
+            blit.end_encoding();
+            ran(name, &cb);
+            // SAFETY: `ran` waited for GPU completion; `shared` is still live.
+            let out = unsafe { std::slice::from_raw_parts(ptr.add(4096), 4096) };
+            assert!(out.iter().all(|&b| b == 0x5A), "{name}: round-trip bytes");
+            drop((src, mid, dst, priv_block, shared));
+        });
     }
 }

@@ -147,17 +147,19 @@ impl SubmitCalls {
     ///
     /// [`wait_out`]: Self::wait_out
     pub(crate) fn call<R>(&self, call: impl FnOnce() -> R) -> R {
-        self.wait_out(|counts| counts.hurried > 0);
+        self.wait_out(|counts| counts.hurried > 0, false);
         let made = call();
         self.mark();
         made
     }
 
     /// `free`, one `vkFreeMemory`, on the block-maker thread or in an allocation's own pass on
-    /// another thread: as [`call`](Self::call), counted in [`freeing`](Self::freeing) for the
-    /// free's own length alone.
+    /// another thread: waits out both submit calls met by the previous memory call and any submit
+    /// call currently active inside the driver (`entered > returned`) so WDDM/driver `vkFreeMemory`
+    /// locks never collide head-on with an in-flight `vkQueueSubmit2`, counted in
+    /// [`freeing`](Self::freeing) for the free's own length alone.
     pub(crate) fn free(&self, free: impl FnOnce()) {
-        self.wait_out(|_| false);
+        self.wait_out(|_| false, true);
         self.freeing.fetch_add(1, Relaxed);
         self.frees_begun.fetch_add(1, Relaxed);
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -170,25 +172,30 @@ impl SubmitCalls {
     }
 
     /// Before one of the paced memory calls: waits until every submit call the last one met has
-    /// returned, or until the call is `due` at once, blocking, for no longer than those calls
-    /// take; with none left inside the driver, it returns at once. The call is counted in
+    /// returned (and, when `wait_active`, any submit call currently inside the driver as well), or
+    /// until the call is `due` at once, blocking, for no longer than those calls take; with none
+    /// left inside the driver, it returns at once. The call is counted in
     /// [`Metrics::maker_memory_calls`], and a wait in [`Metrics::maker_yields`] and
     /// [`Metrics::maker_yield_nanos`].
     ///
     /// [`Metrics::maker_memory_calls`]: crate::Metrics::maker_memory_calls
     /// [`Metrics::maker_yields`]: crate::Metrics::maker_yields
     /// [`Metrics::maker_yield_nanos`]: crate::Metrics::maker_yield_nanos
-    fn wait_out(&self, due: impl Fn(&Calls) -> bool) {
+    fn wait_out(&self, due: impl Fn(&Calls) -> bool, wait_active: bool) {
         let mut counts = lock(&self.calls);
-        let met = counts.met;
-        if counts.returned >= met || due(&counts) {
+        let target = if wait_active {
+            counts.met.max(counts.entered)
+        } else {
+            counts.met
+        };
+        if counts.returned >= target || due(&counts) {
             drop(counts);
             self.counters.maker_memory_call(None);
             return;
         }
         let since = crate::host_time();
         counts.waiting += 1;
-        while counts.returned < met && !due(&counts) {
+        while counts.returned < target && !due(&counts) {
             counts = (self.returned.wait(counts)).unwrap_or_else(PoisonError::into_inner);
         }
         counts.waiting -= 1;
@@ -222,5 +229,44 @@ impl SubmitCalls {
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn hold_frees(&self, hold: bool) {
         *lock(&self.hold_frees) = hold;
+    }
+}
+
+#[cfg(test)]
+mod free_yield_tests {
+    use super::SubmitCalls;
+    use crate::counters::Counters;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::thread;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn first_free_yields_to_currently_active_submit_without_marking_freeing() {
+        let counters = Counters::new();
+        let calls = Arc::new(SubmitCalls::new(counters.clone()));
+        let active = calls.enter();
+        let ran = Arc::new(AtomicBool::new(false));
+        let worker = {
+            let (calls, ran) = (Arc::clone(&calls), Arc::clone(&ran));
+            thread::spawn(move || {
+                calls.free(|| {
+                    assert!(calls.freeing());
+                    ran.store(true, Ordering::Release);
+                });
+            })
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while calls.waiting() == 0 {
+            assert!(Instant::now() < deadline, "timed out waiting for free yield");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(!calls.freeing(), "waiting before free must not mark freeing");
+        assert!(!ran.load(Ordering::Acquire), "free must wait for active submit");
+        drop(active);
+        worker.join().expect("worker");
+        assert!(ran.load(Ordering::Acquire));
+        let m = counters.metrics();
+        assert_eq!((m.maker_memory_calls, m.maker_yields), (1, 1));
     }
 }

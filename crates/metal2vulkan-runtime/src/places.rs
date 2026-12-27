@@ -39,8 +39,12 @@ use std::sync::Mutex;
 /// larger unit, with no such data has such a length already.
 pub(crate) const IMAGE_UNIT: u64 = 256;
 
-/// The length of the blocks a set takes for places no longer than it.
-const BLOCK_LEN: u64 = MemoryClass::Private.block_len();
+/// Returns the pooled block length for texture places on `core` (scales with `DEVICE_LOCAL`
+/// VRAM on discrete GPUs via [`crate::memory::Pool::unit_len`]).
+#[inline]
+fn block_len(core: &Core) -> u64 {
+    core.pool.unit_len(MemoryClass::Private)
+}
 
 /// One set of blocks.
 pub(crate) struct Places {
@@ -114,8 +118,9 @@ fn place_in(
     len: u64,
     align: u64,
 ) -> Option<(Place, Memory)> {
+    let unit = block_len(core);
     (blocks.iter_mut())
-        .filter(|block| block.memory.len == BLOCK_LEN)
+        .filter(|block| block.memory.len == unit)
         .find_map(|block| block.take(core, len, align))
 }
 
@@ -123,7 +128,7 @@ fn place_in(
 /// of `len` bytes taken or freed (`taken`), where it lies in a block of the block length, which
 /// fills a unit of the pool: a place no longer than that length.
 fn count_unit(core: &Core, len: u64, taken: bool) {
-    match (len <= BLOCK_LEN, taken) {
+    match (len <= block_len(core), taken) {
         (true, true) => core.counters.rise_by(Gauge::PrivateUnitUsedBytes, len),
         (true, false) => core.counters.fall_by(Gauge::PrivateUnitUsedBytes, len),
         (false, _) => {}
@@ -173,7 +178,11 @@ impl Places {
         if let Some(placed) = place_in(&mut lock(&self.blocks), core, len, align) {
             return Ok(placed);
         }
-        let taken = core.take_memory(MemoryClass::Private, len.max(BLOCK_LEN), Site::TextureBlock);
+        let taken = core.take_memory(
+            MemoryClass::Private,
+            len.max(block_len(core)),
+            Site::TextureBlock,
+        );
         let memory = match taken {
             Ok(memory) => memory,
             // Refused by the consumer's host-memory limit: no place, and the texture's memory of
