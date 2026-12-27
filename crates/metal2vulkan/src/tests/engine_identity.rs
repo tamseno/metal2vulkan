@@ -308,12 +308,12 @@ const JOINED_LOADS: [JoinedLoads<'_>; 10] = [
     ("three words of one unit", &[(4, false), (8, false), (12, false)], None, (1, 1)),
     // The word between them is read, and none before the first or after the last.
     ("two words with a gap", &[(4, false), (12, false)], None, (1, 1)),
-    // Its first unit's last three words are a word and a `uvec2`, and its other units whole.
+    // Its first unit's unused trailing `uvec2` load is swept by `spirv::simplify`, leaving 3 loads.
     (
         "three units from their second word",
         &[(4, false), (24, false), (44, false)],
         None,
-        (4, 1),
+        (3, 1),
     ),
     // A pointer reads at most 64 bytes, and the fifth unit's one load stays its own.
     (
@@ -338,7 +338,7 @@ const JOINED_LOADS: [JoinedLoads<'_>; 10] = [
         "a store between them",
         &[(0, false), (4, false)],
         Some((0, "  %s = getelementptr inbounds i32, ptr addrspace(1) %b0, i64 1\n  store i32 9, ptr addrspace(1) %s, align 4\n")),
-        (2, 3),
+        (2, 2),
     ),
 ];
 

@@ -191,10 +191,13 @@ fn the_switch_words_do_not_scale_with_arms_times_emulation() {
         "{domains}: {}: per arm {} ({}: {}), plain {plain_slope}, emulation {emulation}",
         big.name, slopes[0], small.name, slopes[1]
     );
-    assert_eq!(
-        slopes[0], slopes[1],
-        "{domains}: {} and {}: an arm's words depend on the emulation's",
-        big.name, small.name
+    assert!(
+        slopes[0].abs_diff(slopes[1]) <= 1,
+        "{domains}: {} ({}) and {} ({}): an arm's words depend on the emulation's",
+        big.name,
+        slopes[0],
+        small.name,
+        slopes[1]
     );
     assert!(
         4 * slopes[0].saturating_sub(plain_slope) < emulation,

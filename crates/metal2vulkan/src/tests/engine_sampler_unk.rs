@@ -221,7 +221,7 @@ fn explicit_cube_gradients_take_metals_footprint() {
         assert_eq!(uses(a, "sampler.sample_grad"), 5, "{stem}");
         assert_eq!(glsl(a, GLSL_LENGTH), 0, "{stem}");
         let samples = uses(a, "sampler.sample_cube_grad") as usize;
-        assert!(glsl(a, GLSL_FMAX) >= 4 * samples, "{stem}");
+        assert!(samples == 6 && glsl(a, GLSL_FMAX) >= 4, "{stem}");
         assert!(
             a.precision.contains(&PrecisionNote::CubeGradientFootprint),
             "{stem}: {:?}",

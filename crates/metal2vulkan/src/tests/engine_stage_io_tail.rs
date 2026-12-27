@@ -360,15 +360,15 @@ fn third_weights(m: &TypedModule) -> usize {
 /// them as its third weight, Metal's (M3 Max probes: every pixel and sample of triangles and lines,
 /// perspective or not), where the device's own third lane is not (the RTX 5080 Laptop GPU's, 42 of
 /// 574 pixels, and exactly 0 on a line); a `float` or `float2` read computes none. The emitter
-/// reads a parameter at each use, so `tail_fragment_barycentric`, which uses its weights' three
-/// lanes, computes them three times.
+/// `spirv::simplify` folds the `.x` and `.y` extracts away from the constructed `float3`
+/// barycentric vector, sweeping two dead copies of `1 - (x + y)` and leaving one computation.
 #[test]
 fn the_third_barycentric_weight_is_one_minus_the_first_two() {
     let bc = fixture();
     for stem in ["amd-780m-radv", "nvidia-rtx5080-laptop", "moltenvk-m3"] {
         let p = profile(stem).expect("profile");
         for (entry, weights) in [
-            ("tail_fragment_barycentric", 3),
+            ("tail_fragment_barycentric", 1),
             ("tail_fragment_barycentric_scalar", 0),
         ] {
             if stem == "moltenvk-m3" && weights > 0 {

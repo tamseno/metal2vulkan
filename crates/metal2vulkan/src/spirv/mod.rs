@@ -18,6 +18,7 @@ pub mod requirements;
 pub mod roll;
 pub mod serialize;
 pub mod share;
+pub mod simplify;
 pub mod sink;
 pub mod specialize;
 // Test support for the crate's own tests.

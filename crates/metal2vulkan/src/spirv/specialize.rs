@@ -25,26 +25,51 @@ enum Scalar {
     },
 }
 
-/// The instructions the pass reads or rewrites; it copies every other as it is.
-const READ: [Op; 17] = [
-    Op::Decorate,
-    Op::DecorationGroup,
-    Op::EntryPoint,
-    Op::ExecutionMode,
-    Op::ExecutionModeId,
-    Op::TypeBool,
-    Op::TypeInt,
-    Op::TypeFloat,
-    Op::ConstantTrue,
-    Op::ConstantFalse,
-    Op::Constant,
-    Op::ConstantComposite,
-    Op::SpecConstantTrue,
-    Op::SpecConstantFalse,
-    Op::SpecConstant,
-    Op::SpecConstantComposite,
-    Op::SpecConstantOperation,
-];
+/// Constant opcode discriminants for direct `match` dispatch (avoiding an O(17) linear scan on
+/// every SPIR-V instruction in a module).
+const OP_DECORATE: u32 = Op::Decorate as u32;
+const OP_DECORATION_GROUP: u32 = Op::DecorationGroup as u32;
+const OP_ENTRY_POINT: u32 = Op::EntryPoint as u32;
+const OP_EXECUTION_MODE: u32 = Op::ExecutionMode as u32;
+const OP_EXECUTION_MODE_ID: u32 = Op::ExecutionModeId as u32;
+const OP_TYPE_BOOL: u32 = Op::TypeBool as u32;
+const OP_TYPE_INT: u32 = Op::TypeInt as u32;
+const OP_TYPE_FLOAT: u32 = Op::TypeFloat as u32;
+const OP_CONSTANT_TRUE: u32 = Op::ConstantTrue as u32;
+const OP_CONSTANT_FALSE: u32 = Op::ConstantFalse as u32;
+const OP_CONSTANT: u32 = Op::Constant as u32;
+const OP_CONSTANT_COMPOSITE: u32 = Op::ConstantComposite as u32;
+const OP_SPEC_CONSTANT_TRUE: u32 = Op::SpecConstantTrue as u32;
+const OP_SPEC_CONSTANT_FALSE: u32 = Op::SpecConstantFalse as u32;
+const OP_SPEC_CONSTANT: u32 = Op::SpecConstant as u32;
+const OP_SPEC_CONSTANT_COMPOSITE: u32 = Op::SpecConstantComposite as u32;
+const OP_SPEC_CONSTANT_OPERATION: u32 = Op::SpecConstantOperation as u32;
+
+/// Small-slice specialization lookup that avoids a `BTreeMap` allocation for the common case of
+/// `<= 8` specialization constants while keeping O(log N) lookup for larger tables.
+enum SpecValues<'a> {
+    Small(&'a [(u32, u64)]),
+    Map(BTreeMap<u32, u64>),
+}
+
+impl<'a> SpecValues<'a> {
+    fn new(values: &'a [(u32, u64)]) -> Self {
+        if values.len() <= 8 {
+            SpecValues::Small(values)
+        } else {
+            SpecValues::Map(values.iter().copied().collect())
+        }
+    }
+
+    #[inline]
+    fn get(&self, id: u32) -> Option<u64> {
+        match self {
+            // Preserve `BTreeMap::from_iter` last-entry-wins semantics if duplicate ids exist.
+            SpecValues::Small(slice) => slice.iter().rev().find(|&&(k, _)| k == id).map(|&(_, v)| v),
+            SpecValues::Map(map) => map.get(&id).copied(),
+        }
+    }
+}
 
 /// `words`, a module this crate wrote, with every specialization constant made the fixed constant
 /// of its value: `values` gives `(SpecId, bits)` as a `VkSpecializationInfo` would (the low bits of
@@ -69,7 +94,7 @@ pub fn specialize(words: &[u32], values: &[(u32, u64)]) -> Result<Vec<u32>, Erro
         .get(..5)
         .filter(|h| h.first() == Some(&crate::spv::MAGIC_NUMBER))
         .ok_or_else(|| malformed("no SPIR-V header"))?;
-    let values: BTreeMap<u32, u64> = values.iter().copied().collect();
+    let values = SpecValues::new(values);
     let mut out = Vec::with_capacity(words.len() + 6);
     out.extend_from_slice(header);
     let mut spec_ids = BTreeMap::new();
@@ -94,45 +119,53 @@ pub fn specialize(words: &[u32], values: &[(u32, u64)]) -> Result<Vec<u32>, Erro
             (inst.get(i).copied()).ok_or_else(|| malformed("an instruction short of its operands"))
         };
         let tail = |i: usize| inst.get(i..).unwrap_or_default();
-        let op = READ.into_iter().find(|&op| op as u32 == opcode);
-        match op {
-            Some(Op::Decorate) if operand(2)? == Decoration::SpecId as u32 => {
-                spec_ids.insert(operand(1)?, operand(3)?);
-                continue;
-            }
-            Some(Op::Decorate)
-                if operand(2)? == Decoration::BuiltIn as u32
-                    && operand(3)? == BuiltIn::WorkgroupSize as u32 =>
-            {
-                workgroup = Some(operand(1)?);
-                continue;
+        match opcode {
+            OP_DECORATE => {
+                let dec = operand(2)?;
+                if dec == Decoration::SpecId as u32 {
+                    spec_ids.insert(operand(1)?, operand(3)?);
+                    continue;
+                }
+                if dec == Decoration::BuiltIn as u32
+                    && operand(3)? == BuiltIn::WorkgroupSize as u32
+                {
+                    workgroup = Some(operand(1)?);
+                    continue;
+                }
             }
             // A mode of id operands (`LocalSizeId` among them) could name a size the pass would
             // set a second time, and a group's decorations a `SpecId` it would miss.
-            Some(unknown @ (Op::ExecutionModeId | Op::DecorationGroup)) => {
+            OP_EXECUTION_MODE_ID => {
                 return Err(malformed(format!(
-                    "an Op{unknown:?}, which the translator does not write"
+                    "an Op{:?}, which the translator does not write",
+                    Op::ExecutionModeId
                 )));
             }
-            Some(Op::EntryPoint) => {
+            OP_DECORATION_GROUP => {
+                return Err(malformed(format!(
+                    "an Op{:?}, which the translator does not write",
+                    Op::DecorationGroup
+                )));
+            }
+            OP_ENTRY_POINT => {
                 out.extend_from_slice(inst);
                 entries.push((operand(2)?, out.len()));
                 continue;
             }
-            Some(Op::ExecutionMode) if operand(2)? == ExecutionMode::LocalSize as u32 => {
+            OP_EXECUTION_MODE if operand(2)? == ExecutionMode::LocalSize as u32 => {
                 if count != 6 {
                     return Err(malformed("a LocalSize mode of other than three sizes"));
                 }
                 modes.push(out.len());
             }
-            Some(Op::TypeBool) => {
+            OP_TYPE_BOOL => {
                 types.insert(operand(1)?, Scalar::Bool);
             }
-            Some(Op::TypeInt) => {
+            OP_TYPE_INT => {
                 let (width, signed) = (operand(2)?, operand(3)? != 0);
                 types.insert(operand(1)?, Scalar::Bits { width, signed });
             }
-            Some(Op::TypeFloat) => {
+            OP_TYPE_FLOAT => {
                 let width = operand(2)?;
                 types.insert(
                     operand(1)?,
@@ -142,29 +175,29 @@ pub fn specialize(words: &[u32], values: &[(u32, u64)]) -> Result<Vec<u32>, Erro
                     },
                 );
             }
-            Some(Op::ConstantTrue | Op::ConstantFalse) => {
-                let value = u64::from(opcode == Op::ConstantTrue as u32);
+            OP_CONSTANT_TRUE | OP_CONSTANT_FALSE => {
+                let value = u64::from(opcode == OP_CONSTANT_TRUE);
                 known.insert(operand(2)?, (value, Scalar::Bool));
             }
-            Some(Op::Constant) => {
+            OP_CONSTANT => {
                 if let Some(&scalar) = types.get(&operand(1)?) {
                     known.insert(operand(2)?, (literal(tail(3)), scalar));
                 }
             }
-            Some(Op::SpecConstantTrue | Op::SpecConstantFalse | Op::SpecConstant) => {
+            OP_SPEC_CONSTANT_TRUE | OP_SPEC_CONSTANT_FALSE | OP_SPEC_CONSTANT => {
                 let (ty, id) = (operand(1)?, operand(2)?);
                 let scalar = scalar(&types, ty)?;
-                let default = match op {
-                    Some(Op::SpecConstant) => literal(tail(3)),
-                    _ => u64::from(opcode == Op::SpecConstantTrue as u32),
+                let default = match opcode {
+                    OP_SPEC_CONSTANT => literal(tail(3)),
+                    _ => u64::from(opcode == OP_SPEC_CONSTANT_TRUE),
                 };
-                let given = spec_ids.get(&id).and_then(|spec| values.get(spec));
-                let value = masked(scalar, given.copied().unwrap_or(default));
+                let given = spec_ids.get(&id).and_then(|&spec| values.get(spec));
+                let value = masked(scalar, given.unwrap_or(default));
                 known.insert(id, (value, scalar));
                 fixed(&mut out, ty, id, scalar, value);
                 continue;
             }
-            Some(Op::SpecConstantOperation) => {
+            OP_SPEC_CONSTANT_OPERATION => {
                 let (ty, id) = (operand(1)?, operand(2)?);
                 let code = operand(3)?;
                 let unknown = || malformed(format!("an OpSpecConstantOp of opcode {code}"));
@@ -189,7 +222,7 @@ pub fn specialize(words: &[u32], values: &[(u32, u64)]) -> Result<Vec<u32>, Erro
                 fixed(&mut out, ty, id, scalar, value);
                 continue;
             }
-            Some(Op::SpecConstantComposite | Op::ConstantComposite) => {
+            OP_SPEC_CONSTANT_COMPOSITE | OP_CONSTANT_COMPOSITE => {
                 if workgroup == Some(operand(2)?) {
                     let sizes: Vec<u32> = (tail(3).iter())
                         .map(|p| known.get(p).and_then(|&(v, _)| u32::try_from(v).ok()))
@@ -197,7 +230,7 @@ pub fn specialize(words: &[u32], values: &[(u32, u64)]) -> Result<Vec<u32>, Erro
                         .ok_or_else(|| malformed("a workgroup size of other parts"))?;
                     size = Some(sizes);
                 }
-                out.push((first & !0xFFFF) | Op::ConstantComposite as u32);
+                out.push((first & !0xFFFF) | OP_CONSTANT_COMPOSITE);
                 out.extend_from_slice(tail(1));
                 continue;
             }

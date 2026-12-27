@@ -7061,6 +7061,7 @@ method	metal2vulkan::pipeline::RuntimeFact::name	pub fn name(self) -> &'static s
 method	metal2vulkan::pipeline::SampleAspect::unit	pub fn unit(self) -> u32
 method	metal2vulkan::pipeline::SampleWrite::aspect	pub fn aspect(self) -> SampleAspect
 method	metal2vulkan::pipeline::StageEntries::counts	pub fn counts(&self) -> (u64, u64)
+method	metal2vulkan::pipeline::StageEntries::for_memory	pub fn for_memory(host_memory_bytes: Option<u64>) -> StageEntries
 method	metal2vulkan::pipeline::StageEntries::held	pub fn held(&self) -> (u64, u64, u64)
 method	metal2vulkan::pipeline::StageEntries::new	pub fn new() -> StageEntries
 method	metal2vulkan::pipeline::StageEntries::push_ends	pub fn push_ends(&self) -> (u64, u64)
