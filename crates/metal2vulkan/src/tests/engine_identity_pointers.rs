@@ -917,12 +917,12 @@ const POINTER_LOADS: [PointerLoads<'_>; 13] = [
         "",
         (1, 1),
     ),
-    // Its first unit's last three words are a word and a `uvec2`, and its other units whole.
+    // Its first unit's unused trailing `uvec2` load is swept by `spirv::simplify`, leaving 3 loads.
     (
         "three units from their second word",
         &[(4, false, false), (24, false, false), (44, false, false)],
         "",
-        (4, 1),
+        (3, 1),
     ),
     (
         "three units, the last first",

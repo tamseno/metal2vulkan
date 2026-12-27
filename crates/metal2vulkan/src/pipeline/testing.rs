@@ -632,9 +632,16 @@ fn typed_module_of(
         block_lines,
         ..
     } = crate::lower::emit::emit_module(&spec, &plan, m)?;
+    let run_simplify = !crate::env_vars::disable_spirv_simplify();
+    if run_simplify {
+        crate::spirv::simplify::simplify(&mut module, m)?;
+    }
     crate::spirv::roll::roll_entry(&mut module, m)?;
     crate::spirv::hoist::hoist_uniform_loads(&mut module, m)?;
     crate::spirv::share::share_image_loads(&mut module, m)?;
+    if run_simplify {
+        crate::spirv::simplify::simplify_post_roll(&mut module, m)?;
+    }
     crate::spirv::sink::sink_block_loads(&mut module, &block_lines, m)?;
     crate::spirv::carry::end_dead_carries(&mut module, m)?;
     module.rederive()?;

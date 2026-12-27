@@ -90,12 +90,22 @@ pub struct DynamicKey<'a> {
 pub(crate) struct KeyHasher(Sha256);
 
 impl KeyHasher {
-    /// A hasher for keys of `domain`.
+    /// A hasher for keys of `domain`. Mixes a distinct isolation tag when
+    /// `METAL2VULKAN_DISABLE_SPIRV_SIMPLIFY` is active so unsimplified artifacts never collide
+    /// with or poison simplified SPIR-V on disk.
     pub(crate) fn new(domain: &[u8]) -> KeyHasher {
+        Self::with_simplify(domain, !crate::env_vars::disable_spirv_simplify())
+    }
+
+    /// A hasher for keys of `domain` under explicit `simplify_enabled` mode.
+    pub(crate) fn with_simplify(domain: &[u8], simplify_enabled: bool) -> KeyHasher {
         let mut h = Sha256::new();
         h.update(domain);
         h.update([0]);
         h.update(SEMANTICS_VERSION.to_le_bytes());
+        if !simplify_enabled {
+            h.update(b"no-spirv-simplify");
+        }
         KeyHasher(h)
     }
 
@@ -508,5 +518,29 @@ impl Words {
     /// A count, before the parts it counts.
     fn count(&mut self, n: usize) -> &mut Self {
         self.u64(n as u64)
+    }
+}
+
+#[cfg(test)]
+mod simplify_key_tests {
+    use super::*;
+
+    #[test]
+    fn disabling_spirv_simplify_produces_distinct_cache_keys_without_changing_default() {
+        let default_fn = KeyHasher::new(b"metal2vulkan.fn").finish();
+        let enabled_fn = KeyHasher::with_simplify(b"metal2vulkan.fn", true).finish();
+        let disabled_fn = KeyHasher::with_simplify(b"metal2vulkan.fn", false).finish();
+        assert_eq!(default_fn, enabled_fn);
+        assert_ne!(
+            enabled_fn, disabled_fn,
+            "disabling SPIR-V simplify must produce a distinct translation cache key"
+        );
+
+        let enabled_pipe = KeyHasher::with_simplify(b"metal2vulkan.render", true).finish();
+        let disabled_pipe = KeyHasher::with_simplify(b"metal2vulkan.render", false).finish();
+        assert_ne!(
+            enabled_pipe, disabled_pipe,
+            "disabling SPIR-V simplify must produce a distinct pipeline cache key"
+        );
     }
 }

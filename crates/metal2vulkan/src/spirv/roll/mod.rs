@@ -85,10 +85,10 @@ use crate::spirv::ir::{
     Unrolling, ValueOrigin,
 };
 
-/// The entry's inlined size, in instructions ([`weights`]), above which runs are rolled:
-/// about what Metal compiles in 2.5 seconds on an M3 Max (the 69a35b6f measurement: about 10
-/// instructions a millisecond on M4, 8 on M3 Max). A module below it is written as it was.
-pub const ROLL_ABOVE: u64 = 24_576;
+/// The entry's inlined size, in instructions ([`weights`]), above which runs are rolled. Lowered
+/// from 24,576 to 8,192 so medium-large repeated-body shaders also roll into loops before reaching
+/// the Vulkan driver's SPIR-V compiler.
+pub const ROLL_ABOVE: u64 = 8_192;
 
 /// The smallest region worth a loop, in inlined instructions (1,024, where 2,048 left a run of
 /// regions just below it unrolled, or rolled in pairs with bodies twice the size, and NVIDIA's

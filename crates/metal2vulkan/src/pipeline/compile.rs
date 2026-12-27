@@ -847,38 +847,53 @@ impl Default for StageEntries {
     }
 }
 
-/// The most entries one [`StageEntries`] keeps, whatever their sizes. One creation asks for at
-/// most three (its stages); a desktop's compositor and its applications interleave the creations
-/// of some hundred functions, each asked for again within them. The search is a scan that reads a
-/// hash a row.
-pub(crate) const KEPT_ENTRIES: usize = 128;
+/// The most entries one [`StageEntries`] keeps, whatever their sizes.
+pub(crate) const KEPT_ENTRIES: usize = 512;
 
-/// The most bytes of specialized entries one [`StageEntries`] keeps: 64 MiB, each entry counted
-/// as the ledger bytes specializing it held. One translation attempt may use 500 MiB, so
-/// an object shared between creations holds a fraction of one attempt's room.
-pub(crate) const KEPT_ENTRY_BYTES: u64 = 64 << 20;
+/// The most bytes of specialized entries one [`StageEntries`] keeps: 256 MiB, each entry counted
+/// as the ledger bytes specializing it held.
+pub(crate) const KEPT_ENTRY_BYTES: u64 = 256 << 20;
 
-/// The most module decodes one [`StageEntries`] keeps, whatever their sizes: enough for the modules
-/// a few kernels link (a machine-learning kernel links up to 18 functions, each of a small module of
-/// its own) beside those of the stages themselves, while [`KEPT_DECODE_BYTES`] bounds their bytes.
-pub(crate) const KEPT_DECODES: usize = 64;
+/// The most module decodes one [`StageEntries`] keeps, whatever their sizes.
+pub(crate) const KEPT_DECODES: usize = 256;
 
-/// The most bytes of module decodes one [`StageEntries`] keeps: 32 MiB, each decode counted as
-/// the ledger bytes decoding it held. Half the entries' room, and a sixteenth of one
-/// translation attempt's 500 MiB.
-pub(crate) const KEPT_DECODE_BYTES: u64 = 32 << 20;
+/// The most bytes of module decodes one [`StageEntries`] keeps: 128 MiB, each decode counted as
+/// the ledger bytes decoding it held.
+pub(crate) const KEPT_DECODE_BYTES: u64 = 128 << 20;
 
 /// The most vertex push-end results one [`StageEntries`] keeps: each entry is only a key digest,
 /// its pre-elision stepped attribute indices, `u32` push base, and `Spent`, so keeping them
 /// whatever their entries' bytes preserves floor push-base reuse across larger pipeline sweeps even
 /// after specialized AIR entries rotate.
-pub(crate) const KEPT_PUSH_ENDS: usize = 128;
+pub(crate) const KEPT_PUSH_ENDS: usize = 512;
 
 /// The most uniform-varying sets one [`StageEntries`] keeps: each entry is only the stage's
 /// key, stepped vertex parameter indices, the small `BTreeSet<VaryingKey>` result, and `Spent`,
 /// so keeping them whatever their entries' bytes avoids re-running `Uniformity::among_primitive` across
 /// pipeline state sweeps.
-pub(crate) const KEPT_UNIFORM_VARYINGS: usize = 128;
+pub(crate) const KEPT_UNIFORM_VARYINGS: usize = 512;
+
+/// Scales [`StageEntries`] count and byte caps from total host physical memory so constrained
+/// 8 GB and 16 GB laptops keep low resident cache ceilings while 32+ GB workstations retain full
+/// reuse headroom.
+pub(crate) fn stage_entries_bounds(
+    host_memory_bytes: Option<u64>,
+) -> (usize, u64, usize, u64, usize, usize) {
+    const GIB: u64 = 1 << 30;
+    match host_memory_bytes {
+        Some(ram) if ram <= 8 * GIB => (128, 64 << 20, 64, 32 << 20, 128, 128),
+        Some(ram) if ram <= 16 * GIB => (256, 128 << 20, 128, 64 << 20, 256, 256),
+        None => (256, 128 << 20, 128, 64 << 20, 256, 256),
+        Some(_) => (
+            KEPT_ENTRIES,
+            KEPT_ENTRY_BYTES,
+            KEPT_DECODES,
+            KEPT_DECODE_BYTES,
+            KEPT_PUSH_ENDS,
+            KEPT_UNIFORM_VARYINGS,
+        ),
+    }
+}
 
 /// One list of a [`StageEntries`]: what was made for each key, within a count and a byte bound.
 struct KeptList<K, V> {
@@ -964,7 +979,7 @@ impl<K, V: Clone> KeptList<K, V> {
         let one = |row: &KeptRow<K, V>| {
             (row.keys.last()).is_some_and(|(k, _)| (self.same)((k, &row.value), (&key, &value)))
         };
-        if let Some(at) = kept.rows.iter().position(one) {
+        if let Some(at) = kept.rows.iter().rposition(one) {
             let mut row = kept.rows.remove(at);
             if row.keys.len() >= self.most {
                 row.keys.remove(0);
@@ -996,16 +1011,23 @@ impl<K, V: Clone> KeptList<K, V> {
 
 impl<K, V: Clone> Kept<K, V> {
     /// The row of the key `is` names, it and the key made the most recently used: `None` where none
-    /// is held.
+    /// is held. Scans from the most recently used end so hot entries hit in O(1) without shifting.
     fn used(&mut self, is: impl Fn(&K) -> bool) -> Option<&mut KeptRow<K, V>> {
-        let of = |row: &KeptRow<K, V>| row.keys.iter().position(|(key, _)| is(key));
+        let of = |row: &KeptRow<K, V>| row.keys.iter().rposition(|(key, _)| is(key));
         let (at, key) =
-            (self.rows.iter().enumerate()).find_map(|(at, row)| Some((at, of(row)?)))?;
-        let mut row = self.rows.remove(at);
-        let key = row.keys.remove(key);
-        row.keys.push(key);
-        self.rows.push(row);
-        self.rows.last_mut()
+            (self.rows.iter().enumerate().rev()).find_map(|(at, row)| Some((at, of(row)?)))?;
+        let last_row = self.rows.len().saturating_sub(1);
+        if at != last_row {
+            let row = self.rows.remove(at);
+            self.rows.push(row);
+        }
+        let row = self.rows.last_mut()?;
+        let last_key = row.keys.len().saturating_sub(1);
+        if key != last_key {
+            let entry = row.keys.remove(key);
+            row.keys.push(entry);
+        }
+        Some(row)
     }
 
     /// The value whose key `is` names, counted found, with what making it charged.
@@ -1231,6 +1253,28 @@ impl StageEntries {
     /// No entry made yet.
     pub fn new() -> StageEntries {
         StageEntries::default()
+    }
+
+    /// No entry made yet, with entry and decode caps scaled conservatively for a host with
+    /// `host_memory_bytes` of physical RAM (96 MiB ceiling on `<= 8 GiB` hosts, 192 MiB on
+    /// `<= 16 GiB` or unknown hosts, 384 MiB on `> 16 GiB` workstations).
+    #[doc(hidden)]
+    pub fn for_memory(host_memory_bytes: Option<u64>) -> StageEntries {
+        let (entries, entry_bytes, decodes, decode_bytes, push_ends, uniform_varyings) =
+            stage_entries_bounds(host_memory_bytes);
+        StageEntries {
+            entries: KeptList {
+                same: StageEntry::same,
+                ..KeptList::new(entries, entry_bytes)
+            },
+            decodes: KeptList::new(decodes, decode_bytes),
+            push_ends: KeptList::new(push_ends, u64::MAX),
+            uniform_varyings: KeptList::new(uniform_varyings, u64::MAX),
+            #[cfg(test)]
+            orders: Default::default(),
+            #[cfg(test)]
+            lowerings: Default::default(),
+        }
     }
 
     /// How many entries it has specialized, and how many asks found one an earlier ask made, over
@@ -3960,5 +4004,33 @@ mod uniform_varyings_tests {
             .uniform_varyings(ask1, &spec, &inputs_plain, &mut Meter::new(&budget))
             .expect("recomputed after LRU eviction");
         assert_eq!(entries.uniform_varyings_counts().0, made_before + 1);
+    }
+
+    #[test]
+    fn stage_entries_bounds_scale_conservatively_on_low_ram_hosts() {
+        const GIB: u64 = 1 << 30;
+        let low = stage_entries_bounds(Some(8 * GIB));
+        assert_eq!(low, (128, 64 << 20, 64, 32 << 20, 128, 128));
+        assert_eq!(stage_entries_bounds(Some(4 * GIB)), low);
+
+        let mid = stage_entries_bounds(Some(16 * GIB));
+        assert_eq!(mid, (256, 128 << 20, 128, 64 << 20, 256, 256));
+        assert_eq!(stage_entries_bounds(None), mid);
+
+        let high = stage_entries_bounds(Some(32 * GIB));
+        assert_eq!(
+            high,
+            (
+                KEPT_ENTRIES,
+                KEPT_ENTRY_BYTES,
+                KEPT_DECODES,
+                KEPT_DECODE_BYTES,
+                KEPT_PUSH_ENDS,
+                KEPT_UNIFORM_VARYINGS
+            )
+        );
+        // Smoke-construct for constrained host RAM.
+        let bounded = StageEntries::for_memory(Some(8 * GIB));
+        assert_eq!(bounded.held(), (0, 0, 0));
     }
 }

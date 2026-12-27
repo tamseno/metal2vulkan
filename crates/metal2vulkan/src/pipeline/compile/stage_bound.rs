@@ -267,6 +267,13 @@ fn weighed_module(
     let mut emitted = m.weighted(crate::pipeline::compile::weights::EMIT, |m| {
         crate::lower::emit::emit_module(analyzed.spec(), plan, m)
     })?;
+    // Bit-exact IR simplification (pruned non-loop SSA mem2reg, intra-block load/store
+    // forwarding, copy propagation, composite/shuffle/bitcast folding, and cascade DCE) before
+    // rolling, hoisting, sharing, sinking, and weighing.
+    let run_simplify = !crate::env_vars::disable_spirv_simplify();
+    if run_simplify {
+        crate::spirv::simplify::simplify(&mut emitted.module, m)?;
+    }
     // Every driver compiles each repeated region of the entry again; above the measured size,
     // repeated regions are written once, as a loop.
     m.weighted(crate::pipeline::compile::weights::ROLL, |m| {
@@ -280,6 +287,12 @@ fn weighed_module(
     m.weighted(crate::pipeline::compile::weights::HOIST, |m| {
         crate::spirv::share::share_image_loads(&mut emitted.module, m)
     })?;
+    // Bit-exact post-roll/post-share dominator-tree GVN, immutable-load CSE (UniformConstant
+    // sampled images/samplers, Input varyings/builtins, PushConstant, Uniform), and integer/bool
+    // algebraic folding before parameter-block sinking and dead-carry trimming.
+    if run_simplify {
+        crate::spirv::simplify::simplify_post_roll(&mut emitted.module, m)?;
+    }
     // Each load of the parameter block goes down to its first use, so the driver holds no
     // address or limit from the function's top on.
     m.weighted(crate::pipeline::compile::weights::HOIST, |m| {

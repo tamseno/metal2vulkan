@@ -446,8 +446,8 @@ fn a_test_on_the_way_to_an_access_bounds_its_index() {
             let length = [(SpecKey::TgLength(0), 1024)];
             let got = at_lengths(&bc, "tg_guarded", stem, &length, z);
             let want = Held {
-                chains: 8,
-                clamped: 4,
+                chains: 7,
+                clamped: 3,
                 selected: 0,
             };
             assert_eq!(got, want, "{stem}, z {z}");
@@ -464,7 +464,7 @@ fn a_typed_threadgroup_array_takes_no_clamp_at_a_threads_place() {
     for stem in PROFILES {
         let got = at_lengths(&bc, "tg_locals", stem, &[], 0);
         let want = Held {
-            chains: 12,
+            chains: 9,
             clamped: 6,
             selected: 0,
         };

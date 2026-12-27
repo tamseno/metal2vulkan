@@ -404,7 +404,7 @@ fn an_arena_of_float_accesses_is_a_float_array_through_from_queries() {
             if entry == "tg_static" {
                 assert_eq!(s.lengths, vec![68], "{what}: {s:?}");
             }
-            assert_eq!(s.chains, 12, "{what}: {s:?}");
+            assert_eq!(s.chains, 8, "{what}: {s:?}");
             let (plan, m) = typed_module(bc, entry, &prof).expect("module");
             let tg = plan.families.access.local.tg.as_ref().expect("an arena");
             assert_eq!(tg.words, TgWords::Floats, "{what}");

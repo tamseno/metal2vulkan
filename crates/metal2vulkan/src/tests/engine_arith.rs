@@ -4133,7 +4133,7 @@ fn half_moves_are_the_devices_bits() {
             // it by the widening.
             assert_eq!(widens, !matches!(kk.name, "kept" | "member_kept"), "{what}");
             // An AIR phi of `{half, i8}` texel structs is held in a function variable of the
-            // struct, its incoming structs stored to it.
+            // struct or promoted directly to an `OpPhi` of the struct by `spirv::simplify`.
             let struct_var = |ptr| {
                 use crate::spirv::ir::{StorageClass, Type as SType};
                 let ty = m.value(ptr).expect("a store's pointer").ty;
@@ -4147,6 +4147,13 @@ fn half_moves_are_the_devices_bits() {
             };
             let struct_stores = m.blocks().iter().flat_map(|b| &b.insts).any(|n| {
                 matches!(&n.inst, crate::spirv::ir::Inst::Store { ptr, .. } if struct_var(*ptr))
+            });
+            let struct_phis = m.blocks().iter().flat_map(|b| &b.phis).any(|phi| {
+                let ty = m.value(phi.result).expect("a phi's value").ty;
+                matches!(
+                    m.types().get(ty),
+                    Ok(crate::spirv::ir::Type::Struct { .. })
+                )
             });
             let shapes: Vec<String> = m
                 .blocks()
@@ -4167,9 +4174,9 @@ fn half_moves_are_the_devices_bits() {
                 })
                 .collect();
             assert_eq!(
-                struct_stores,
+                struct_stores || struct_phis,
                 kk.name.starts_with("member_merged"),
-                "{what}: a store to a struct variable: {shapes:?}"
+                "{what}: a struct phi or store to a struct variable: {shapes:?}"
             );
             assert_eq!(
                 a.precision.contains(&PrecisionNote::NativeNanEncoding),

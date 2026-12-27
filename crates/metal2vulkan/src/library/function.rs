@@ -17,7 +17,7 @@
 //! Selecting a function by name is Metal's `newFunctionWithName:` contract, not a name-keyed
 //! heuristic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
 use std::sync::{Arc, Weak};
 
@@ -79,6 +79,9 @@ impl Eq for Held {}
 struct Table {
     content_hash: Hash256,
     functions: Vec<FunctionEntry>,
+    /// O(1) name-to-index lookup for [`Library::function`]: `Some(index)` for a unique entry name,
+    /// `None` when two or more entries share the name (`AmbiguousEntry`).
+    name_index: HashMap<String, Option<u32>>,
     /// What a metallib says of dynamic libraries; a bare module says nothing.
     dynamic: Dynamic,
 }
@@ -260,15 +263,12 @@ impl Library {
     /// The function named `name` (`newFunctionWithName:`). No match is
     /// `InvalidDescriptor(EntryNotFound)`; more than one is `InvalidDescriptor(AmbiguousEntry)`.
     pub fn function(&self, name: &str) -> Result<Function, Error> {
-        let mut found = (0u32..)
-            .zip(&self.0.table.functions)
-            .filter(|(_, f)| f.name == name);
-        match (found.next(), found.next()) {
-            (Some((index, _)), None) => self.function_of(index),
-            (Some(_), Some(_)) => Err(Error::InvalidDescriptor(DescriptorError::AmbiguousEntry {
+        match self.0.table.name_index.get(name) {
+            Some(Some(index)) => self.function_of(*index),
+            Some(None) => Err(Error::InvalidDescriptor(DescriptorError::AmbiguousEntry {
                 requested: DiagName::new(name),
             })),
-            (None, _) => Err(self.not_found(DiagName::new(name))),
+            None => Err(self.not_found(DiagName::new(name))),
         }
     }
 
@@ -375,9 +375,11 @@ impl Library {
             done = run.end;
         }
         rest.extend_from_slice(bytes.get(done..).unwrap_or_default());
+        let name_index = build_name_index(&table);
         let table = Arc::new(Table {
             content_hash,
             functions: table,
+            name_index,
             dynamic,
         });
         Ok(Library(Arc::new_cyclic(|library| LibraryInner {
@@ -416,6 +418,19 @@ impl Table {
     fn dependencies(&self) -> impl Iterator<Item = &str> {
         self.dynamic.dependencies.iter().map(String::as_str)
     }
+}
+
+/// Builds the O(1) name-lookup map for `functions`: `Some(index)` for unique names and `None`
+/// when a name appears more than once.
+fn build_name_index(functions: &[FunctionEntry]) -> HashMap<String, Option<u32>> {
+    let mut index = HashMap::with_capacity(functions.len());
+    for (i, entry) in (0u32..).zip(functions) {
+        index
+            .entry(entry.name.clone())
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(i));
+    }
+    index
 }
 
 /// The byte range of `part` inside `whole` (`part` is a subslice the container parser returned).
@@ -1090,18 +1105,21 @@ impl Function {
     /// Synthetic vertex [`Function`] carrying `name` and `air_hash` without bitcode parsing, for
     /// offline cache unit tests on hosts without `llvm-as`.
     pub(crate) fn synthetic(name: &str, air_hash: Hash256) -> Function {
+        let functions = vec![FunctionEntry {
+            name: name.to_owned(),
+            stage: FunctionStage::Vertex,
+            air_hash,
+            constants: Vec::new(),
+            module: 0,
+            bitcode: 0..0,
+            source: EntrySource::Module { index: 0 },
+            post_tessellation: false,
+        }];
+        let name_index = build_name_index(&functions);
         let table = Arc::new(Table {
             content_hash: air_hash,
-            functions: vec![FunctionEntry {
-                name: name.to_owned(),
-                stage: FunctionStage::Vertex,
-                air_hash,
-                constants: Vec::new(),
-                module: 0,
-                bitcode: 0..0,
-                source: EntrySource::Module { index: 0 },
-                post_tessellation: false,
-            }],
+            functions,
+            name_index,
             dynamic: Dynamic::none(),
         });
         let held = Arc::new(Held {
