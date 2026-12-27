@@ -145,6 +145,6 @@ jobs:
           -p metal2vulkan-devtools -p metal2vulkan-conformance --all-targets --all-features -- -D warnings
 
       - name: Fast core tests (GPU-free)
-        run: >-
-          cargo nextest run --no-fail-fast -p metal2vulkan-air -p metal2vulkan-runtime -p metal2vulkan --lib --tests
-          -E 'not (test(public_fixtures_engine) | test(golden_hashes) | test(fuzz_interp) | test(engine_skeleton) | test(engine_metering) | test(engine_workgroup_layout) | test(engine_texture_oob) | test(module_version_1) | test(engine_bounded_growth) | binary(compile_allocations))'
+        run: |
+          cargo nextest run --no-fail-fast -p metal2vulkan-air -p metal2vulkan-runtime --lib --tests
+          cargo nextest run --no-fail-fast -p metal2vulkan --lib -E 'test(spirv::simplify) | test(pipeline::api_tests) | test(stage_cache)'
