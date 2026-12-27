@@ -49,6 +49,18 @@ jobs:
       - name: Clippy (workspace, warnings denied)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
+      - name: Clippy under each feature alone (warnings denied)
+        env:
+          CARGO_RESOLVER_FEATURE_UNIFICATION: selected
+        run: |
+          set -euo pipefail
+          for features in "" serde ash cli; do
+            cargo clippy -p metal2vulkan --all-targets --no-default-features --features "$features" -- -D warnings
+          done
+          for features in "" serde; do
+            cargo clippy -p metal2vulkan-air --all-targets --no-default-features --features "$features" -- -D warnings
+          done
+
       - name: Clippy under --cfg m2v_gpu (compile check, warnings denied)
         env:
           CARGO_PROFILE_DEV_RUSTFLAGS: --cfg m2v_gpu
@@ -65,7 +77,7 @@ jobs:
   windows:
     name: Windows (CLANG64 clippy and tests)
     runs-on: windows-latest
-    timeout-minutes: 45
+    timeout-minutes: 60
     defaults:
       run:
         shell: msys2 {0}
@@ -79,6 +91,10 @@ jobs:
       CXX_x86_64_pc_windows_gnullvm: clang++
       AR_x86_64_pc_windows_gnullvm: llvm-ar
     steps:
+      - name: Preserve LF line endings on checkout
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
       - uses: actions/checkout@v4
 
       - uses: msys2/setup-msys2@v2
@@ -110,4 +126,4 @@ jobs:
           -p metal2vulkan-devtools -p metal2vulkan-conformance --all-targets --all-features -- -D warnings
 
       - name: Test core crates (GPU-free)
-        run: cargo nextest run --no-fail-fast -p metal2vulkan -p metal2vulkan-air -p metal2vulkan-runtime
+        run: cargo test --no-fail-fast -p metal2vulkan -p metal2vulkan-air -p metal2vulkan-runtime --lib --tests
