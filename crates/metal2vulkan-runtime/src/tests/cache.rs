@@ -1640,3 +1640,15 @@ fn a_store_reads_ahead_no_more_than_its_bound_of_bytes() {
     assert!(!ahead.is_reading());
     assert_eq!(ahead.next(), None);
 }
+
+#[test]
+fn empty_recent_index_bootstraps_two_parts_within_the_byte_budget() {
+    use crate::cache::bootstrap_parts;
+    const MIB: u64 = 1 << 20;
+    assert_eq!(bootstrap_parts(2, [MIB; 3].into_iter()), 0);
+    assert_eq!(bootstrap_parts(0, [MIB; 3].into_iter()), 2);
+    assert_eq!(bootstrap_parts(0, [24 * MIB, 24 * MIB].into_iter()), 2);
+    assert_eq!(bootstrap_parts(0, [40 * MIB, 16 * MIB].into_iter()), 1);
+    assert_eq!(bootstrap_parts(0, [49 * MIB].into_iter()), 0);
+    assert_eq!(bootstrap_parts(0, std::iter::empty()), 0);
+}

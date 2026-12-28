@@ -1212,6 +1212,7 @@ impl Device {
         lock(&device.shared.threads).complete = Some(complete);
         let host = counted("m2v-host", Role::Host, complete::run_standby)?;
         lock(&device.shared.threads).host = Some(host);
+        core.cache_thread.live();
         Ok(device)
     }
 

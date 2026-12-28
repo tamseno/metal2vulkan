@@ -53,6 +53,8 @@
 //! assembly or dynamic topology. The encoder's mesh draws draw it (`crate::mesh_draw`), and only
 //! they ([`Refusal::MeshDraw`] for a draw of primitives or patches).
 
+pub(crate) mod warm;
+
 use crate::cache::{self, Key, Lowerings};
 use crate::command_functions::Types;
 use crate::constants::Constants;
@@ -2569,6 +2571,21 @@ fn render_pipeline_state(
                     })?;
                 if own && (!kept || bared) {
                     cache::keep_record(core, content, &lowerings);
+                }
+                if own
+                    && warm::supported(core)
+                    && core.caches.dir().is_some()
+                    && lowerings.vertex.is_some()
+                    && lowerings.fragment.is_some()
+                    && lowerings.bare.is_none()
+                    && compiled.back_key(false, true, false).is_some()
+                {
+                    core.caches.backs.remember(
+                        *content.0,
+                        content.1,
+                        &lowered,
+                        host_time().saturating_sub(began),
+                    );
                 }
                 compiled.origin = Origin::render(descriptor, began);
                 let twins = [

@@ -31,6 +31,9 @@ const LAST_WRITES: Duration = Duration::from_secs(if cfg!(all(test, any(m2v_gpu,
 #[derive(Default)]
 pub(crate) struct CacheThread {
     state: Mutex<State>,
+    /// All worker threads started successfully. A speculative make may now
+    /// use the same device services as one requested by a client.
+    live: std::sync::atomic::AtomicBool,
     changed: Condvar,
     /// Where the thread waits before it looks for what to do next, for a test.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -49,6 +52,8 @@ struct State {
 
 /// What the cache thread does next.
 enum Next {
+    /// Speculatively warm one bounded two-part Back library from persisted render hints.
+    WarmBack,
     /// Read a file ahead of its lookup.
     ReadAhead,
     /// Change the cache directory.
@@ -96,8 +101,13 @@ impl CacheThread {
         self.changed.notify_one();
     }
 
+    pub(crate) fn live(&self) {
+        self.live.store(true, std::sync::atomic::Ordering::Release);
+        self.poke();
+    }
+
     /// What to do next, once there is something.
-    fn next(&self, core: &Core) -> Next {
+    fn next(&self, core: &Core, warm: bool) -> Next {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         self.hold.pass();
         let mut state = lock(&self.state);
@@ -125,6 +135,9 @@ impl CacheThread {
             if core.caches.is_reading_ahead() {
                 return Next::ReadAhead;
             }
+            if warm && self.live.load(std::sync::atomic::Ordering::Acquire) {
+                return Next::WarmBack;
+            }
             let list = core.caches.list_in(now);
             if list.is_some_and(|due| due.is_zero()) {
                 return Next::List;
@@ -148,8 +161,10 @@ pub(crate) fn run(core: Arc<Core>) {
     let caches = &core.caches;
     // SAFETY: the caches are the core's device's.
     unsafe { caches.seed(&core) };
+    let mut warm = crate::render::warm::Warm::load(&core, caches.dir());
     loop {
-        match core.cache_thread.next(&core) {
+        match core.cache_thread.next(&core, warm.pending()) {
+            Next::WarmBack => warm.one(&core),
             Next::ReadAhead => caches.read_ahead(),
             Next::List => caches.list_used(None),
             Next::Change(change) => caches.change(change, &core.counters),

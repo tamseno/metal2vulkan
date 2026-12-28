@@ -119,6 +119,32 @@ const PART_KEYS: usize = 1 << 14;
 /// The most full parts a device keeps: twice the sixteen the bound takes, for the smaller ones
 /// devices that ran at once leave.
 pub(crate) const PARTS_KEPT: usize = 32;
+
+/// Whether recent-part bootstrap/dirty-refresh and bounded Back-library warming are enabled
+/// (default-ON; opt out via `METAL2VULKAN_DISABLE_WARM_BACKS=1`).
+#[inline]
+pub(crate) fn warm_parts() -> bool {
+    !metal2vulkan::env_vars::disable_warm_backs()
+}
+
+/// On a fresh or empty use list warm at most two of the newest sealed parts.
+/// A nonempty list keeps the normal exact selection. No open part here.
+pub(crate) fn bootstrap_parts(used: usize, sizes: impl Iterator<Item = u64>) -> usize {
+    if used != 0 {
+        return 0;
+    }
+    let mut left = 48_u64 << 20;
+    sizes
+        .take(2)
+        .take_while(|&size| {
+            if size > left {
+                return false;
+            }
+            left -= size;
+            true
+        })
+        .count()
+}
 /// How long pipeline creation stays quiet, no creation running and none ending, before the
 /// cache thread looks at the cache: 20 ms, in nanoseconds of [`host_time`].
 const QUIET_NANOS: u64 = 20_000_000;
@@ -1282,7 +1308,7 @@ pub(crate) fn read_whole(path: &Path, len: Option<u64>) -> io::Result<Option<Vec
 
 /// The bytes of the file at `path` where `fits` takes its length; `None` where it does not, the
 /// file unread.
-fn read_fitting(path: &Path, fits: impl Fn(u64) -> bool) -> io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_fitting(path: &Path, fits: impl Fn(u64) -> bool) -> io::Result<Option<Vec<u8>>> {
     let mut opened = File::open(path)?;
     let held = opened.metadata()?.len();
     if !fits(held) {
@@ -1729,6 +1755,8 @@ pub(crate) struct Caches {
     pub(crate) stages_used: stage::Used,
     /// Advisory non-`main` compute dispatch shapes remembered per kernel hash for pre-warming.
     observed_variants: Mutex<ObservedVariants>,
+    /// Bounded render pipeline descriptions persisted for async two-part Back library pre-warming.
+    pub(crate) backs: crate::render::warm::Book,
     /// Whether the cache thread's writes wait, for a test.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     writes_stalled: AtomicBool,
@@ -1852,6 +1880,9 @@ struct Pipelines {
     slots: HashMap<u64, Slot>,
     /// The list of the parts as this device last read or wrote it ([`recent_text`]).
     recent: String,
+    /// A successful creation reached a part outside the previous warm list.
+    /// The next quiet look writes just the index, without waiting for rotation.
+    recent_dirty: bool,
     /// The caches the open part taken up again replaced, or of a part removed, each destroyed once
     /// no creation holds it.
     retired: Vec<Arc<PipelineCache>>,
@@ -2244,8 +2275,15 @@ pub(crate) fn creation(core: &Core, key: Option<Key>) -> Creation<'_> {
         if let Some(start) = start {
             (core.counters).cache_lookup(host_time().saturating_sub(start));
         }
-        part.used.store(cache.is_some(), Relaxed);
         pipelines = lock(&caches.pipelines);
+        if cache.is_some() && !part.used.load(Relaxed) {
+            part.used.store(true, Relaxed);
+            if warm_parts() && !pipelines.recent_dirty && part.file.is_some() {
+                let listed = recent_parts(&pipelines.recent)
+                    .is_some_and(|(used, ids)| ids.into_iter().take(used).any(|id| id == part.id));
+                pipelines.recent_dirty = !listed;
+            }
+        }
     }
     let unanswered = key.filter(|_| cache.is_some() && !silent);
     if cache.is_none() {
@@ -2330,6 +2368,7 @@ impl Caches {
                 parts: Vec::new(),
                 slots: HashMap::new(),
                 recent: String::new(),
+                recent_dirty: false,
                 retired: Vec::new(),
             }),
             made: Condvar::new(),
@@ -2346,6 +2385,7 @@ impl Caches {
             observed_variants: Mutex::new(
                 dir.map(ObservedVariants::load).unwrap_or_default(),
             ),
+            backs: crate::render::warm::Book::default(),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             writes_stalled: AtomicBool::new(false),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2785,8 +2825,15 @@ impl Caches {
         pipelines.parts.sort_by_key(place);
         pipelines.recent = recent;
         let (_, gone) = pipelines.evict(self.bound.load(Relaxed).saturating_sub(full));
+        let bootstrap = if warm_parts() {
+            bootstrap_parts(used, pipelines.parts.iter().map(|part| part.len))
+        } else {
+            0
+        };
         let last: Vec<_> = (pipelines.parts.iter())
-            .filter(|part| order.iter().take(used).any(|&id| id == part.id))
+            .enumerate()
+            .filter(|(i, part)| *i < bootstrap || order.iter().take(used).any(|&id| id == part.id))
+            .map(|(_, part)| part)
             .cloned()
             .collect();
         drop(pipelines);
@@ -2926,7 +2973,7 @@ impl Caches {
         for file in looked.gone {
             let _ = fs::remove_file(file);
         }
-        if looked.filled {
+        if looked.filled || (warm_parts() && lock(&self.pipelines).recent_dirty) {
             self.write_recent(counters);
         }
         self.write_observed_variants(counters);
@@ -3076,13 +3123,30 @@ impl Caches {
         let used = listed().filter(|part| part.used.load(Relaxed)).count();
         let text = recent_text(used, listed().map(|part| part.id));
         let none = pipelines.parts.is_empty() && pipelines.recent.is_empty();
-        if none || text == pipelines.recent || self.home().is_none() {
+        // A helper that only used the open part has no new evidence about
+        // which of the full parts a VM should load. Preserve a valid list.
+        let retain = warm_parts()
+            && used == 0
+            && recent_parts(&pipelines.recent).is_some_and(|(count, ids)| {
+                count > 0
+                    && ids
+                        .into_iter()
+                        .take(count)
+                        .any(|id| listed().any(|part| part.id == id))
+            });
+        if none || retain || text == pipelines.recent || self.home().is_none() {
+            pipelines.recent_dirty = false;
             return;
         }
-        pipelines.recent.clone_from(&text);
+        pipelines.recent_dirty = false;
         drop(pipelines);
+        // Only the cache thread writes the list until teardown. A concurrent
+        // creation may set recent_dirty again while the write is in progress.
         if write_whole(&dir.join(recent_name(header)), &[text.as_bytes()]).is_ok() {
+            lock(&self.pipelines).recent = text.clone();
             counters.count_by(Metric::CacheBytesWritten, text.len() as u64);
+        } else if warm_parts() {
+            lock(&self.pipelines).recent_dirty = true;
         }
     }
 
@@ -3168,6 +3232,9 @@ impl Caches {
         };
         if !self.store.as_ref().is_some_and(|s| s.writable()) {
             return;
+        }
+        if warm_parts() {
+            self.backs.write(dir);
         }
         let bytes = {
             let mut obs = lock(&self.observed_variants);
