@@ -352,6 +352,7 @@ pub mod resolve_then_load;
 pub mod resource_facts;
 pub mod resource_probes;
 pub mod rgb10a2_srgb;
+pub mod rgbx_targets;
 pub mod rotated_planes;
 pub mod rotated_targets;
 pub mod sample_fills;
@@ -387,6 +388,7 @@ pub mod shared_creator_formats;
 pub mod shared_events;
 pub mod shared_exponent_draws;
 pub mod shared_exponent_storage;
+pub mod short_arms;
 pub mod signed_remainders;
 pub mod simdgroup_lockstep;
 pub mod slot_argument_samplers;
@@ -852,6 +854,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(srgb_fetch::all()),
         boxed(shader_handles::all()),
         boxed(shader_words::all()),
+        boxed(short_arms::all()),
         boxed(textures_written_by_lot::all()),
         boxed(threads_by_lot::all()),
         boxed(functions_by_lot::all()),
@@ -881,6 +884,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         texel_swizzles::all(),
         texel_views::all(),
         boxed(swizzled_storage::all()),
+        boxed(rgbx_targets::all()),
         rotated_targets::all(),
         rotated_planes::all(),
         boxed(sampler_filtering::all()),

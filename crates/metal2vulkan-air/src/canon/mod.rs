@@ -98,6 +98,8 @@
 //! 9. **Arm speculation**: a branch whose short arms Metal's backend runs in every lane of the
 //!    branch's block, and whose arms hold a group operation that answers differently there,
 //!    becomes a jump into its arms with a `select` for each value they join with (`speculate`).
+//!    Where functions call one another, or one is not optimized, Metal decides each apart, and so is
+//!    it done before step 6 joins them (`arms`).
 //!    **Rasterization-rate maps**: each `air.map_*_coordinates` call, `float2` or `uint2`, becomes
 //!    Apple's GPU decoder of Metal's parameter data (`rate_map_data`) in plain AIR: word loads
 //!    through the call's map pointer and Apple's arithmetic. **AIR 2.7 simdgroup-matrix block loads and
@@ -111,10 +113,13 @@
 //!    root shares the parameter's pointer, marked speculative, as a speculated arm's load is
 //!    (`const_hoist`). **Addresses in constant expressions**: an operand worked out from the
 //!    integer of a program-scope object's address becomes the instructions it stands for
-//!    (`addresses`). **Interpolants chosen at run time**: in a fragment function, an interpolation
-//!    function whose interpolant is a `select` or a PHI of the entry's, or loaded from thread
-//!    memory that holds them, reads each it may be, and a `select` over which it is takes the
-//!    answer (`interpolant_choice`). **Read samplers**: a PHI or `select` whose every side is
+//!    (`addresses`). **Unions of pointers**: a slot of thread memory that holds pointers into
+//!    different memories, and a pointer of thread or threadgroup memory that may be another's, is the
+//!    64-bit integer until it is used (`pointer_unions`). **Interpolants chosen at run time**: in a
+//!    fragment function, an interpolation function whose interpolant is a `select` or a PHI of the
+//!    entry's, or loaded from thread memory that holds them, reads each it may be, and a `select`
+//!    over which it is takes the answer (`interpolant_choice`). **Read samplers**: a PHI or
+//!    `select` whose every side is
 //!    `air.get_read_sampler`'s answer is that answer (`read_sampler`). **Program-scope
 //!    bindings**: each load of the pointer or handle
 //!    the global of a bound buffer, texture, sampler or threadgroup memory holds becomes a read of
@@ -136,6 +141,7 @@
 mod adapt;
 mod addresses;
 mod aggregates;
+mod arms;
 mod async_copy;
 mod block_read;
 mod byval;
@@ -153,6 +159,7 @@ mod discard_sink_tests;
 mod draft;
 #[cfg(test)]
 mod dynamic_tests;
+mod ends;
 mod erase;
 mod fc;
 mod fold;
@@ -186,6 +193,7 @@ mod opencl_math;
 mod out;
 mod packed_numbers;
 mod pieces;
+mod pointer_unions;
 mod pointer_words;
 mod promote;
 mod prune;
@@ -356,7 +364,8 @@ pub struct Entry {
     /// Whether the body holds a branch whose arms hold a quad or simdgroup operation that Metal's
     /// backend makes answer over the lanes of the branch's block when it speculates the arms, where
     /// no measurement says whether it speculates them (an arm of an instruction, size or shape no
-    /// probe covers). Such a branch keeps the AIR's lanes; Metal's may be the block's.
+    /// probe covers, a counted loop a `break` leaves). Such a branch keeps the AIR's lanes; Metal's
+    /// may be the block's.
     pub unmeasured_speculation: bool,
 }
 
@@ -603,7 +612,7 @@ pub fn specialize_dynamic(
     // The code the bound constants alone decide never runs goes before anything copies it: the
     // functions left are what inlining takes, and only they are erased. A recursive part's calls
     // are already recorded, so its bodies stay whole.
-    scoped(m, |m, held| {
+    let decided = scoped(m, |m, held| {
         let reached = match &calls {
             Some(calls) => Some(live::narrow(
                 &mut parts,
@@ -619,9 +628,21 @@ pub fn specialize_dynamic(
         // Integers of more than 64 bits as the 32-bit words they stand for, before any pass reads a
         // body.
         wide_integers::narrowed(&mut parts, reached.as_deref(), m)?;
+        // Where functions call one another, or one is not optimized, Metal's backend speculates the
+        // arms of each apart: an unoptimized one's as it lies.
+        let apart = arms::apart(&parts, reached.as_deref(), m)?;
+        let mut unmeasured = false;
+        if apart {
+            unmeasured |= arms::speculate(&mut parts, reached.as_deref(), true, m)?;
+        }
         // Each called function's own thread memory read as values, and its choices among constant
         // loads as one load, before its calls copy it.
-        read_values(&mut parts, reached.as_deref(), func, m)
+        read_values(&mut parts, reached.as_deref(), func, m)?;
+        if apart {
+            read_own(&mut parts, func, &mut None, m, held)?;
+            unmeasured |= arms::speculate(&mut parts, reached.as_deref(), false, m)?;
+        }
+        Ok(apart.then_some(unmeasured))
     })?;
     if let Some(calls) = calls {
         calls.release(m);
@@ -847,14 +868,23 @@ pub fn specialize_dynamic(
     }
     post_check(&body, &parts, &stubs, &name, &control_points(ep), m)?;
     // A branch's short arms that Metal's backend speculates, where a group operation in them
-    // answers over the lanes of the branch's block.
-    let (body, unmeasured_speculation) = {
-        let f = parts
-            .funcs
-            .get(func)
-            .ok_or_else(|| invariant("entry out of range"))?;
-        let tys = entry_params(&parts, func)?;
-        speculate::expand(body, (&parts.types, &parts.consts), (tys, &f.params), m)?
+    // answers over the lanes of the branch's block: decided above where the entry is not all of its
+    // program.
+    let (body, unmeasured_speculation) = match decided {
+        Some(unmeasured) => (body, unmeasured),
+        None => {
+            let f = parts
+                .funcs
+                .get(func)
+                .ok_or_else(|| invariant("entry out of range"))?;
+            let of = speculate::Of {
+                param_tys: entry_params(&parts, func)?,
+                params: &f.params,
+                attrs: None,
+                funcs: &parts.funcs,
+            };
+            speculate::expand(body, (&parts.types, &parts.consts), of, m)?
+        }
     };
     // Rasterization-rate maps: each map call, `float2` or `uint2`, becomes Apple's GPU decoder of
     // the parameter data, word loads through its own map pointer.
@@ -878,6 +908,8 @@ pub fn specialize_dynamic(
     let body = members::chosen(body, &mut parts, &params, m)?;
     // Threadgroup pointers kept in memory threads share, held there as integers.
     let body = shared_pointers::expand(body, &mut parts, &params, m)?;
+    // Pointers of a union into different memories, held as the integers they are until used.
+    let body = pointer_unions::expand(body, &mut parts, &params, m)?;
     // The address of a program-scope object that a constant expression makes an integer.
     let body = addresses::expand(body, &mut parts, m)?;
     // A kernel's plain loads of its constant references, made in its entry block where nothing

@@ -4093,8 +4093,10 @@ const RX_550_ALONE: [&str; 29] = [
 /// keeps the rounding of a conversion to `half` and back, sums a dot product as Metal does, and
 /// packs Metal's sRGB code, where the RTX 2080 does not: jobs 132191 and 131757. The Radeon 780M
 /// has unified memory as Metal's GPU has, and the RX 7900 XTX has not; and it takes a heap's depth
-/// texture at an offset of 64 KiB, where the RX 7900 XTX asks for 128: jobs 146727 and 146728.
-const AS_METAL: [(&str, &str); 19] = [
+/// texture at an offset of 64 KiB, where the RX 7900 XTX asks for 128: jobs 146727 and 146728. The
+/// RTX 5080 alone loses a value of one kernel of SIMD groups drawn by lot, which the RTX 2080 and the
+/// RTX 3090 answer as Metal: jobs 188483, 190172 and 189863.
+const AS_METAL: [(&str, &str); 21] = [
     ("texture-routes-slots", "RTX 5080"),
     ("program-kernel-pixel-types-narrow-wide", "RTX 5080"),
     ("program-hlf-half-buffer", "RTX 5080"),
@@ -4114,7 +4116,10 @@ const AS_METAL: [(&str, &str); 19] = [
     ("option-pairs-transfer-into", "780M"),
     ("option-pairs-transfer-out", "780M"),
     ("option-pairs-transfer-across", "780M"),
+    (SIMD_GROUPS_MEET, "RTX 3090"),
+    (SIMD_GROUPS_MEET, "RTX 2080"),
 ];
+const SIMD_GROUPS_MEET: &str = "simd-groups-part-and-meet-without-optimization";
 const STENCIL_BESIDE_DEPTH: &str = "depth-written-in-one-level-or-slice-then-tested";
 
 /// Each case of `rows` that names some cards of a family of [`ALIKE`] and not the others, with the
@@ -4846,19 +4851,36 @@ fn a_venue_names_each_form_its_device_lacks() {
         covered(&row("metal2vulkan-runtime on llvmpipe")),
         [true, false, false, false]
     );
-    // The layouts stand behind the driver: a row of the driver's covers both, one of the absence
-    // the device without them alone.
-    let layouts = |unified| {
+    // The layouts and the halves stand behind the driver: a row of the driver's covers each, one of
+    // an absence the devices without it alone.
+    let behind = |unified, halves| {
         let mut venue = venue(true, true);
         (venue.driver).push_str(crate::rt_side::layouts_form(unified));
+        (venue.driver).push_str(crate::rt_side::halves_form(halves));
         venue
     };
     for (named, covers) in [
-        ("without unified image layouts", [false, true]),
-        ("metal2vulkan-runtime on llvmpipe", [true, true]),
+        ("without unified image layouts", [false, true, false, true]),
+        ("without 16-bit floats", [false, false, true, true]),
+        ("metal2vulkan-runtime on llvmpipe", [true; 4]),
+        // Several patterns cover the venues that match each; one behind `!`, those that do not.
+        (
+            "llvmpipe & without 16-bit floats",
+            [false, false, true, true],
+        ),
+        ("NVIDIA & without 16-bit floats", [false; 4]),
+        (
+            "llvmpipe & !without 16-bit floats",
+            [true, true, false, false],
+        ),
+        (
+            "!without 16-bit floats & without unified image layouts",
+            [false, true, false, false],
+        ),
     ] {
         let row = row(named);
-        let got = [true, false].map(|unified| row.covers_venue(&layouts(unified)));
+        let got = [(true, true), (false, true), (true, false), (false, false)]
+            .map(|(unified, halves)| row.covers_venue(&behind(unified, halves)));
         assert_eq!(got, covers, "{named}");
     }
 }

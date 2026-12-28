@@ -1449,11 +1449,15 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   `FormatCause::ExtendedRangeCoverage`): the function writes raw texels or codes there, whose alpha
   the device's coverage cannot read.
   `RGBX8Unorm`, `RGBX16Float` and `RGBX32Float` (`metal::format::x_channel_renders`) render
-  into their RGBA twins (`ColorForm::XChannel`). Stores and clears copy green to X; a mask of
+  into their RGBA twins (`ColorForm::XChannel`). Stores and clears copy green to X (another X of a
+  texel no draw covers stays: the runtime README's known gaps of textures); a mask of
   alpha alone writes nothing. A blend reads destination alpha as one. Where it needs source
   alpha, a second output supplies it (`dualSrcBlend` and the attachment limit); a three-component
-  source supplies one. The translator refuses an attachment read (`FormatCause::XChannelRead`),
-  an unrepresentable blend (`XChannelBlend`) or alpha to coverage over color 0 (`XChannelCoverage`).
+  source supplies one. A read of the attachment gives alpha one: the element's view holds one there,
+  and a read in place puts one over X. The translator refuses a blend by the blend color's channels,
+  by a second output of the function's own or, on the two float formats, by the saturated source
+  alpha (`FormatCause::XChannelBlend`), alpha to coverage over color 0
+  (`FormatCause::XChannelCoverage`) and a logic operation (`PrivateRenderState(LogicOperation)`).
   `alphaToOneEnabled` over a color attachment 0 whose image does not hold Metal's alpha as its own
   alpha (an extended-range format, a word attachment with an alpha field, `ARGB8Unorm`, `A8Unorm`
   held in red or a renderable RGBX format) is the fragment function's: `LoweringInputs::opaque_color` makes it take color 0's
@@ -2630,8 +2634,9 @@ category, and says what makes an operation carry the note and what may differ. E
   simdgroup operation that answers over every lane of the branch's block when Metal's backend
   speculates the arms (a quad shuffle, broadcast or vote, a simdgroup shuffle, `simd_is_first`),
   where no measurement says whether Metal speculates them: an arm of an instruction, size or shape
-  no probe covers. The branch keeps the AIR's lanes, so that operation may answer over the lanes
-  that take the arm where Metal's answers over the block's. A branch Metal was measured to
+  no probe covers, or a loop of a literal trip count that a `break` leaves, which Metal writes out
+  and speculates in part. The branch keeps the AIR's lanes, so that operation may answer over the
+  lanes that take the arm where Metal's answers over the block's. A branch Metal was measured to
   speculate is speculated, and one it was measured to keep is kept, with no note.
 - `metal2vulkan-degrade-device-sample-level` (precision). `PrecisionNote::DeviceSampleLevel`: A
   raw extended-range texture's (a padded 10-bit plane's) fragment sample at an
@@ -3577,7 +3582,11 @@ Probed, the RTX 5080 Laptop GPU hung at 48 KiB and the RTX 3090 at
   texture's, 1.832, 0.764, 0.912 and 0.781. A nearest sample at a coordinate within the device's
   sub-texel precision of a texel boundary may read the neighbouring texel: 0.1% of the coordinates
   on NVIDIA and ANV, 0.02% on RADV, none on lavapipe. Level selection, anisotropy, cube maps, 3D
-  textures, gathers, comparisons and offsets are not measured. The cube's faces were read on an
+  textures, gathers and comparisons are not measured. A constant texel offset is added to the texel
+  before the address mode places it, as Metal's documentation has it. An Apple M3 Max and an M4 drop
+  it on an axis that repeats or mirrors and is 3, 5, 6 or 7 texels long (at a level above the base, 2
+  to 7 texels under a base length that is no power of two): there a sample or a gather reads the
+  texel the offset leads to, where those GPUs read the one it started from. The cube's faces were read on an
   Apple M4 under macOS 27.0.1 (`rgba32_float` cubes of 8x8 and 5x5 faces, nearest samples): authored
   case `914ba505`'s lane 239, `(-1, -0.885, -1)`, read the `-z` face on five Vulkan devices where
   Metal reads `-x`. The top of the range is the probe `wrg_cube_ties`'s: at `(2^126, 2^125, 0)`
