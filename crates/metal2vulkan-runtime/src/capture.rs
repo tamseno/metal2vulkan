@@ -199,6 +199,8 @@ pub(crate) enum ByAddress {
 /// gone: then the next sweep drops it.
 pub(crate) struct Changes {
     named: Vec<Named>,
+    /// Reusable index scratch for [`Self::take`], trimmed when oversized.
+    taken: Vec<usize>,
     /// Each buffer's place in `named`, by its address, which a weak hold keeps from reuse.
     at: HashMap<usize, usize, BuildHasherDefault<AddressHasher>>,
     /// The buffers made since the last commit that may reach one by its address, but for those
@@ -228,6 +230,7 @@ impl Default for Changes {
     fn default() -> Changes {
         Changes {
             named: Vec::new(),
+            taken: Vec::new(),
             at: HashMap::default(),
             made: Vec::new(),
             written: 0,
@@ -249,6 +252,9 @@ impl Changes {
     /// Names `start..end` of `buffer`, a Managed buffer with a device copy, `whole` where the
     /// copy-in may take all of the buffer in its place.
     pub(crate) fn add(&mut self, buffer: &Arc<BufferInner>, start: u64, end: u64, whole: bool) {
+        if let Some(copy) = buffer.device_copy() {
+            copy.set_named(true);
+        }
         let key = Arc::as_ptr(buffer) as usize;
         if let Some(&index) = self.at.get(&key) {
             let named = &mut self.named[index];
@@ -282,6 +288,9 @@ impl Changes {
     /// ([`take`](Self::take)), and they stay owed: the program may write them after that commit,
     /// which may be another program's, and need name no range before a command uses the buffer.
     pub(crate) fn made(&mut self, buffer: &Arc<BufferInner>, end: u64) {
+        if let Some(copy) = buffer.device_copy() {
+            copy.set_named(true);
+        }
         self.push(Named {
             buffer: Arc::downgrade(buffer),
             ranges: Vec::new(),
@@ -316,7 +325,17 @@ impl Changes {
     /// buffer gone, and those that owe nothing more.
     fn sweep(&mut self) {
         let written = self.written;
-        (self.named).retain(|named| named.buffer.strong_count() > 0 && named.owes(written));
+        (self.named).retain(|named| {
+            let keep = named.buffer.strong_count() > 0 && named.owes(written);
+            if !keep {
+                if let Some(buffer) = named.buffer.upgrade() {
+                    if let Some(copy) = buffer.device_copy() {
+                        copy.set_named(false);
+                    }
+                }
+            }
+            keep
+        });
         self.at.clear();
         for (index, named) in self.named.iter().enumerate() {
             self.at.insert(Weak::as_ptr(&named.buffer) as usize, index);
@@ -337,9 +356,13 @@ impl Changes {
             self.made.clear();
             return Vec::new();
         }
-        let mut taken: Vec<usize> = (names.addresses())
-            .filter_map(|address| self.at.get(&address).copied())
-            .collect();
+        let taken = &mut self.taken;
+        taken.clear();
+        taken.extend(
+            names
+                .addresses()
+                .filter_map(|address| self.at.get(&address).copied()),
+        );
         taken.sort_unstable();
         taken.dedup();
         let mut modified = Vec::with_capacity(taken.len());
@@ -374,11 +397,21 @@ impl Changes {
                 self.at.insert(Weak::as_ptr(&moved.buffer) as usize, index);
             }
             let owes = !named.ranges.is_empty();
-            if let (true, Some(buffer)) = (owes, named.buffer.upgrade()) {
-                modified.extend(buffer.modified(named.ranges, named.whole));
+            if let Some(buffer) = named.buffer.upgrade() {
+                if owes {
+                    modified.extend(buffer.modified(named.ranges, named.whole));
+                }
+                if let Some(copy) = buffer.device_copy() {
+                    copy.set_named(false);
+                }
             }
         }
         self.written += u64::from(by_address == ByAddress::Writes);
+        // Release oversized scratch after unusually large encoders.
+        if taken.capacity() > 256 {
+            taken.clear();
+            taken.shrink_to_fit();
+        }
         modified
     }
 
@@ -399,8 +432,14 @@ impl Changes {
     /// At the device's end: the ranges named are forgotten, and the copy-ins not taken come back,
     /// for their recorders to be given back.
     pub(crate) fn clear(&mut self) -> Vec<CopyIn> {
+        for named in self.named.drain(..) {
+            if let Some(buffer) = named.buffer.upgrade() {
+                if let Some(copy) = buffer.device_copy() {
+                    copy.set_named(false);
+                }
+            }
+        }
         self.at.clear();
-        self.named.clear();
         self.made.clear();
         let captured = self.captured.0.drain(..).map(|waiting| waiting.copy_in);
         captured.collect()
@@ -648,6 +687,22 @@ impl CopyIn {
     pub(crate) fn answer(self) -> crate::complete::Recycle {
         crate::complete::Recycle {
             recorder: self.recorder,
+        }
+    }
+}
+
+/// Records an unsplit buffer-only copy-in outside the work lock (caller owns `named`).
+#[allow(dead_code)]
+pub(crate) fn record_buffers(
+    core: &Core,
+    named: &[Modified],
+) -> Result<(Recorder, vk::CommandBuffer), Error> {
+    let mut recorder = core.recorders.take(core)?;
+    match record_in(core, &mut recorder, named, &[]) {
+        Ok(command) => Ok((recorder, command)),
+        Err(error) => {
+            core.recorders.give_back(core, recorder);
+            Err(error)
         }
     }
 }

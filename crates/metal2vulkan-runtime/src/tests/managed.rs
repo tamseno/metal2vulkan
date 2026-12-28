@@ -4241,4 +4241,126 @@ pub(crate) mod on_device {
             (device.release_block(cpu)).unwrap_or_else(|error| panic!("{name}: {error}"));
         });
     }
+
+    /// On every discrete device with a wide ReBAR heap (`supports_rebar_buffers()`), exercises
+    /// `take_rebar_block` + `new_managed_buffer` (`copied == 0` direct zeroing, `copied > 0`
+    /// post-make CPU write captured via `Changes::made` alongside direct tail zeroing) and
+    /// `did_modify_range` (both lock-free idle direct ReBAR copy and busy-buffer fallback through
+    /// `Changes` without tearing an in-flight command buffer's read).
+    #[test]
+    fn every_device_runs_rebar_managed_buffer_fast_and_busy_paths() {
+        each_device(|name, _, device| {
+            if !device.supports_rebar_buffers() {
+                println!("{name}: ReBAR buffer pool unsupported; skipping");
+                return;
+            }
+            const SIZE: u64 = 4096;
+            let cpu = (device.take_block(MemoryClass::Shared, 4 * SIZE))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let rebar = (device.take_rebar_block(2 * SIZE))
+                .unwrap_or_else(|error| panic!("{name}: {error}"))
+                .expect("supports_rebar_buffers implies take_rebar_block succeeds");
+            let out1 = (device.new_buffer(cpu.id, 2 * SIZE, SIZE, Some(0)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let out2 = (device.new_buffer(cpu.id, 3 * SIZE, SIZE, Some(0)))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+
+            // 1. `copied == 0`: direct ReBAR zeroing must ignore non-zero CPU bytes.
+            if let Some(ptr) = cpu.contents {
+                // SAFETY: `0..SIZE` lies in the newly taken Shared block.
+                unsafe { ptr.as_ptr().write_bytes(0xEE, SIZE as usize) };
+            }
+            let managed = (device.new_managed_buffer((cpu.id, 0), Some((rebar.id, 0)), SIZE, 0))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let got = device_bytes(&device, &managed, &out1, SIZE);
+            assert!(
+                got.iter().all(|&b| b == 0),
+                "{name}: copied==0 must zero ReBAR device copy"
+            );
+
+            // 2. Idle `did_modify_range`: direct lock-free ReBAR memcpy + sfence.
+            write(&managed, 64, &[0xA5; 256]);
+            managed
+                .did_modify_range(64, 256)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            let got = device_bytes(&device, &managed, &out1, SIZE);
+            assert!(got[..64].iter().all(|&b| b == 0), "{name}: prefix zero");
+            assert!(
+                got[64..320].iter().all(|&b| b == 0xA5),
+                "{name}: idle ReBAR copy"
+            );
+            assert!(got[320..].iter().all(|&b| b == 0), "{name}: suffix zero");
+
+            // 3. `copied > 0`: post-creation CPU write before first commit without `did_modify_range`
+            // must still be copied on first commit (`Changes::made`), while `copied..SIZE` is zeroed.
+            let managed2 =
+                (device.new_managed_buffer((cpu.id, SIZE), Some((rebar.id, SIZE)), SIZE, 256))
+                    .unwrap_or_else(|error| panic!("{name}: {error}"));
+            write(&managed2, 0, &[0x5C; 256]);
+            let got2 = device_bytes(&device, &managed2, &out1, SIZE);
+            assert!(
+                got2[..256].iter().all(|&b| b == 0x5C),
+                "{name}: post-make CPU write before first commit must be captured by Changes::made"
+            );
+            assert!(
+                got2[256..].iter().all(|&b| b == 0),
+                "{name}: tail past copied must be zeroed in ReBAR"
+            );
+
+            // 4. Busy `did_modify_range`: while `cb1` is waiting on an event and references `managed`,
+            // `did_modify_range` must fall back to `Changes` so `cb1` sees the old bytes and `cb2`
+            // sees the new bytes.
+            let event = device.new_shared_event().expect("a shared event");
+            let q1 = device.new_command_queue(4).expect("queue 1");
+            let q2 = device.new_command_queue(4).expect("queue 2");
+            let cb1 = q1.command_buffer().expect("cb1");
+            cb1.encode_wait_for_event(event.as_event(), 1)
+                .expect("wait 1");
+            let mut blit1 = cb1.blit_command_encoder().expect("blit1");
+            blit1
+                .copy_from_buffer_to_buffer(&managed, 0, &out1, 0, 512)
+                .expect("copy1");
+            blit1.end_encoding();
+            cb1.commit().expect("commit cb1");
+
+            write(&managed, 64, &[0x33; 128]);
+            managed
+                .did_modify_range(64, 128)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+
+            let cb2 = q2.command_buffer().expect("cb2");
+            cb2.encode_wait_for_event(event.as_event(), 2)
+                .expect("wait 2");
+            let mut blit2 = cb2.blit_command_encoder().expect("blit2");
+            blit2
+                .copy_from_buffer_to_buffer(&managed, 0, &out2, 0, 512)
+                .expect("copy2");
+            blit2.end_encoding();
+            cb2.commit().expect("commit cb2");
+
+            event.set_signaled_value(1);
+            finished(name, &cb1);
+            let seen1 = read(&out1, 512);
+            assert!(
+                seen1[64..320].iter().all(|&b| b == 0xA5),
+                "{name}: busy did_modify must not overwrite in-flight cb1's ReBAR bytes"
+            );
+
+            event.set_signaled_value(2);
+            finished(name, &cb2);
+            let seen2 = read(&out2, 512);
+            assert!(
+                seen2[64..192].iter().all(|&b| b == 0x33),
+                "{name}: cb2 must see busy did_modify range"
+            );
+            assert!(
+                seen2[192..320].iter().all(|&b| b == 0xA5),
+                "{name}: unmodified ReBAR range preserved"
+            );
+
+            drop((cb1, cb2, q1, q2, event, managed, managed2, out1, out2));
+            (device.release_block(rebar)).unwrap_or_else(|error| panic!("{name}: {error}"));
+            (device.release_block(cpu)).unwrap_or_else(|error| panic!("{name}: {error}"));
+        });
+    }
 }

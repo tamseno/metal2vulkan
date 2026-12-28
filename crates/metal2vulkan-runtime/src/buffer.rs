@@ -116,6 +116,10 @@ pub(crate) struct DeviceCopy {
     /// it was made again ([`Device::restore_managed_buffer`]): it may then
     /// hold bytes the consumer's block does not. Set once, for the buffer's life.
     written: AtomicBool,
+    /// Whether `WorkState::changes` currently holds pending ranges or first-bytes for this buffer;
+    /// cleared when `Changes::take` moves them into a `Modified` (which increments `Arc` strong
+    /// count). Lets direct ReBAR writes verify zero pending ranges lock-free.
+    has_named: AtomicBool,
 }
 
 impl DeviceCopy {
@@ -130,6 +134,26 @@ impl DeviceCopy {
     /// Whether [`note_written`](Self::note_written) was called.
     fn written(&self) -> bool {
         self.written.load(Ordering::Relaxed)
+    }
+
+    /// Marks whether `WorkState::changes` currently holds a pending entry for this device copy.
+    pub(crate) fn set_named(&self, named: bool) {
+        self.has_named.store(named, Ordering::Release);
+    }
+
+    /// Whether `WorkState::changes` currently holds a pending entry for this device copy.
+    pub(crate) fn has_named(&self) -> bool {
+        self.has_named.load(Ordering::Acquire)
+    }
+
+    /// Host mapping of the ReBAR device copy at `offset`, or `None` for non-ReBAR copies.
+    pub(crate) fn rebar_mapping_at(&self, offset: u64) -> Option<NonNull<u8>> {
+        if !self.block.memory.is_rebar() {
+            return None;
+        }
+        let mapping = self.block.memory.mapping?;
+        // SAFETY: `self.offset + offset <= self.block.memory.len`, which `mapping` spans.
+        Some(unsafe { mapping.at(self.offset + offset) })
     }
 
     /// The `VkBuffer` commands reach the copy's byte `offset` through, and that byte's offset in
@@ -247,6 +271,11 @@ impl BufferInner {
     /// Its bytes' placement in its heap, where it was placed in one (`crate::alias`).
     pub(crate) fn placement(&self) -> Option<&Arc<Placement>> {
         self.place.as_ref()
+    }
+
+    /// Its device copy, where it is a Managed buffer on a discrete GPU.
+    pub(crate) fn device_copy(&self) -> Option<&Arc<DeviceCopy>> {
+        self.copy.as_ref()
     }
 
     /// A capture's take of `ranges` of the buffer ([`crate::capture::Changes::take`]), holding its
@@ -406,6 +435,30 @@ impl Device {
         Ok(self.buffer(block, offset, length, contents, None, heap))
     }
 
+    /// Whether the device exposes a dedicated wide-ReBAR buffer-only pool for Managed device
+    /// copies (`METAL2VULKAN_DISABLE_REBAR_BUFFERS=1` opts out).
+    #[doc(hidden)]
+    pub fn supports_rebar_buffers(&self) -> bool {
+        self.core().pool.supports_rebar()
+    }
+
+    /// Takes a buffer-only block from the dedicated ReBAR (`DEVICE_LOCAL | HOST_VISIBLE |
+    /// HOST_COHERENT`) slab pool for a Managed buffer's device copy, never touching
+    /// `MemoryClass::Private` image slabs. Returns `Ok(None)` when ReBAR is unavailable or full.
+    #[doc(hidden)]
+    pub fn take_rebar_block(&self, len: u64) -> Result<Option<crate::Block>, Error> {
+        let core = self.core();
+        if core.closed() {
+            return Err(Error::Quiesced);
+        }
+        let Some(memory) = core.pool.take_rebar(core, len, core.max_block_len)? else {
+            return Ok(None);
+        };
+        let info = memory.info();
+        let block = Block::new(memory, Arc::clone(core));
+        Ok(Some(crate::Block::claim(core, info, block)))
+    }
+
     /// `newBufferWithLength:options:`, `newBufferWithBytes:length:options:` and
     /// `newBufferWithBytesNoCopy:length:options:deallocator:` with
     /// `MTLResourceStorageModeManaged`: `length` bytes at `bytes` (a Shared block the consumer
@@ -467,11 +520,30 @@ impl Device {
         let core = self.core();
         let copied = copied.min(length);
         if copied < length {
-            let (copy_buffer, start) = copy.range(copied);
-            let end = start + (length - copied);
-            let held = Held::Copy(Arc::clone(copy));
-            core.work.fill(core, held, copy_buffer, start, end)?;
-            core.counters.count_by(Metric::BytesZeroed, length - copied);
+            if let Some(dst) = copy.rebar_mapping_at(0) {
+                if core.closed() {
+                    return Err(Error::Quiesced);
+                }
+                // Fast path for dedicated ReBAR device copies: zero `copied..length` directly over
+                // PCIe coherent VRAM, eliminating `core.work.fill` while still calling
+                // `core.work.made` below whenever `copied > 0` so post-creation CPU writes before
+                // the first commit (e.g. `newBufferWithBytesNoCopy:`) remain visible (`capture.rs`).
+                // SAFETY: newly created buffer; `copied..length` lies within the ReBAR mapping.
+                unsafe {
+                    dst.as_ptr()
+                        .add(copied as usize)
+                        .write_bytes(0, (length - copied) as usize);
+                    #[cfg(target_arch = "x86_64")]
+                    std::arch::x86_64::_mm_sfence();
+                }
+                core.counters.count_by(Metric::BytesZeroed, length - copied);
+            } else {
+                let (copy_buffer, start) = copy.range(copied);
+                let end = start + (length - copied);
+                let held = Held::Copy(Arc::clone(copy));
+                core.work.fill(core, held, copy_buffer, start, end)?;
+                core.counters.count_by(Metric::BytesZeroed, length - copied);
+            }
         }
         if copied > 0 {
             core.work.made(&buffer.inner, copied)?;
@@ -627,6 +699,7 @@ impl Device {
             offset: copy_offset,
             len: length,
             written: AtomicBool::new(false),
+            has_named: AtomicBool::new(false),
         });
         Ok(self.buffer(block, offset, length, contents, Some(Some(copy)), None))
     }
@@ -1018,7 +1091,44 @@ impl ModifiedRange<'_> {
     /// Err: for a buffer with a device copy, [`Error::Quiesced`].
     pub fn did_modify(self) -> Result<(), Error> {
         let (start, end) = self.named;
-        if self.buffer.copy.is_none() || start == end {
+        let Some(copy) = self.buffer.copy.as_ref() else {
+            return Ok(());
+        };
+        if start == end {
+            return Ok(());
+        }
+        // Lock-free direct ReBAR copy when the buffer is idle: no command buffer, texture, or
+        // pending `CopyIn` holds another reference (`strong_count == 1`), no texture view lies
+        // over it, and `Changes` holds no older range for it (`!has_named()`).
+        // Preserves Metal's two-copy semantics (CPU reads stay on cached RAM; GPU reads coherent
+        // device-local VRAM; pending-CB fallbacks still use `Changes` + `vkCmdCopyBuffer`).
+        let direct = copy
+            .rebar_mapping_at(0)
+            .zip(self.buffer.contents())
+            .filter(|_| {
+                !self.buffer.overs.any()
+                    && !copy.has_named()
+                    && Arc::strong_count(self.buffer) == 1
+                    && Arc::strong_count(copy) == 1
+                    && !self.buffer.core.closed()
+            });
+        if let Some((dst, src)) = direct {
+            let (copy_start, copy_end) = match self.whole && !copy.written() {
+                true => (0, self.buffer.length),
+                false => (start, end),
+            };
+            // SAFETY: buffer is idle and exclusively held by this call (`strong_count == 1`);
+            // `copy_start..copy_end` lies within both the CPU block and ReBAR device copy mappings.
+            // Vulkan host-write ordering guarantees visibility to every subsequent `vkQueueSubmit2`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    src.as_ptr().add(copy_start as usize),
+                    dst.as_ptr().add(copy_start as usize),
+                    (copy_end - copy_start) as usize,
+                );
+                #[cfg(target_arch = "x86_64")]
+                std::arch::x86_64::_mm_sfence();
+            }
             return Ok(());
         }
         let work = &self.buffer.core.work;

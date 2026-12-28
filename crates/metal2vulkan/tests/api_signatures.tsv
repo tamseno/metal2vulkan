@@ -6454,10 +6454,12 @@ method	metal2vulkan-runtime::Device::supports_open_gl_depth_mode	pub fn supports
 method	metal2vulkan-runtime::Device::supports_primitive_restart_in_lists	pub fn supports_primitive_restart_in_lists(&self) -> bool
 method	metal2vulkan-runtime::Device::supports_primitive_restart_index	pub fn supports_primitive_restart_index(&self) -> bool
 method	metal2vulkan-runtime::Device::supports_provoking_vertex_mode	pub fn supports_provoking_vertex_mode(&self) -> bool
+method	metal2vulkan-runtime::Device::supports_rebar_buffers	pub fn supports_rebar_buffers(&self) -> bool
 method	metal2vulkan-runtime::Device::supports_texture_sample_count	pub fn supports_texture_sample_count(&self, count: u32) -> bool
 method	metal2vulkan-runtime::Device::supports_triangle_fill_mode	pub fn supports_triangle_fill_mode(&self, mode: TriangleFillMode) -> bool
 method	metal2vulkan-runtime::Device::take_block	pub fn take_block(&self, class: MemoryClass, len: u64) -> Result<Block, Error>
 method	metal2vulkan-runtime::Device::take_block_replayed	pub fn take_block_replayed(&self, capture: memory::BlockCaptureInfo, identity: &[u8]) -> Result<Block, Error>
+method	metal2vulkan-runtime::Device::take_rebar_block	pub fn take_rebar_block(&self, len: u64) -> Result<Option<crate::Block>, Error>
 method	metal2vulkan-runtime::Device::texture_copy_cause	pub fn texture_copy_cause(&self, buffer: PlannedBuffer, descriptor: &TextureDescriptor, offset: u64, bytes_per_row: u64) -> Result<Option<OverCause>, Error>
 method	metal2vulkan-runtime::Device::texture_level_info	pub fn texture_level_info(&self, query: &TextureLevelQuery) -> TextureLevelInfo
 method	metal2vulkan-runtime::Device::translator	pub fn translator(&self) -> &metal2vulkan::device::Device

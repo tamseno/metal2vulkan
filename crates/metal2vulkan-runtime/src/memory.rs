@@ -141,6 +141,45 @@ pub(crate) fn device_local_bytes(core: &Core) -> u64 {
         .fold(0u64, |sum, heap| sum.saturating_add(heap.size))
 }
 
+/// Minimum `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` heap size required to activate the
+/// dedicated ReBAR Managed-buffer pool (excludes legacy 256 MiB BARs while enabling full ReBAR
+/// GPUs such as 8–24 GiB discrete cards).
+const MIN_REBAR_HEAP_BYTES: u64 = 2 << 30;
+
+/// Maximum wholly idle ReBAR slabs retained before opportunistic reclaim.
+const MAX_IDLE_REBAR_SLABS: usize = 4;
+
+/// Whether the dedicated ReBAR Managed-buffer pool is enabled (default ON; opt-out via
+/// `METAL2VULKAN_DISABLE_REBAR_BUFFERS=1`).
+pub(crate) fn rebar_buffers_enabled() -> bool {
+    !metal2vulkan::env_vars::disable_rebar_buffers()
+}
+
+/// Whether `core` exposes a wide (`>= 2 GiB`) `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`
+/// ReBAR heap suitable for pure-buffer Managed device copies, without ever touching
+/// `MemoryClass::Private` image memory types.
+fn wide_rebar_supported(core: &Core) -> bool {
+    if !rebar_buffers_enabled() || core.unified_memory() {
+        return false;
+    }
+    let ring_index = core.memory_types.ring as usize;
+    let types = core.capabilities.memory.memory_types_as_slice();
+    let heaps = core.capabilities.memory.memory_heaps_as_slice();
+    let Some(ring_type) = types.get(ring_index) else {
+        return false;
+    };
+    let required = vk::MemoryPropertyFlags::DEVICE_LOCAL
+        | vk::MemoryPropertyFlags::HOST_VISIBLE
+        | vk::MemoryPropertyFlags::HOST_COHERENT;
+    if !ring_type.property_flags.contains(required) {
+        return false;
+    }
+    let Some(heap) = heaps.get(ring_type.heap_index as usize) else {
+        return false;
+    };
+    heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) && heap.size >= MIN_REBAR_HEAP_BYTES
+}
+
 /// Hardware-scaled idle long-allocation retention bound for a device with `vram` bytes of
 /// `DEVICE_LOCAL` memory: 1/16 on discrete GPUs (clamped to `[IDLE_LONG_BYTES, 1 GiB]`) and 1/32
 /// on unified-memory GPUs (clamped to `[IDLE_LONG_BYTES, 512 MiB]`), preventing over-retention on
@@ -683,6 +722,9 @@ pub(crate) struct Memory {
     pub(crate) mapping: Option<Mapping>,
     /// Its memory type is device-local.
     device_local: bool,
+    /// Dedicated ReBAR (`DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT`) buffer-only slab, never
+    /// mixed with `MemoryClass::Private` image slabs.
+    rebar: bool,
     /// A Private block in another memory type than the Private one, which was out of memory.
     spilled: bool,
     /// A texture block's: how far images of each kind ever reached into its allocation, which it
@@ -758,6 +800,11 @@ impl Memory {
         self.device_local
     }
 
+    /// Whether this block lives in the dedicated ReBAR buffer-only pool.
+    pub(crate) fn is_rebar(&self) -> bool {
+        self.rebar
+    }
+
     /// Whether it is a Private block in another memory type than the Private one.
     pub(crate) fn spilled(&self) -> bool {
         self.spilled
@@ -785,6 +832,7 @@ impl Memory {
             address: 0,
             mapping: None,
             device_local: core.device_local & (1 << index) != 0,
+            rebar: false,
             spilled: false,
             sides: crate::places::Sides::new(len),
             own: Some(own),
@@ -863,7 +911,7 @@ impl Memory {
     /// (`crate::Block::external_writes_done`). Not an import, whose memory the consumer brought
     /// and writes.
     pub(crate) fn host_unwritten(&self) -> bool {
-        self.class == MemoryClass::Private && (self.own.is_none() || self.exported())
+        !self.rebar && self.class == MemoryClass::Private && (self.own.is_none() || self.exported())
     }
 
     /// The other API's queue family, where another API shares the memory and each submission
@@ -884,7 +932,10 @@ impl Memory {
             allocation: self.allocation,
             offset: self.base,
             gpu_address: (!self.exported()).then_some(self.address),
-            contents: self.mapping.map(Mapping::get),
+            contents: (!self.rebar)
+                .then_some(self.mapping)
+                .flatten()
+                .map(Mapping::get),
             device_local: self.device_local,
         }
     }
@@ -1176,6 +1227,7 @@ struct Allocation {
     len: u64,
     mapping: Option<Mapping>,
     device_local: bool,
+    rebar: bool,
     spilled: bool,
     /// The host charge its making took ([`allocate_spilling`]), which its free gives back.
     charged: u64,
@@ -1439,6 +1491,8 @@ pub(crate) struct Pool {
     /// `MemoryClass::Shared` always uses [`ALLOCATION_LEN`]. Set once in [`stock`] before any
     /// worker threads start.
     private_unit_len: AtomicU64,
+    /// Whether the dedicated ReBAR buffer-only pool is active ([`wide_rebar_supported`]).
+    rebar_supported: AtomicBool,
     /// For the device tests: each idle allocation the block-maker thread freed, as when it became
     /// idle, when its free began and when it ended, in nanoseconds of
     /// [`host_time`](crate::host_time).
@@ -1752,6 +1806,9 @@ struct State {
     private_unit_len: u64,
     /// Per class, its allocations in the order they were made.
     allocations: [Vec<Allocation>; 2],
+    /// Dedicated ReBAR (`RING_MEMORY`, persistently mapped) slabs exclusively for pure-buffer
+    /// Managed device copies; never used for `VkImage` placement or `MemoryClass::Private` takes.
+    rebar: Vec<Allocation>,
     /// Imported and exported blocks given back, with the imports' releases, for the block-maker
     /// thread to free, each with its [`Wait`].
     owned: VecDeque<(Given, Wait)>,
@@ -1947,6 +2004,7 @@ struct Carve {
     base: u64,
     mapping: Option<Mapping>,
     device_local: bool,
+    rebar: bool,
     spilled: bool,
     sides: Sides,
 }
@@ -1965,6 +2023,7 @@ impl Carve {
             address: self.address,
             mapping: self.mapping,
             device_local: self.device_local,
+            rebar: self.rebar,
             spilled: self.spilled,
             sides: self.sides,
             own: None,
@@ -2007,6 +2066,7 @@ impl Pool {
                 counters: counters.clone(),
                 private_unit_len: ALLOCATION_LEN,
                 allocations: [Vec::new(), Vec::new()],
+                rebar: Vec::new(),
                 owned: VecDeque::new(),
                 loose: VecDeque::new(),
                 held: VecDeque::new(),
@@ -2064,6 +2124,7 @@ impl Pool {
             granule: GRANULE.max(granularity.next_power_of_two()),
             alignment,
             private_unit_len: AtomicU64::new(ALLOCATION_LEN),
+            rebar_supported: AtomicBool::new(false),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             frees: Mutex::new(Vec::new()),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -2629,6 +2690,90 @@ impl Pool {
         Ok((len, base_align(len, self.alignment, self.granule)))
     }
 
+    /// Whether the dedicated ReBAR buffer-only pool is enabled and backed by a wide
+    /// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` heap.
+    pub(crate) fn supports_rebar(&self) -> bool {
+        self.rebar_supported.load(Ordering::Acquire)
+    }
+
+    /// Takes a block of at least `len` bytes from the dedicated ReBAR buffer-only pool
+    /// (`core.memory_types.ring`, persistently host-mapped). Returns `Ok(None)` when ReBAR is
+    /// unavailable/disabled or when no ReBAR slab can be allocated, letting the caller fall back
+    /// cleanly to a standard `MemoryClass::Private` block.
+    pub(crate) fn take_rebar(
+        &self,
+        core: &Core,
+        len: u64,
+        max: u64,
+    ) -> Result<Option<Memory>, Error> {
+        if !self.supports_rebar() {
+            return Ok(None);
+        }
+        let started = crate::host_time();
+        let (len, align) = self.shape(len, max)?;
+        let want = Want {
+            len,
+            align,
+            image: None,
+        };
+        let (block_id, alloc_id) = {
+            let mut state = self.lock();
+            if state.stop {
+                return Err(Error::Quiesced);
+            }
+            let id = number(&mut state);
+            for a in &mut state.rebar {
+                if let Some(base) = a.take(want, ALLOCATION_LEN) {
+                    a.live += 1;
+                    a.placed += len;
+                    let carve = a.carve(base);
+                    drop(state);
+                    let mem = carve.block(id, MemoryClass::Private, len);
+                    return Ok(Some(self.took(MemoryClass::Private, mem, started, false)));
+                }
+            }
+            (id, allocation_number(&mut state))
+        };
+        let slab_len = len.max(ALLOCATION_LEN);
+        let Some(mut allocation) = make_rebar_allocation(core, slab_len, alloc_id)? else {
+            return Ok(None);
+        };
+        let base = allocation
+            .take(want, ALLOCATION_LEN)
+            .expect("fresh ReBAR slab fits its take");
+        allocation.live = 1;
+        allocation.placed = len;
+        let carve = allocation.carve(base);
+        let mut reclaim = Vec::new();
+        {
+            let mut state = self.lock();
+            if state.stop {
+                drop(state);
+                free_allocation(core, allocation);
+                return Err(Error::Quiesced);
+            }
+            state.rebar.push(allocation);
+            let idle_count = state.rebar.iter().filter(|a| a.live == 0).count();
+            if idle_count > MAX_IDLE_REBAR_SLABS {
+                let mut to_drop = idle_count - MAX_IDLE_REBAR_SLABS;
+                let mut idx = 0;
+                while idx < state.rebar.len() && to_drop > 0 {
+                    if state.rebar[idx].live == 0 && self.reaching.over(state.rebar[idx].wait) {
+                        reclaim.push(state.rebar.remove(idx));
+                        to_drop -= 1;
+                    } else {
+                        idx += 1;
+                    }
+                }
+            }
+        }
+        for old in reclaim {
+            free_allocation(core, old);
+        }
+        let mem = carve.block(block_id, MemoryClass::Private, len);
+        Ok(Some(self.took(MemoryClass::Private, mem, started, true)))
+    }
+
     /// Takes a block of `class` of at least `len` bytes for `core`: the first free range that
     /// fits, in the order the allocations were made, a long allocation only for a take of its own
     /// length; with no Vulkan call. Where none fits, a range of the unit the block-maker thread
@@ -2877,6 +3022,7 @@ impl Pool {
                 len: ALLOCATION_LEN,
                 mapping: None,
                 device_local: !spilled,
+                rebar: false,
                 spilled,
                 charged: 0,
                 free: Ranges::new(ALLOCATION_LEN),
@@ -3309,6 +3455,21 @@ impl Pool {
     /// Takes back a block taken with [`take`](Self::take): its bytes are a free range of its
     /// allocation at once.
     pub(crate) fn give_back(&self, memory: Memory) {
+        if memory.rebar {
+            self.counters
+                .fall_by(MemoryClass::Private.placed_gauge(), memory.len);
+            let mut state = self.lock();
+            if let Some(allocation) = state.rebar.iter_mut().find(|a| a.memory == memory.memory) {
+                allocation.free.give(memory.base, memory.len);
+                allocation.live -= 1;
+                allocation.placed -= memory.len;
+                if allocation.live == 0 {
+                    allocation.idle_since = self.stamp();
+                    allocation.wait = self.reaching.noted();
+                }
+            }
+            return;
+        }
         let class = memory.class;
         // The device tests' gate before the pool's lock, where they set one for this block.
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -3783,6 +3944,7 @@ impl Allocation {
                 .mapping
                 .map(|mapping| Mapping(unsafe { mapping.at(base) })),
             device_local: self.device_local,
+            rebar: self.rebar,
             spilled: self.spilled,
             sides: self.sides,
         }
@@ -3870,6 +4032,9 @@ fn ahead(core: &Core, class: MemoryClass) -> Result<Allocation, Unmade> {
 /// ([`State::unmade`]).
 pub(crate) fn stock(core: &Core) {
     core.pool.set_private_unit_len(private_unit_len(core));
+    core.pool
+        .rebar_supported
+        .store(wide_rebar_supported(core), Ordering::Release);
     // Made ahead of need, as the block-maker thread's are: counted with them.
     make_ahead_here(Some(Arc::clone(&core.submit_calls)));
     for class in MemoryClass::ALL {
@@ -4828,6 +4993,7 @@ fn make_allocation(
         len,
         mapping: None,
         device_local: !took.spilled && core.device_local & (1 << core.memory_type(class)) != 0,
+        rebar: false,
         spilled: took.spilled,
         charged: took.charged,
         free: Ranges::new(len),
@@ -4922,6 +5088,149 @@ fn make_allocation(
         }
     }
     Ok(allocation)
+}
+
+/// Makes a dedicated ReBAR (`core.memory_types.ring`) buffer-only slab of `len` bytes,
+/// persistently mapped for direct CPU copy-in of Managed buffers. Never spills to host RAM and
+/// never touches `MemoryClass::Private` image slabs; returns `Ok(None)` if the ring memory type
+/// is rejected or out of memory so callers fall back seamlessly to standard Private copies.
+fn make_rebar_allocation(
+    core: &Core,
+    len: u64,
+    id: AllocationId,
+) -> Result<Option<Allocation>, Error> {
+    let device = &core.device;
+    let (create, alloc_flags) = match core.capture_replay.is_ok() {
+        true => (crate::replay::POOL_BUFFER, crate::replay::POOL_MEMORY),
+        false => Default::default(),
+    };
+    let info = vk::BufferCreateInfo::default()
+        .flags(create)
+        .size(len)
+        .usage(floor::BUFFER_USAGE)
+        .sharing_mode(vk::SharingMode::EXCLUSIVE);
+    // SAFETY: `len <= core.max_block_len`, device is live.
+    let buffer =
+        unsafe { device.create_buffer(&info, None) }.map_err(Error::vulkan("vkCreateBuffer"))?;
+    // SAFETY: buffer belongs to `device`.
+    let requirements = unsafe { device.get_buffer_memory_requirements(buffer) };
+    let ring_type = core.memory_types.ring;
+    if requirements.memory_type_bits & (1 << ring_type) == 0 {
+        // SAFETY: buffer is unused.
+        unsafe { device.destroy_buffer(buffer, None) };
+        return Ok(None);
+    }
+    let mut flags = vk::MemoryAllocateFlagsInfo::default()
+        .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS | alloc_flags);
+    let mut priority = vk::MemoryPriorityAllocateInfoEXT::default().priority(0.8);
+    let mut allocate_info = vk::MemoryAllocateInfo::default()
+        .allocation_size(requirements.size.max(len))
+        .memory_type_index(ring_type)
+        .push_next(&mut flags);
+    if core.capabilities.memory_priority {
+        allocate_info = allocate_info.push_next(&mut priority);
+    }
+    // SAFETY: ring_type is in `requirements.memory_type_bits`, `bufferDeviceAddress` enabled.
+    let memory = match unsafe {
+        allocate(
+            device,
+            &core.counters,
+            core.max_allocations,
+            &allocate_info,
+            Some(Site::PrivateTake),
+        )
+    } {
+        Ok(memory) => memory,
+        Err(Error::Limit(Limit::MemoryAllocations { .. })) => {
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Ok(None);
+        }
+        Err(ref error) if error.is_out_of_device_memory() => {
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Ok(None);
+        }
+        Err(error) => {
+            unsafe { device.destroy_buffer(buffer, None) };
+            return Err(error);
+        }
+    };
+    let mut allocation = Allocation {
+        id,
+        class: MemoryClass::Private,
+        memory,
+        buffer,
+        address: 0,
+        opaque: Opaque::default(),
+        len,
+        mapping: None,
+        device_local: true,
+        rebar: true,
+        spilled: false,
+        charged: 0,
+        free: Ranges::new(len),
+        sides: Sides::new(len),
+        live: 0,
+        placed: 0,
+        texture: false,
+        idle_since: core.pool.stamp(),
+        wait: Wait::default(),
+        made: (0, 0),
+        retiring: false,
+        reused: false,
+        ahead: false,
+    };
+    core.counters.count(Metric::BlocksMade);
+    core.counters.count_by(Metric::BlockBytesMade, len);
+    core.counters.made_private(len);
+    core.counters
+        .rise_by(MemoryClass::Private.allocation_gauge(), len);
+    // SAFETY: memory is of `ring_type` (accepted by `requirements`), at least `requirements.size`.
+    if let Err(result) = unsafe { device.bind_buffer_memory(buffer, memory, 0) } {
+        free_allocation(core, allocation);
+        return Err(Error::Vulkan {
+            call: "vkBindBufferMemory",
+            result,
+        });
+    }
+    let of = vk::BufferDeviceAddressInfo::default().buffer(buffer);
+    // SAFETY: buffer has `SHADER_DEVICE_ADDRESS` usage and is bound.
+    allocation.address = unsafe { device.get_buffer_device_address(&of) };
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    {
+        allocation.address += core.placed_past;
+    }
+    (core.spans).made(
+        buffer,
+        allocation.address,
+        len,
+        RangeKind::Allocation(id, MemoryClass::Private),
+    );
+    if !allocation.address.is_multiple_of(BASE_ADDRESS) {
+        free_allocation(core, allocation);
+        return Ok(None);
+    }
+    // SAFETY: `ring_type` is `HOST_VISIBLE | HOST_COHERENT` and not yet mapped.
+    match unsafe {
+        device.map_memory(
+            allocation.memory,
+            0,
+            vk::WHOLE_SIZE,
+            vk::MemoryMapFlags::empty(),
+        )
+    } {
+        Ok(pointer) => match NonNull::new(pointer.cast::<u8>()).map(Mapping) {
+            Some(mapping) => allocation.mapping = Some(mapping),
+            None => {
+                free_allocation(core, allocation);
+                return Ok(None);
+            }
+        },
+        Err(_) => {
+            free_allocation(core, allocation);
+            return Ok(None);
+        }
+    }
+    Ok(Some(allocation))
 }
 
 /// The create info of a buffer of `len` bytes and the floor's usage whose memory another API
@@ -5609,6 +5918,7 @@ pub(crate) fn free_all(core: &mut Core) {
             let all = state.shares[index];
             state.moved(class, all, Share::default());
         }
+        allocations.append(&mut state.rebar);
         core.pool.age(&state);
     }
     // The blocks still taken, texture blocks among them, go with their allocations.
@@ -5711,6 +6021,7 @@ mod unit_len_and_long_fit_tests {
             len,
             mapping: None,
             device_local: true,
+            rebar: false,
             spilled: false,
             charged: 0,
             free: Ranges::new(len),
