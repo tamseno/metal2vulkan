@@ -1623,6 +1623,12 @@ pub struct RenderCommandEncoder {
     /// that samples an attachment's other levels then reads the attachment's own too
     /// ([`samples_beside`](Self::samples_beside)).
     contents_ordered: bool,
+    /// The aspects of the pass's depth and stencil attachment whose contents Metal leaves undefined
+    /// to every draw that writes them: the pass's load wrote the attachment whole, and no memory
+    /// barrier came in the pass. A draw then samples the image's other levels and layers beside the
+    /// ones it writes ([`samples_depth_beside`](Self::samples_depth_beside)). A pass cut in two
+    /// loads what it stored, and keeps them.
+    undefined: vk::ImageAspectFlags,
     /// The encoder goes on in a rendering an earlier one drew in (`crate::joined`), and no barrier
     /// has come since: a draw that writes memory ends the rendering for one first, as an earlier
     /// encoder's draws may read what it writes.
@@ -2186,6 +2192,11 @@ impl CommandBuffer {
         } = opened;
         let fresh_pass = fresh_pass && visibility.is_none();
         let begun = joined.is_some();
+        // A rendering an earlier encoder began holds what that one drew.
+        let undefined = match begun {
+            true => vk::ImageAspectFlags::empty(),
+            false => pass.whole_aspects(),
+        };
         let state = joined.unwrap_or_default();
         let (discard, results) = match source {
             Source::New(d) => (
@@ -2289,6 +2300,7 @@ impl CommandBuffer {
             planes_read: false,
             planes_late: false,
             contents_ordered: begun,
+            undefined,
             follows: state.pass_drew,
             read_before: false,
             begun,
@@ -5251,6 +5263,7 @@ impl RenderCommandEncoder {
     fn order_draws(&mut self) -> Result<(), Error> {
         self.building().overs_attachments_ordered();
         self.contents_ordered = true;
+        self.undefined = vk::ImageAspectFlags::empty();
         if self.drew {
             for shadowed in &mut self.shadowed {
                 shadowed.barrier();
@@ -5846,8 +5859,9 @@ impl RenderCommandEncoder {
     /// Before the rendering began, the moves go before it, but where the pass's load clears an
     /// image moved to the feedback layout: the rendering begins first, in the layouts the pass
     /// named, so the barrier orders the clear before the reads. The general layout is the one the
-    /// pass renders the attachment in already ([`samples_beside`](Self::samples_beside)), so the
-    /// attachment moves only where the pass's first barrier is still to come.
+    /// pass renders the attachment in already ([`samples_beside`](Self::samples_beside)), so
+    /// that one moves only where the pass's first barrier is still to come; a depth and stencil
+    /// attachment moves to it from its own ([`samples_depth_beside`](Self::samples_depth_beside)).
     /// For a local read the first begin instead clears in the feedback
     /// layout. Its by-region barrier orders the clear before that read.
     fn attachment_moves(&mut self, moves: Vec<Moved>, local: bool) -> Result<(), Error> {
@@ -5856,6 +5870,7 @@ impl RenderCommandEncoder {
         if !local && (moves.iter()).any(|m| m.to == looped && self.pass.clears(m.image)) {
             self.rendering();
         }
+        let objects = self.general_depth(&moves)?;
         let mut inline = None;
         let mut images = InlineBarriers::new();
         // One an earlier pass left in the feedback layout, in which this one renders it, moves
@@ -5884,7 +5899,11 @@ impl RenderCommandEncoder {
                     };
                     (t.at_home, t.layout) = (false, m.to);
                     let range = t.range();
-                    if from != m.to {
+                    // Depth and stencil can be two targets naming the same image range.
+                    let stated = images.as_slice().iter().any(|barrier| {
+                        barrier.image == m.image && same_range(barrier.subresource_range, range)
+                    });
+                    if from != m.to && !stated {
                         images.push(layout_barrier(m.image, range, from, m.to));
                     }
                     if let Some(vec) = &mut rest_spill {
@@ -5938,7 +5957,7 @@ impl RenderCommandEncoder {
         }
         self.notes_writes = true;
         self.push_filled = false;
-        if inline.is_none() && images.is_empty() && !behind {
+        if inline.is_none() && images.is_empty() && !behind && objects.is_none() {
             return Ok(());
         }
         // Each range is in the layout it moves from: the attachment's in the layout the pass
@@ -5947,7 +5966,11 @@ impl RenderCommandEncoder {
         let barriers = inline
             .as_ref()
             .map_or(images.as_slice(), std::slice::from_ref);
-        self.ordered_by(barriers, |_| {})?;
+        self.ordered_by(barriers, |pass| {
+            if objects.is_some() {
+                pass.objects = objects;
+            }
+        })?;
         if local {
             // The layout change happened outside rendering. The load
             // happens at COLOR_ATTACHMENT_OUTPUT. Only a memory barrier
@@ -5961,6 +5984,43 @@ impl RenderCommandEncoder {
             self.pixel_ordered(vk::AccessFlags2::SHADER_SAMPLED_READ)?;
         }
         Ok(())
+    }
+
+    /// The render pass objects the pass begins with once `moves` have its depth and stencil
+    /// attachment in the general layout, on a device without the feedback loop, whose render pass
+    /// objects name each attachment's layout: made before anything is recorded, so a failed make
+    /// leaves the pass as it was. `None` where the pass has none, or where they name that layout.
+    ///
+    /// Err: [`Error::Vulkan`] where they cannot be made or the command buffer cannot record.
+    fn general_depth(
+        &mut self,
+        moves: &[Moved],
+    ) -> Result<Option<crate::render_pass::Begun>, Error> {
+        let Some(inputs) = self.pass.objects.as_ref().map(|old| old.deferred_inputs) else {
+            return Ok(None);
+        };
+        let general = vk::ImageLayout::GENERAL;
+        let Some((image, was)) = (self.pass.depth.as_ref())
+            .or(self.pass.stencil.as_ref())
+            .map(|t| (t.attachment.image, t.layout))
+        else {
+            return Ok(None);
+        };
+        if was == general || !(moves.iter()).any(|m| m.to == general && m.image == image) {
+            return Ok(None);
+        }
+        let layout = |pass: &mut Pass, to: vk::ImageLayout| {
+            for t in (pass.depth.iter_mut()).chain(&mut pass.stencil) {
+                t.layout = to;
+            }
+        };
+        layout(&mut self.pass, general);
+        let objects = crate::render_pass::begun(&self.core, &self.pass, inputs);
+        layout(&mut self.pass, was);
+        let objects = objects?;
+        objects.resume(&self.core)?;
+        self.building().keep_render_pass(objects.held());
+        Ok(Some(objects))
     }
 
     /// For the device tests: where the encoder's textures may be read, whether or not one is.
@@ -8603,6 +8663,7 @@ impl RenderCommandEncoder {
             planes_read: _,
             planes_late: _,
             contents_ordered: _,
+            undefined: _,
             owed: _,
             moved: _,
             away: _,
@@ -9568,6 +9629,42 @@ impl RenderCommandEncoder {
         self.moved.iter().chain(moves).any(|m| m.image == image)
     }
 
+    /// Has each texture a draw reads of an image that is out of home in the general layout, by its
+    /// own moves (`found`) or an earlier draw's, take the element that names it there
+    /// ([`TextureObject::element_beside`]), a texture of a slot before the one that moves it among
+    /// them; not one read through a shadow.
+    ///
+    /// Err: [`Gap::Draw`] of [`DrawKind::AttachmentRead`] for a texture with no such element;
+    /// [`Error::Vulkan`] where its view cannot be made.
+    fn named_general(&self, found: &AttachmentReads, draws: &Draws) -> Result<(), Error> {
+        let general = |image| {
+            let mut moves = self.moved.iter().chain(&found.moves);
+            moves.any(|m| m.to == vk::ImageLayout::GENERAL && m.image == image)
+        };
+        if self.moved.is_empty() && found.moves.is_empty() {
+            return Ok(());
+        }
+        for &(table, slot, _) in &draws.textures {
+            let Some(texture) = self.tables[table].texture(slot) else {
+                continue;
+            };
+            if texture.texels()
+                || !general(texture.image())
+                || found.shadow_slots.contains(&(table, slot))
+                || draws.queried.binary_search(&(table, slot)).is_ok()
+            {
+                continue;
+            }
+            if texture.element_beside()?.is_none() {
+                return Err(attachment_read(match texture.depth_stencil_read() {
+                    Some(_) => AttachmentReadCause::DepthStencil,
+                    None => AttachmentReadCause::NoShadowView,
+                }));
+            }
+        }
+        Ok(())
+    }
+
     /// Whether a draw samples `texture`, of the image whose level and layers `target` renders,
     /// from the image itself, with nothing copied, on a device that reads attachments through
     /// shadows. Vulkan bars a draw from the subresource its pass renders alone ("it must not be
@@ -9618,6 +9715,40 @@ impl RenderCommandEncoder {
             && target.layout == vk::ImageLayout::GENERAL
             && target.writes_whole(self.pass.reach)
             && (moved || !self.declared.reads(&target.texture))
+    }
+
+    /// Whether a draw that writes `aspect` of the depth and stencil attachment `target` samples
+    /// `texture`, of the same image and that aspect, from the image itself, with nothing copied:
+    /// a level of a pyramid of depths drawn from another one. Vulkan bars the draw from the
+    /// subresource it writes alone (`VUID-vkCmdDraw-None-10796` and `-12339`, `-10797` and
+    /// `-12340` for the stencil; vkspec 1.4.366, 8.10.2), and asks one layout of every
+    /// subresource the view reaches, the general one, as [`samples_beside`](Self::samples_beside)
+    /// says of a colour. So it does where the texture reaches more than the attachment, and Metal
+    /// leaves what the attachment holds undefined to the draw: the pass's load wrote it whole and
+    /// no memory barrier of the pass ordered it ([`undefined`](Self::undefined)). A function that reads
+    /// the attachment there all the same races it under Metal and Vulkan alike.
+    ///
+    /// Not where a resolve of the pass lies in the image's bytes, nor, before the pass `moved` the
+    /// image from a home that is not the general layout, where a read declaration covers it: a
+    /// read beyond the draw's slots names its home.
+    fn samples_depth_beside(
+        &self,
+        texture: &Arc<TextureInner>,
+        target: &Target,
+        aspect: vk::ImageAspectFlags,
+        moved: bool,
+    ) -> bool {
+        let a = &target.attachment;
+        let bytes = texture.texel_bytes_in();
+        let resolved =
+            self.pass.resolving && (self.pass.resolves()).any(|r| bytes.meet(&r.texture));
+        self.undefined.contains(aspect)
+            && !resolved
+            && !texture.reaches_alone(a.level, a.layer, a.layers)
+            && texture.image() == a.image
+            && (moved
+                || a.home == vk::ImageLayout::GENERAL
+                || !self.declared.reads(&target.texture))
     }
 
     /// Whether a fragment function's read of the pass's colour attachment `target` can be in
@@ -9764,12 +9895,19 @@ impl RenderCommandEncoder {
                 continue;
             }
             // A depth or stencil attachment is read from any function where the pass attaches the
-            // aspect read-only, which every draw that writes neither lets it.
+            // aspect read-only, which every draw that does not write it lets it; and one the draw
+            // writes, beside the level and layers it writes (`samples_depth_beside`).
             if let Some(aspect) = texture.depth_stencil_read() {
-                if self.written_aspects().intersects(aspect) {
+                let written = reaches && self.written_aspects().intersects(aspect);
+                if written && !self.samples_depth_beside(texture, target, aspect, moved) {
                     return Err(attachment_read(AttachmentReadCause::DepthStencil));
                 }
-                found.still |= aspect;
+                if written && !moved && a.home != vk::ImageLayout::GENERAL {
+                    found.moves.push(Moved::beside(texture));
+                }
+                if !written {
+                    found.still |= aspect;
+                }
                 continue;
             }
             // Without the loop, only an attachment of the same image, disjoint from this fixed
@@ -9862,6 +10000,7 @@ impl RenderCommandEncoder {
                 }
             }
         }
+        self.named_general(&found, draws)?;
         let color_of = |color| (self.pass.colors.get(color as usize)).and_then(Option::as_ref);
         let fetched = || {
             Err(Error::Unsupported(Gap::Draw {
@@ -12690,6 +12829,18 @@ impl IntoIterator for AroundRanges {
     fn into_iter(self) -> Self::IntoIter {
         self.items.into_iter().take(self.len)
     }
+}
+
+/// Whether two ranges name the same level, layers and aspects.
+fn same_range(a: vk::ImageSubresourceRange, b: vk::ImageSubresourceRange) -> bool {
+    let key = |r: vk::ImageSubresourceRange| {
+        (
+            r.aspect_mask,
+            [r.base_mip_level, r.level_count],
+            [r.base_array_layer, r.layer_count],
+        )
+    };
+    key(a) == key(b)
 }
 
 /// `whole` but `rendered`, one level and its layers: at most four ranges, and `whole` where

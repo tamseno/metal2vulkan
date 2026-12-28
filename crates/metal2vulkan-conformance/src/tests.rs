@@ -2255,6 +2255,94 @@ impl Case for StoppedCase {
     }
 }
 
+/// A case that ends by an [`Abort`] of its own and records no site for the failure still reads as
+/// refused, at a site that names where it stopped. It read as announced: a run that stopped is
+/// told no difference for the sites it never reached, and nothing else of it said why it stopped.
+/// Three cases passed so on a runtime that refused every one of their draws.
+#[test]
+fn a_run_that_stops_at_no_site_is_refused_all_the_same() {
+    /// The case that stops, with the site of its abort left out, or holding other words.
+    struct Bare(StoppedCase, Option<Value>);
+    impl Case for Bare {
+        fn name(&self) -> &'static str {
+            self.0.name()
+        }
+        fn metal_source(&self) -> MetalSource {
+            self.0.metal_source()
+        }
+        fn inputs(&self) -> Result<Vec<Input>, String> {
+            self.0.inputs()
+        }
+        fn run(&self, side: &mut dyn Side, sites: &mut Sites) -> Result<(), Abort> {
+            let mut all = Sites::new();
+            let stopped = self.0.run(side, &mut all);
+            let told = all.finish().root.children.into_iter();
+            for node in told.filter(|node| stopped.is_ok() || node.name != STOPS) {
+                sites.push(node);
+            }
+            if let (Err(_), Some(words)) = (&stopped, &self.1) {
+                sites.value(STOPS, words.clone());
+            }
+            stopped
+        }
+    }
+    let case = Bare(StoppedCase::new("stopped-at-no-site", true), None);
+    let recording = recording_of(&case, case.0.metal(), 3);
+
+    let mut refusing = StubSide::new(Vec::new()).refusing(
+        "pipeline",
+        Failure::named("Error::Invalid", "the runtime refuses this pipeline"),
+    );
+    let refused = replay_against(&case, &mut refusing, &recording).unwrap();
+    let Verdict::Refused { at, .. } = &refused.verdict else {
+        panic!("{}", refused.verdict);
+    };
+    let [printed] = at.as_slice() else {
+        panic!("one site, where the run stopped: {at:?}");
+    };
+    assert!(printed.starts_with("case/stopped/stops: "), "{printed}");
+    assert!(printed.contains("Error::Invalid"), "{printed}");
+
+    // A case that says it at the site in words of its own is refused there alone.
+    let words = Value::err(Value::unit_variant("NotMade"));
+    let mut refusing = StubSide::new(Vec::new()).refusing(
+        "pipeline",
+        Failure::named("Error::Invalid", "the runtime refuses this pipeline"),
+    );
+    let said = Bare(
+        StoppedCase::new("stopped-in-its-own-words", true),
+        Some(words),
+    );
+    let refused = replay_against(
+        &said,
+        &mut refusing,
+        &recording_of(&said, said.0.metal(), 3),
+    );
+    let Verdict::Refused { at, .. } = refused.unwrap().verdict else {
+        panic!("refused in the case's own words");
+    };
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert!(at[0].starts_with("case/stops: "), "{at:?}");
+
+    // The venue's own gap stays its own outcome, and is no longer read as announced.
+    let mut lacking = Failure::named("Error::Unsupported", "no pipeline of that shape");
+    lacking.lacks = Some("the device enables no such capability".to_owned());
+    let mut lacks = StubSide::new(Vec::new()).refusing("pipeline", lacking);
+    let replayed = replay_against(&case, &mut lacks, &recording).unwrap();
+    assert_eq!(
+        replayed.verdict.word(),
+        "lacks-feature",
+        "{}",
+        replayed.verdict
+    );
+
+    // A run that answers everything holds no such site.
+    let mut whole = StubSide::new(Vec::new());
+    let replayed = replay_against(&case, &mut whole, &recording).unwrap();
+    assert!(replayed.verdict.is_compliant(), "{}", replayed.verdict);
+    assert!(!(replayed.ours.root.children.iter()).any(|node| node.name.starts_with("stopped/")));
+}
+
 /// A refusal of **ours** at a site the run carried on past outranks the venue's own gap at the
 /// site that stopped it, and the ledger can name it.
 ///
@@ -4087,16 +4175,16 @@ const RX_550_ALONE: [&str; 29] = [
 /// slot, where the RTX 3090 (NVIDIA 620.85.02) does not, in the same modules: jobs 121654 and
 /// 121619. So it does the `half` unpacked from an 8-bit code, jobs 123648 and 123903, and from a
 /// ten-bit one, which the RTX 2080 (NVIDIA 620.85.02) does not: job 136608. It alone loses stencil
-/// beside a depth level that was written: jobs 130078, 130220 and 130439. Two cases of the option
-/// pairs show that fault again (148100), and the RTX 2080 answers them as Metal (148099); the RTX
-/// 3090 stands beside it by the first three jobs and has not run the two. In six more cases it
+/// beside a depth level that was written: jobs 130078, 130220 and 130439. A case of a stencil of its
+/// own in each level shows that fault again (191684) and the RTX 2080 answers it as Metal (191405),
+/// and so do two cases of the option pairs (148100 and 148099); the RTX 3090 stands beside it by the
+/// first three jobs and has not run these three. In six more cases it
 /// keeps the rounding of a conversion to `half` and back, sums a dot product as Metal does, and
 /// packs Metal's sRGB code, where the RTX 2080 does not: jobs 132191 and 131757. The Radeon 780M
 /// has unified memory as Metal's GPU has, and the RX 7900 XTX has not; and it takes a heap's depth
-/// texture at an offset of 64 KiB, where the RX 7900 XTX asks for 128: jobs 146727 and 146728. The
-/// RTX 5080 alone loses a value of one kernel of SIMD groups drawn by lot, which the RTX 2080 and the
-/// RTX 3090 answer as Metal: jobs 188483, 190172 and 189863.
-const AS_METAL: [(&str, &str); 21] = [
+/// texture at an offset of 64 KiB, where the RX 7900 XTX asks for 128: jobs 146727 and 146728. It
+/// loses depths of two pyramids that the RX 7900 XTX answers as Metal: jobs 192019 and 192164.
+const AS_METAL: [(&str, &str); 23] = [
     ("texture-routes-slots", "RTX 5080"),
     ("program-kernel-pixel-types-narrow-wide", "RTX 5080"),
     ("program-hlf-half-buffer", "RTX 5080"),
@@ -4108,6 +4196,8 @@ const AS_METAL: [(&str, &str); 21] = [
     ("ten-bit-codes-unpacked", "RTX 5080"),
     (STENCIL_BESIDE_DEPTH, "RTX 3090"),
     (STENCIL_BESIDE_DEPTH, "RTX 2080"),
+    (STENCIL_OF_EACH, "RTX 3090"),
+    (STENCIL_OF_EACH, "RTX 2080"),
     ("option-pairs-transfer-into", "RTX 3090"),
     ("option-pairs-transfer-into", "RTX 2080"),
     ("option-pairs-transfer-out", "RTX 3090"),
@@ -4116,11 +4206,11 @@ const AS_METAL: [(&str, &str); 21] = [
     ("option-pairs-transfer-into", "780M"),
     ("option-pairs-transfer-out", "780M"),
     ("option-pairs-transfer-across", "780M"),
-    (SIMD_GROUPS_MEET, "RTX 3090"),
-    (SIMD_GROUPS_MEET, "RTX 2080"),
+    ("depth-pyramid-levels-from-a-uniform", "RX 7900 XTX"),
+    ("depth-pyramid-levels-beside-a-stencil", "RX 7900 XTX"),
 ];
-const SIMD_GROUPS_MEET: &str = "simd-groups-part-and-meet-without-optimization";
 const STENCIL_BESIDE_DEPTH: &str = "depth-written-in-one-level-or-slice-then-tested";
+const STENCIL_OF_EACH: &str = "stencil-written-in-each-level-or-slice-then-tested";
 
 /// Each case of `rows` that names some cards of a family of [`ALIKE`] and not the others, with the
 /// cards it leaves out but for [`AS_METAL`]'s.

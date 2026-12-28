@@ -1516,7 +1516,7 @@ discard the bytes ("If the old layout is VK_IMAGE_LAYOUT_UNDEFINED, the contents
 be discarded", section 7.1.1), and host memory has no other side whose release an acquire could
 match ("Importing memory from a host pointer shares ownership of the memory between the host and the
 Vulkan implementation", section 11.2.6). So the image's one move home goes between a copy of the
-bytes bound under it into a Private block of the runtime's and a copy of them back, inside the
+texture's texels into a Private block of the runtime's and a copy of them back, inside the
 make: the make has the upload that holds them go at once, in the submit thread's next submission,
 and returns once that upload completed. That submission is the runtime's own where no queue's group
 goes at that turn; otherwise it is a group's, the upload in a batch of its own ahead of the group's
@@ -1531,35 +1531,37 @@ records a barrier from every earlier
 command's writes (earlier submissions on the runtime's one queue among them) to the save, the save,
 the move in a barrier that waits for the save's reads, the write-back, and a barrier from it to
 every later command and the host. Nothing of the consumer's runs between the save and the
-write-back. The bytes the host wrote before the make, and those the commands submitted before it
-wrote, are what the image holds after it (the save runs on the GPU after the submission, section
-7.9), and a host write once the make returns is the program's, which no later submission from any
-queue touches. Metal's make touches no bytes, and a CPU write to a Shared buffer that no pending GPU
-command uses is defined; a save and write-back at a later submission would let one thread's commit
-revert another thread's write. The make waits for the GPU work already submitted. Its wait
-for the batch returns only once the batch completed or the device is lost: a `vkWaitSemaphores` that
-fails for want of memory or with `VK_ERROR_UNKNOWN` leaves the batch pending, so the call is made
-again, and no write-back runs after the make returns, with an error or without. The two
-copies count under `OverCause::HostMemoryRestore` (a cause of their own, so that
-`OverCause::HostMemory` counts a copied texture's copies at its uses alone),
-each of the bytes bound under the image (and in `over_copies`, `over_copies_imported` and
-`bytes_copied`), the block goes back once the upload retires, and the texture counts in
-`Metrics::textures_in_place_over_imports` at its making. From then on the image stays in the general
-layout, a host-accessible alias of the buffer (section 12.11): a later use copies nothing, and the
-host and the device see each other's writes through it as through the buffer. While the make runs,
-a host write to those bytes from another thread may be lost and a host read of them may see them
-undefined (Known gaps of memory blocks). On a discrete or virtual device the texture is the counted
-copy below, since
-its shaders would read the host's memory across the device's link at each use, slower there than the
-copy (Known gaps of memory blocks).
+write-back. Both copy the texels alone, row by row: no byte between two rows and none behind the
+last one, which are the program's, and a CPU that writes them while the make runs loses nothing.
+(Vulkan lets the move write "all memory bound to the image subresource range", section 7.6, and so
+those bytes too, where the image's memory holds them.) The bytes the host wrote before the make,
+and those the commands submitted before it wrote, are what the image holds after it (the save runs
+on the GPU after the submission, section 7.9), and a host write once the make returns is the
+program's, which no later submission from any queue touches. Metal's make touches no bytes, and a
+CPU write to a Shared buffer that no pending GPU command uses is defined; a save and write-back at a
+later submission would let one thread's commit revert another thread's write. The make waits for the
+GPU work already submitted. Its wait for the batch returns only once the batch completed or the
+device is lost: a `vkWaitSemaphores` that fails for want of memory or with `VK_ERROR_UNKNOWN` leaves
+the batch pending, so the call is made again, and no write-back runs after the make returns, with an
+error or without. The two copies count under `OverCause::HostMemoryRestore` (a cause of their own,
+so that `OverCause::HostMemory` counts a copied texture's copies at its uses alone), each of the
+texels' bytes (and in `over_copies`, `over_copies_imported` and `bytes_copied`), the block goes back
+once the upload retires, and the texture counts in `Metrics::textures_in_place_over_imports` at its
+making. From then on the image stays in the general layout, a host-accessible alias of the buffer
+(section 12.11): a later use copies nothing, and the host and the device see each other's writes
+through it as through the buffer. While the make runs, a host write to a texel from another thread
+may be lost and a host read of one may see it undefined (Known gaps of memory blocks). On a discrete
+or virtual device the texture is the counted copy below, since its shaders would read the host's
+memory across the device's link at each use, slower there than the copy (Known gaps of memory
+blocks).
 
 The caller's fence. `Buffer::new_texture_in_place_fenced` makes the texture as
 `new_texture_in_place` does, and takes a `RestoreFence`, two calls of the caller's that the runtime
 makes on this make alone, the one that restores, on the make's thread. In order: the make waits for
 the GPU work already submitted, calls `before`, adds the image's move home to the upload, flushes
 it, waits for the batch that carries it, and calls `after`. Between `before` and `after` the runtime
-saves, moves and writes back the block's bytes, so a host write to them in that span is lost, and a
-host read of them then may see them undefined. The span holds the upload's batch and the GPU work
+saves, moves and writes back the texels, so a host write to one in that span is lost, and a
+host read of one then may see it undefined. The span holds the upload's batch and the GPU work
 submitted ahead of it since the make's first wait. It holds no command buffer of a group that goes
 in the same submission. Each restoring make counts in `Metrics::restoring_makes` once its wait
 returns, with its two waits apart: `restoring_make_drain_nanos`, the fenced make's wait for the GPU
@@ -2392,14 +2394,14 @@ exported block, an exported surface in either form, and a Direct3D 11 import.
   The RX 550 was not run.
 
   In place (Imported blocks) it costs one pair of counted copies in its life, where Metal copies
-  nothing: the save and the write-back of the bytes bound under its image around its move out of
+  nothing: the save and the write-back of its texels' bytes around its image's move out of
   the undefined layout, the layout Vulkan makes such an image start in
   (`VUID-vkBindImageMemory-memory-02989`, `VUID-VkImageCreateInfo-pNext-01443`) and lets that move
   discard the bytes. The make runs the pair in the submit thread's next submission, its own or, in a
   batch of its own ahead of the group's command buffers, a group's, and returns once that batch
   completed (Imported blocks), so a host write before the make, or after it returns, holds. A
-  host write to those bytes from another thread while the make runs may be lost, and a host read
-  of them then may see them undefined, where Metal's make touches no bytes; the make waits for the
+  host write to a texel from another thread while the make runs may be lost, and a host read of
+  one then may see it undefined, where Metal's make touches no bytes; the make waits for the
   GPU work already submitted, as well as for its own. A caller that can have such a writer gives
   the make a `RestoreFence` (Imported blocks) and fences the writer between its `before` and
   `after`, which hold the save, the move and the write-back. The pair copies the texture's bytes
@@ -3983,13 +3985,18 @@ same colour with the larger mantissas.
   formats, at 2 bytes a texel and at 4, leaves wrong bytes: the driver takes it through a buffer it
   lays out for one sample (`copy_through_buffer`). It is not refused there. A copy between two
   textures of one format is right.
-- NVIDIA's Linux driver 615.71.09 keeps the stencil that a render pass writes to a level past the
-  first of a `Depth32Float_Stencil8` or `Depth24Unorm_Stencil8` texture from everything but later
-  stencil tests: one driver of one card so far (an RTX 5080 Laptop GPU; an RTX 2080 and an RTX 3090
-  at 620.85.02 are right). There a blit's copy of such a level's stencil, and a function that reads or samples it,
-  answer what the level held before the pass: 0 in a new texture. The level's depth, level 0, every
-  slice of a texture of one level, `Stencil8`, and a stencil that a copy into the level wrote are
-  right. Nothing is refused and nothing stands in.
+- NVIDIA's Linux driver 615.71.09 writes the stencil of every level of a `Depth32Float_Stencil8` or
+  `Depth24Unorm_Stencil8` texture at level 0's place when a render pass writes it: one driver of one
+  card so far (an RTX 5080 Laptop GPU; an RTX 2080 and an RTX 3090 at 620.85.02 are right). After a
+  pass on a level past the first, by its clear or by a draw, level 0's texels from its corner to that
+  level's width and height hold the pass's stencil in place of their own (a quarter of level 0 after
+  one on level 1), until a pass writes them again; the level itself keeps what it held before the
+  pass, 0 in a new texture. A blit's copy and a function that reads or samples the stencil answer
+  that. A later pass's stencil test reads level 0's place too, whichever level it is on, so it finds
+  a level's own stencil only until a pass writes another's. The depths, every slice of a texture of
+  one level, `Stencil8`, a stencil that a copy into the level wrote, and level 0 beside passes on
+  other levels with no stencil attachment are right. No usage or creation flag of the image changes
+  it. Nothing is refused and nothing stands in.
 - A multisample `Depth32Float_Stencil8` texture that is no render target, whose image takes the
   attachment usage for its zeroing (Memory blocks and buffers), holds the depth compression's
   metadata too on a device that then keeps some. At 4 samples and sizes from 16 x 16 to
@@ -9761,6 +9768,17 @@ cache is answered compile-required on both.
   declaration (`use_resource`, `use_heap`) covers the image before the pass moved it, as a read
   beyond a draw's slots names the texture's home layout, where the pass renders the attachment in
   another layout, and where the fetch tail is absent or full.
+- Beside the depth or the stencil a draw writes, on every device: a draw whose state writes the
+  attached level samples the image itself through a texture that reaches that level and others, as
+  each pass of a pyramid of depths, down or up, samples the whole of it and writes one level. It is
+  the rule of the colours above, on devices with the feedback loop too, as a depth takes no feedback
+  usage: the general layout (VUID-vkCmdDraw-None-10796 and -12339, -10797 and -12340 for the
+  stencil), an image at home there moving nowhere, another once a pass and home at its end, and only
+  where the pass's load wrote the level whole and no memory barrier came in the pass. Where the pass
+  loaded the level or a barrier came, Metal defines what the function reads there, no device reads it
+  in a draw that writes it, and the draw is refused (`AttachmentReadCause::DepthStencil`, Known gaps
+  of render encoders). A texture view of the levels the function reads, without the attached one, is
+  no such read, and reads them in every pass.
 - Through a copy, on a device without the feedback loop where the read is neither beside what the
   pass renders (above) nor in place (below),
   and for a surface plane or a texture in
@@ -10332,7 +10350,10 @@ cache is answered compile-required on both.
   (`AttachmentRead`, its `AttachmentReadCause` naming why): on every device, with the attachment
   feedback loop or without it, a written one, one of the
   depth or the stencil of the pass's attachment by a draw whose own depth and stencil state writes
-  it (`DepthStencil`; a draw that does not write it reads it, Render encoders), one of a texture
+  it, where the pass loaded it or a memory barrier came in the pass (`DepthStencil`; a draw that does
+  not write it reads it, and one of a pass that cleared it samples the image's other levels and
+  slices, Render encoders; a texture view of the levels and slices the function reads, without the
+  attached ones, reads them in every pass), one of a texture
   that shares its storage with another attachment (`SharedImage`): two planes of one surface, two
   textures in place over one buffer whose bytes meet (one over other bytes of the buffer than the
   attachments' reads its own, and none of them), two over one heap range, two depth planes of a 3D
@@ -11016,7 +11037,10 @@ of its command buffer reads: a render pass's end orders its writes before every 
   indices in two blocks (or in two 4 GiB parts of one), are runs of their own. The command does not keep its index buffer, as Metal's does
   not: a strip whose indices' block is gone when the execution is encoded draws nothing, where Metal
   defines nothing. Giving an executed command's strip indices in another block before that command
-  buffer commits is refused as another primitive type is (`IndirectCommandsKind::StateAfterExecution`).
+  buffer commits is refused as another primitive type is (`IndirectCommandsKind::StateAfterExecution`). An
+  execution of indexed lists binds an index buffer first too, once in a command buffer that has bound
+  none: from GFX11 on, RADV otherwise lets a list restart where a strip of the command buffer before
+  it, in the same submission, did.
 - `BlitCommandEncoder::copy_indirect_commands_to_buffer` copies the records of a range of commands
   into a buffer of the program's, and the `CommandRecords` it answers reads them there once the
   command buffer completed: each command's draw, the device addresses of its buffers, its strides,

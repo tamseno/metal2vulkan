@@ -88,6 +88,7 @@ pub mod command_edits_by_lot;
 pub mod command_frames;
 pub mod command_pipelines;
 pub mod command_queues;
+pub mod commands_behind_draws;
 pub mod compositor_frames;
 pub mod compositor_layers;
 pub mod compressed_blits;
@@ -118,6 +119,7 @@ pub mod depth_hand_overs;
 pub mod depth_layers;
 pub mod depth_past_range;
 pub mod depth_past_unit;
+pub mod depth_pyramids;
 pub mod depth_qualifiers;
 pub mod depth_resolve_pairs;
 pub mod depth_stencil_copies;
@@ -818,6 +820,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(volume_frames::all()),
         boxed(many_command_buffers::all()),
         boxed(command_frames::all()),
+        boxed(commands_behind_draws::all()),
         boxed(fold_frames::all()),
         boxed(mesh_frames::all()),
         boxed(patch_frames::all()),
@@ -851,6 +854,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed([fetch_commands::FetchCommands]),
         boxed([color_chains::ColorChains]),
         boxed([pyramid_steps::PyramidSteps]),
+        depth_pyramids::all(),
         boxed(srgb_fetch::all()),
         boxed(shader_handles::all()),
         boxed(shader_words::all()),
