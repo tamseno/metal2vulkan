@@ -683,6 +683,12 @@ for info in sampling.functions() {
   (module `reflection`). It is `None` for a metallib function whose library carries no reflection,
   where Metal answers nil. An argument whose Metal answer was not measured is
   `Unsupported(Feature::Reflection)`.
+- A buffer whose type AIR does not name, as Apple's OpenGL front end leaves them, answers
+  everything else that is stated of it: place, access, use, size, alignment and, where it has them,
+  a structure's members. Its data type is then `DataType::None`, as it is for `void`. Metal gives no
+  answer for such a function. A buffer that states no size either, and a texture or an attribute
+  whose type is not named, are `Unsupported(Feature::Reflection)`; the function translates, and a
+  pipeline is made of it, all the same.
 - A pipeline descriptor's `reflection(&budget)` answers what the `reflection:` out-parameter of
   Metal's creation call does.
 - A struct that points to its own type, or to one that leads back to it (a list, a tree), answers
@@ -4423,11 +4429,10 @@ named states the rule in full.
   the Metal Shading Language specification do not declare, and no family, feature set or property
   tells a program about it. Metal makes a sampler state of it on every Mac measured, and what a
   sample through it reads is the Mac's: an Apple M3 Max (macOS 27.0.1) filters it over a footprint
-  wider than one texel, the answer the conformance case `sampler-cubic-filter` records; a Radeon
-  Pro 5300M and an Intel UHD Graphics 630 (macOS 26.7.1) read the nearest texel, read once with
-  that case's inputs and held in no recording. The runtime makes the state and
-  filters it as nearest on every device, the x86 Macs' answer: its device sampler and its sampler
-  word are the nearest filter's (`SamplerMinMagFilter::Cubic`). A guest's raw 2 reaches the
+  wider than one texel; a Radeon Pro 5300M and an Intel UHD Graphics 630 (macOS 26.7.1) read the
+  nearest texel. No conformance case compares a value no document declares. The runtime makes the
+  state and filters it as nearest on every device, the x86 Macs' answer: its device sampler and its
+  sampler word are the nearest filter's (`SamplerMinMagFilter::Cubic`). A guest's raw 2 reaches the
   runtime as that variant. A constexpr sampler of `filter::bicubic` is another path, sampled
   through Metal's bicubic filter (section 1, `PushField::BicubicTexels`).
 - **A constexpr sampler's own `bias(value)` is added to the level of every sample.** The Metal
@@ -4788,17 +4793,16 @@ named states the rule in full.
 
 **Thread memory**
 
-- **An index past the end of an array field of a local struct does not reach its neighbouring
-  fields; undefined in MSL.** Where a function indexes an array of its own thread-space variable
-  (a field of a struct, or the whole variable) at an index only the run knows, through a
-  `getelementptr` whose run-time index steps over that array's elements and whose address is
-  only loaded from or stored to, the translator takes the access to stay inside the array, as the
-  Metal Shading Language leaves an index past an array's end undefined. So a struct that holds
-  such an array beside pointers or texture and sampler handles keeps them apart from it, and is
-  translated where it was refused. A read past the end reads zero and a write is dropped, in the
-  private arena as in a variable of its own, as an access past a private array is: the access
-  reaches no word, the array's own or another's. Metal's own access past the end reaches whatever
-  bytes follow the array: a neighbouring field or another variable.
+- **An index past the end of a local array of pointers or handles reads null and writes nothing;
+  undefined in MSL.** Where a function indexes such an array of its own thread-space variable (a
+  field of a struct, or the whole variable) at an index only the run knows, through a
+  `getelementptr` whose run-time index steps over that array's elements and whose address is only
+  loaded from or stored to, the translator takes the access to stay inside the array, as the Metal
+  Shading Language leaves an index past an array's end undefined, and so keeps the array apart from
+  the struct's other fields. Metal's own access past the end reaches whatever bytes follow the
+  array. An index into an array of data may lead past it, as a walk of a structure's bytes through a
+  `char` pointer does: it reaches the field its offset names, as in Metal's memory, a pointer's or
+  a handle's own bytes among them.
 
 **Threadgroup memory**
 

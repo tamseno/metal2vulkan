@@ -3,7 +3,7 @@
 use crate::alias::Placement;
 use crate::arena;
 use crate::away::{self, Away};
-use crate::bound::{null, Descriptor};
+use crate::bound::{null, Descriptor, Size};
 use crate::buffer::{Buffer, BufferInner, BufferObject};
 use crate::command::{Again, Building, CommandBuffer, Owed};
 use crate::command_dispatch::{self, CommandRun};
@@ -2313,7 +2313,7 @@ impl ComputeCommandEncoder {
                         building.count(Metric::PrivateArenaPieces);
                     }
                     first = false;
-                    let pipeline = (vk_pipeline, interface.planes);
+                    let pipeline = (vk_pipeline, interface.arrays, interface.planes);
                     match twin == vk::Pipeline::null() {
                         true => building.record_dispatch(
                             core,
@@ -2363,7 +2363,7 @@ impl ComputeCommandEncoder {
                     .fill((interface, self.facts.filled), facts, past, ids, regions);
                 self.facts.filled = true;
                 let building = recording(&mut self.building);
-                let pipeline = (vk_pipeline, interface.planes);
+                let pipeline = (vk_pipeline, interface.arrays, interface.planes);
                 building.record_dispatch(core, pipeline, &mut self.parameters, &launch)?;
                 // As behind a direct one's pieces.
                 if interface.private_arena.is_some() {
@@ -2387,7 +2387,7 @@ impl ComputeCommandEncoder {
                     (&[0; 32], 0, own),
                 );
                 self.parameters.command_fields(interface, commands);
-                let pipeline = (vk_pipeline, interface.planes);
+                let pipeline = (vk_pipeline, interface.arrays, interface.planes);
                 for (record, mut launch, counts) in commands.launches() {
                     self.parameters.command_record(interface, [record, counts]);
                     // Each reuses the slots of those before it, as a direct dispatch's pieces do.
@@ -4239,7 +4239,7 @@ impl Building {
     fn record_either(
         &mut self,
         core: &Core,
-        pipeline: (vk::Pipeline, bool),
+        pipeline: (vk::Pipeline, bool, bool),
         twin: vk::Pipeline,
         parameters: &mut Parameters,
         groups: [u32; 3],
@@ -4254,21 +4254,26 @@ impl Building {
         // SAFETY: as the dispatch recorded: the twin is a pipeline of the same layout and interface,
         // so it takes the sets and the window bound; its arguments lie in the ring.
         unsafe {
-            self.bind_compute(core, command, twin);
+            self.bind_compute(
+                core,
+                command,
+                (twin, Size::of(parameters.views.len()), pipeline.1),
+            );
             (core.device).cmd_dispatch_indirect(command, words.buffer, words.offset);
         }
         self.keep_either(either);
         Ok(())
     }
 
-    /// Binds `pipeline` where it is not bound, and set 2 where `planes` (its layout's, the
-    /// second-plane array) and the command buffer has not, writes the parameters' ring block and
+    /// Binds `pipeline` where it is not bound, set 1 where `arrays` (its layout's, the texture and
+    /// sampler arrays) and set 2 where `planes` (the second-plane array) and the command buffer has
+    /// not, writes the parameters' ring block and
     /// its address, pushes the window, and records the dispatch, on `core`, the recording's
     /// device.
     fn record_dispatch(
         &mut self,
         core: &Core,
-        (pipeline, planes): (vk::Pipeline, bool),
+        (pipeline, arrays, planes): (vk::Pipeline, bool, bool),
         parameters: &mut Parameters,
         launch: &Launch,
     ) -> Result<(), Error> {
@@ -4290,7 +4295,9 @@ impl Building {
         // push range, of `PUSH_STAGES`; every buffer a view names is bound in the encoder's slots,
         // which the command buffer keeps, or is the ring's.
         unsafe {
-            self.bind_compute(core, command, pipeline);
+            if self.bound != Some(pipeline) {
+                self.bind_compute(core, command, (pipeline, Size::of(views.len()), arrays));
+            }
             if planes {
                 self.bind_planes(core, command, vk::PipelineBindPoint::COMPUTE)?;
             }

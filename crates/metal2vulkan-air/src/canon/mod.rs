@@ -212,6 +212,7 @@ mod table_copy;
 mod tests;
 mod unroll;
 mod vector_data;
+mod wide_integers;
 mod wide_switch;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -615,6 +616,9 @@ pub fn specialize_dynamic(
             None => None,
         };
         erase_functions(&mut parts, reached.as_deref(), &emap, m)?;
+        // Integers of more than 64 bits as the 32-bit words they stand for, before any pass reads a
+        // body.
+        wide_integers::narrowed(&mut parts, reached.as_deref(), m)?;
         // Each called function's own thread memory read as values, and its choices among constant
         // loads as one load, before its calls copy it.
         read_values(&mut parts, reached.as_deref(), func, m)
@@ -626,13 +630,14 @@ pub fn specialize_dynamic(
     // or, where that is not enough, keeps those with many callers as one body each.
     if recursion.is_none() && matches!(ep.stage, Stage::Kernel { .. }) {
         scoped(m, |m, held| {
-            if share::reads_immediates(&parts.funcs, &parts.types, func, m, held)? {
+            if share::reads_immediates(&parts.funcs, (&parts.types, &parts.consts), func, m, held)?
+            {
                 read_own(&mut parts, func, &mut None, m, held)?;
             }
             merge::merge(&mut parts, &stubs, func, m, held)
         })?;
         recursion = scoped(m, |m, held| {
-            let shared = share::choose(&parts.funcs, &parts.types, func, m, held)?;
+            let shared = share::choose(&parts.funcs, (&parts.types, &parts.consts), func, m, held)?;
             shared
                 .map(|(shared, deep)| {
                     let shared = (shared.as_slice(), deep);

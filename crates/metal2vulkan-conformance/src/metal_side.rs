@@ -70,6 +70,7 @@ use crate::mesh_descriptors::{
     DescriptorLimits as MeshDescriptorLimits, DescriptorSpec as MeshDescriptorSpec,
     MeshDescriptorFacts, SuppliedLists as MeshSuppliedLists, AWAY as MESH_AWAY,
 };
+use crate::metal_tools::xcrun;
 use crate::pass_descriptors::{
     AttachmentFacts, Indices, Numbers, PassDescriptorFacts, PassSpec, Reads, Row, Shape,
     ASSIGNED_COLOR, DEPTH_AT, MUTATED_AFTER, READ_COLORS as PASS_COLORS, STENCIL_AT, SWEPT_COLOR,
@@ -130,13 +131,14 @@ use metal2vulkan::metal::{
     PatchType, PixelFormat, ReadWriteTextureTier, RenderStages,
 };
 use objc2::rc::Retained;
-use objc2::runtime::ProtocolObject;
+use objc2::runtime::{AnyObject, ProtocolObject};
 use objc2::{AnyThread, ClassType};
 use objc2_foundation::{
     NSArray, NSDictionary, NSError, NSNumber, NSObjectProtocol, NSRange, NSString, NSUInteger,
     NSURL,
 };
 use objc2_metal::MTLBlitOption;
+use objc2_metal::MTLCopyAllDevices;
 use objc2_metal::MTLGPUFamily;
 use objc2_metal::{
     MTLAccelerationStructure, MTLAccelerationStructureCommandEncoder,
@@ -859,6 +861,30 @@ fn metal_pointer(held: &MTLPointerType, depth: u32) -> Answer<PointerFacts> {
     })
 }
 
+/// The one Metal device of this Mac whose name or class holds `wanted`. Two drivers of one card
+/// name it alike, and their classes tell them apart.
+fn device_named(wanted: &str) -> Result<Retained<ProtocolObject<dyn MTLDevice>>, String> {
+    let mut labels = Vec::new();
+    let mut found = Vec::new();
+    for device in MTLCopyAllDevices().iter() {
+        let object: &AnyObject = (*device).as_ref();
+        let class = object.class().name().to_string_lossy();
+        let label = format!("{} ({class})", device.name());
+        if label.contains(wanted) {
+            found.push(device);
+        }
+        labels.push(label);
+    }
+    match (found.pop(), found.len()) {
+        (Some(device), 0) => Ok(device),
+        (_, others) => Err(format!(
+            "--device {wanted}: {} of this Mac's Metal devices: {}",
+            if others == 0 { "none" } else { "several" },
+            labels.join(", ")
+        )),
+    }
+}
+
 /// The head of a non-empty array, as the pointer a range setter takes.
 fn array_head<T>(elements: &[T]) -> Answer<std::ptr::NonNull<T>> {
     elements
@@ -872,6 +898,16 @@ impl MetalSide {
     pub fn new() -> Result<Self, String> {
         let device = MTLCreateSystemDefaultDevice()
             .ok_or_else(|| "MTLCreateSystemDefaultDevice returned nil".to_owned())?;
+        Self::on(device)
+    }
+
+    /// The one device of this Mac whose name or class holds `wanted`, and a queue on it.
+    pub fn on_named(wanted: &str) -> Result<Self, String> {
+        Self::on(device_named(wanted)?)
+    }
+
+    /// `device` and a queue on it.
+    fn on(device: Retained<ProtocolObject<dyn MTLDevice>>) -> Result<Self, String> {
         let queue = device
             .newCommandQueue()
             .ok_or_else(|| "MTLDevice::newCommandQueue returned nil".to_owned())?;
@@ -2729,23 +2765,6 @@ fn replace(
         );
     }
     Ok(())
-}
-
-/// Run `xcrun tool args`, answering why it could not.
-fn xcrun(tool: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
-    let output = std::process::Command::new("/usr/bin/xcrun")
-        .arg(tool)
-        .args(args)
-        .output()
-        .map_err(|error| format!("xcrun {tool}: {error}"))?;
-    if output.status.success() {
-        return Ok(());
-    }
-    Err(format!(
-        "xcrun {tool} failed: {}{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    ))
 }
 
 impl MetalSide {

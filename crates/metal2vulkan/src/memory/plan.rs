@@ -42,9 +42,9 @@ use std::sync::Arc;
 use super::abi_index::AbiIndex;
 use super::alloca::{self, Room, Strides, TypedSize};
 use super::provenance::{
-    self, grow, imageblock_cell, twos, CellFacts, Class, ConstForm, Extent, HandleClass,
-    OffsetRange, PrivForm, Provenance, Repr, Root, RootSetId, RootSets, RootUse, Shape,
-    ALIGN_LOG_CAP,
+    self, grow, imageblock_cell, indices_of, twos, CellFacts, Class, ConstForm, Extent,
+    HandleClass, Indices, OffsetRange, PrivForm, Provenance, Repr, Root, RootSetId, RootSets,
+    RootUse, Shape, ALIGN_LOG_CAP,
 };
 use super::window;
 use crate::air::abi::{self, AbiInt, ImageblockArg, ImageblockKind, ParamRole};
@@ -422,10 +422,11 @@ pub struct MemoryPlan {
     pub blob: Option<ConstantBlob>,
     /// Which allocas forward the pointers stored into them (pointer cells).
     pub cells: CellFacts,
-    /// The GEPs into array fields, sorted, each with its extent (`provenance::array_geps`):
-    /// provenance bounds their offsets to their arrays, so lowering keeps each run-time index of
-    /// one into the private arena inside its array ([`MemoryPlan::is_array_gep`]).
-    pub array_geps: Vec<(InstId, i64)>,
+    /// The GEPs whose indices lowering holds to their arrays, sorted
+    /// (`provenance::Provenance::held_geps`).
+    pub held_geps: Vec<InstId>,
+    /// What each GEP's run-time indices are known to be, sorted.
+    pub indices: Vec<(InstId, Indices)>,
     /// The entry's bindings by parameter and layouts' members by offset, indexed once.
     pub abi: AbiIndex,
     /// The `<64 x T>` instructions that are simdgroup matrices' fragments, sorted
@@ -628,15 +629,19 @@ impl MemoryPlan {
             + self.layouts.retained_bytes()
             + self.cells.retained_bytes()
             + self.abi.retained_bytes()
-            + self.array_geps.capacity() * std::mem::size_of::<(InstId, i64)>()
+            + self.held_geps.capacity() * std::mem::size_of::<InstId>()
+            + self.indices.capacity() * std::mem::size_of::<(InstId, Indices)>()
     }
 
-    /// Whether `getelementptr` `id` is a GEP into an array field (`provenance::array_geps`),
-    /// whose offsets provenance bounds to its array.
-    pub fn is_array_gep(&self, id: InstId) -> bool {
-        self.array_geps
-            .binary_search_by_key(&id, |(g, _)| *g)
-            .is_ok()
+    /// Whether lowering holds the run-time indices of `getelementptr` `id` to their arrays
+    /// (`provenance::Provenance::held_geps`).
+    pub fn is_held_gep(&self, id: InstId) -> bool {
+        self.held_geps.binary_search(&id).is_ok()
+    }
+
+    /// What the run-time indices of `getelementptr` `id` are known to be.
+    pub fn indices(&self, id: InstId) -> Indices {
+        indices_of(&self.indices, id)
     }
 
     /// `(slot index, exact byte offset)` when `v` is a buffer pointer whose only root is one
@@ -964,7 +969,8 @@ impl Planner<'_> {
             blob,
             cells: prov.cells,
             abi: prov.abi,
-            array_geps: prov.array_geps,
+            held_geps: prov.held_geps,
+            indices: prov.indices,
             fragment_values,
         };
         plan.stated = stated_alignments(e, &plan, m)?;
@@ -1589,7 +1595,7 @@ impl Planner<'_> {
                             .ok_or_else(|| invariant("a constant out of range"))?;
                         let parts: Box<[(ConstId, TypeId)]> = match &k.value {
                             Const::Null | Const::Undef | Const::Poison => Box::new([]),
-                            Const::Int(_) | Const::Float(_) => {
+                            Const::Int(_) | Const::Wide(_) | Const::Float(_) => {
                                 let n = self
                                     .layouts
                                     .store_size(ty)
@@ -1744,14 +1750,18 @@ impl Planner<'_> {
                 .ok_or_else(|| invariant("a constant out of range"))?;
             match &k.value {
                 Const::Null | Const::Undef | Const::Poison => {}
-                Const::Int(v) | Const::Float(v) => {
+                Const::Int(_) | Const::Wide(_) | Const::Float(_) => {
+                    let words = match &k.value {
+                        Const::Int(v) | Const::Float(v) => std::slice::from_ref(v),
+                        Const::Wide(words) => words,
+                        _ => &[],
+                    };
                     let n = self
                         .layouts
                         .store_size(ty)
                         .ok_or_else(|| not_lowered(AccessCause::Initializer))?;
                     let n =
                         usize::try_from(n).map_err(|_| not_lowered(AccessCause::OffsetWidth))?;
-                    let bytes = v.to_le_bytes();
                     let to = at
                         .checked_add(n)
                         .filter(|&to| to <= end)
@@ -1759,8 +1769,9 @@ impl Planner<'_> {
                     let dst = out
                         .get_mut(at..to)
                         .ok_or_else(|| invariant("a blob write out of range"))?;
-                    for (i, d) in dst.iter_mut().enumerate() {
-                        *d = bytes.get(i).copied().unwrap_or(0);
+                    let bytes = words.iter().flat_map(|word| word.to_le_bytes());
+                    for (d, byte) in dst.iter_mut().zip(bytes.chain(std::iter::repeat(0))) {
+                        *d = byte;
                     }
                 }
                 Const::Aggregate(elems) => {

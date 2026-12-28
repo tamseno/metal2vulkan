@@ -215,6 +215,7 @@ pub mod integer_storage_writes;
 pub mod kernel_encoded_commands;
 pub mod kernel_encoded_dispatches;
 pub mod kernel_words;
+pub mod large_overs;
 pub mod late_aspect_stores;
 pub mod layered_attachment_reads;
 pub mod layered_targets;
@@ -324,6 +325,7 @@ pub mod ray_functions;
 pub mod read_through;
 pub mod read_write_tiers;
 pub mod reading_passes;
+pub mod reads_by_format;
 pub mod reconvergence;
 pub mod reflection_answers;
 pub mod refusals;
@@ -439,6 +441,7 @@ pub mod texture_views;
 pub mod textures;
 pub mod textures_not_made;
 pub mod threadgroup_start;
+pub mod threads_by_lot;
 pub mod tile_pipeline_descriptors;
 pub mod tile_pipeline_reflection;
 pub mod tile_threadgroups;
@@ -767,6 +770,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         managed_first_bytes::all(),
         managed_naming::all(),
         boxed(drawn_objects::all()),
+        boxed(reads_by_format::all()),
         boxed(plane_textures::all()),
         boxed(host_texels::all()),
         boxed(surface_targets::all()),
@@ -837,6 +841,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(srgb_fetch::all()),
         boxed(shader_handles::all()),
         boxed(shader_words::all()),
+        boxed(threads_by_lot::all()),
         boxed(programs::all()),
         boxed(fixture_programs::all()),
         boxed(fixture_draws::all()),
@@ -942,6 +947,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(stored_fragments::all()),
         boxed(depth_layers::all()),
         boxed(buffer_texture_turns::all()),
+        boxed(large_overs::all()),
         boxed(asked_more::all()),
         boxed(one_pass_limits::all()),
         boxed(attribute_choices::all()),

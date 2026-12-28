@@ -73,6 +73,8 @@ mod depth_stencil_route;
 mod depth_zeros;
 mod device;
 mod device_dma_buf;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod differences_held_at_zero;
 mod disjoint_overs;
 mod dispatch_tiles;
 mod dma_buf_modifier;
@@ -150,6 +152,8 @@ mod instances;
 mod interleave;
 mod interpolation;
 mod interpolation_exact;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod joins_left_empty;
 mod kept;
 mod kept_alpha;
 mod kept_libraries;
@@ -376,6 +380,7 @@ mod unattached_colors;
 mod unfreed;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod unit_waits;
+mod unnamed_types;
 mod unrasterized_any_pass;
 mod unsubmitted;
 mod upload;
@@ -388,6 +393,8 @@ mod view;
 mod view_loop_reads;
 mod viewports;
 mod visibility;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod walked_structures;
 mod wg_lattice;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod whole_copy_in;

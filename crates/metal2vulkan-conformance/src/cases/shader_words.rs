@@ -3,7 +3,8 @@
 //! picks, through functions called from many places, into packed pixels, and in the forms of the
 //! older and the newest front ends; structures passed by value in a library built without
 //! optimization; the integer functions and operators where one operand is a literal; and the
-//! expressions a compiler's pattern tables look for; and 64-bit shifts of narrower words.
+//! expressions a compiler's pattern tables look for; 64-bit shifts of narrower words; unsigned
+//! differences held at 0 beside other conditions; and joins a path reaches with a value left out.
 
 use crate::allowance::Allowance;
 use crate::case::{StageInAttribute, StageInLayout, StageInput};
@@ -17,12 +18,12 @@ use crate::transcript::Element::{self, F32, U32, U8};
 use metal2vulkan::metal::{AttributeFormat, DataType, StepFunction};
 
 /// Every case of this module.
-pub fn all() -> [ShaderPrograms; 17] {
+pub fn all() -> [ShaderPrograms; 27] {
     CASES
 }
 
 /// The cases of this module.
-const CASES: [ShaderPrograms; 17] = [
+const CASES: [ShaderPrograms; 27] = [
     ShaderPrograms {
         name: "shader-constant-tables",
         rows: tables,
@@ -71,6 +72,66 @@ const CASES: [ShaderPrograms; 17] = [
     ShaderPrograms {
         name: "lanes-of-packed-vectors-without-optimization",
         rows: || packed_lanes("shader_programs/packed_lanes_o0"),
+        allowances: Vec::new,
+    },
+    // Row: none, core Metal
+    ShaderPrograms {
+        name: "structures-walked-by-their-bytes",
+        rows: || {
+            const LEFT: [&str; 4] = ["shorts", "halves", "words", "table"];
+            walked_bytes("shader_programs/walked_bytes", &LEFT)
+        },
+        allowances: Vec::new,
+    },
+    // Row: none, core Metal
+    ShaderPrograms {
+        name: "structures-walked-by-their-bytes-without-optimization",
+        rows: || walked_bytes("shader_programs/walked_bytes_o0", &["flags", "table"]),
+        allowances: Vec::new,
+    },
+    // Row: none, core Metal
+    ShaderPrograms {
+        name: "a-structure-with-a-pointer-walked-by-its-bytes",
+        rows: walked_beside,
+        allowances: Vec::new,
+    },
+    // Row: none, core Metal
+    ShaderPrograms {
+        name: "sampler-tables-walked-by-their-numbers",
+        rows: || walked_sampler_tables("shader_programs/walked_sampler_tables"),
+        allowances: Vec::new,
+    },
+    // Row: none, core Metal
+    ShaderPrograms {
+        name: "sampler-tables-walked-by-their-numbers-without-optimization",
+        rows: || walked_sampler_tables("shader_programs/walked_sampler_tables_o0"),
+        allowances: Vec::new,
+    },
+    ShaderPrograms {
+        // Row: none, core Metal
+        name: "differences-held-at-zero",
+        rows: held_differences,
+        allowances: Vec::new,
+    },
+    ShaderPrograms {
+        // Row: none, core Metal
+        name: "joins-a-path-leaves-empty",
+        rows: joins_left_empty,
+        allowances: Vec::new,
+    },
+    ShaderPrograms {
+        name: "six-bytes-of-a-vector-of-three",
+        rows: six_bytes,
+        allowances: Vec::new,
+    },
+    ShaderPrograms {
+        name: "unions-of-a-functions-own",
+        rows: || own_unions("shader_programs/own_unions"),
+        allowances: Vec::new,
+    },
+    ShaderPrograms {
+        name: "unions-of-a-functions-own-without-optimization",
+        rows: || own_unions("shader_programs/own_unions_o0"),
         allowances: Vec::new,
     },
     ShaderPrograms {
@@ -126,6 +187,105 @@ fn packed_lanes(fixture: &'static str) -> Vec<Row> {
             .threadgroup_memory(16 * RECORD as u32)
             .buffers([answer(0, 4 * RECORD, U32), values()]),
         Row::new("own", fixture, &["pl_own"], 16).buffers([answer(0, 16 * RECORD, U32), values()]),
+    ]
+}
+
+/// Structures read and written through pointers to their bytes, or to the one kind of number they
+/// hold, past the member each pointer starts at: a function's own, a constant table and threadgroup
+/// memory. The first eight words are where each thread starts; the rest are the row's own places, each
+/// a byte that a member holds.
+///
+/// Without the rows of `left`, for which Metal's own compiler (seen on the M3 Max) gives other words
+/// than the bytes that lie there: `flags` and `table`, which the language defines, and `shorts`,
+/// `halves` and `words`, which it does not. A device test of the runtime holds ours of all five
+/// (`walked_structures`).
+fn walked_bytes(fixture: &'static str, left: &[&str]) -> Vec<Row> {
+    let row = |name, functions: &'static [&'static str], places: [u32; 4], words: usize| {
+        let starts = [3, 0, 7, 19, 2, 11, 40, 5];
+        Row::new(name, fixture, functions, 8).buffers([
+            answer(0, 8 * words, U32),
+            given(1, starts.into_iter().chain(places)),
+        ])
+    };
+    let mut rows = vec![
+        row("chars", &["chars"], [16, 2, 18, 33], 16),
+        row("shorts", &["shorts"], [1, 0, 0, 0], 11),
+        row("halves", &["halves"], [1, 0, 0, 0], 7),
+        row("words", &["words"], [1, 0, 0, 0], 9),
+        row("flags", &["flags"], [4, 0, 0, 0], 8),
+        row("inner", &["inner"], [8, 5, 13, 0], 11),
+        row("member", &["member"], [5, 0, 1, 0], 12),
+        row("table", &["table"], [1, 5, 9, 0], 6),
+        row("shared", &["shared"], [0, 33, 20, 0], 9).threadgroup_memory(384),
+    ];
+    rows.retain(|row| !left.contains(&row.name.as_str()));
+    rows
+}
+
+/// A function's own structure of numbers, a pointer and a texture: bytes of its numbers written past
+/// the array their pointer starts at, then each member read; and members written again, each time read
+/// by their bytes.
+fn walked_beside() -> Vec<Row> {
+    let row = |name, functions| {
+        let picture = Buffer::argument([Word::Texture(Image::Square)]);
+        let places = [3, 0, 7, 19, 2, 11, 40, 5, 1, 16, 16, 0];
+        Row::new(name, "shader_programs/walked_beside", functions, 8).buffers([
+            answer(0, 8 * 8, U32),
+            given(1, places),
+            picture.at(2, 0),
+        ])
+    };
+    vec![
+        row("beside", &["beside"]),
+        row("written again", &["written_again"]),
+    ]
+}
+
+/// Constant tables of numbers beside samplers: the numbers read past the array their pointer starts at,
+/// by the word and by the byte, and each table's samplers used.
+fn walked_sampler_tables(fixture: &'static str) -> Vec<Row> {
+    let row = |name, functions, places: &[u32], words: usize| {
+        let picture = Buffer::argument([Word::Texture(Image::Square)]);
+        let threads = places.len();
+        Row::new(name, fixture, functions, threads as u32).buffers([
+            answer(0, threads * words, U32),
+            given(1, places.iter().copied()),
+            picture.at(2, 0),
+        ])
+    };
+    // Each word and byte a member holds; the sampler is words 4 and 5 of eight.
+    let bytes: Vec<u32> = (0..12).chain(16..22).chain(24..26).collect();
+    vec![
+        row("words", &["words"], &[0, 2, 6, 1, 2, 6, 1, 0], 3),
+        row("bytes", &["bytes"], &bytes, 2),
+    ]
+}
+
+/// The words that [`six_bytes`] and [`own_unions`] read, four a thread. Each is a plain number as a
+/// `float`, and as the two `half`s of its 16 bits; its low bits differ from thread to thread.
+fn plain_words() -> Buffer {
+    given(0, (0..32).map(|n| 0x4100_0800 + n * 0x0001_0107))
+}
+
+/// Six bytes, as three shorts, three halves and themselves: the compiler casts a vector of three to
+/// one of six, and one of six to three.
+fn six_bytes() -> Vec<Row> {
+    let row = |name, functions: &'static [&'static str], words: usize| {
+        Row::new(name, "shader_programs/six_bytes", functions, 8)
+            .buffers([plain_words(), answer(1, 8 * words, U32)])
+    };
+    vec![row("split", &["sb_split"], 3), row("join", &["sb_join"], 4)]
+}
+
+/// Unions whose members the compiler reads out of one integer of 96, 128 or 256 bits.
+fn own_unions(fixture: &'static str) -> Vec<Row> {
+    let row = |name, functions: &'static [&'static str], words: usize| {
+        Row::new(name, fixture, functions, 8).buffers([plain_words(), answer(1, 8 * words, U32)])
+    };
+    vec![
+        row("rows", &["ou_rows"], 10),
+        row("picked", &["ou_picked"], 7),
+        row("again", &["ou_again"], 4),
     ]
 }
 
@@ -230,6 +390,71 @@ fn widened_shifts() -> Vec<Row> {
         THREADS as u32,
     )
     .buffers([given(0, pairs), answer(1, THREADS * 7 * 2, U32)])]
+}
+
+/// `subsat` of unsigned numbers of 32 and 16 bits, of a vector and of a constant, and the same as a
+/// comparison and a choice or a branch, alone, beside other work and in a function: each between a
+/// condition worked out before it and the choice or the branch that reads it behind, in a library
+/// built with optimization and in one without.
+fn held_differences() -> Vec<Row> {
+    const THREADS: usize = 64;
+    let pairs: [[u32; 2]; 16] = [
+        [0, 0],
+        [7, 3],
+        [3, 7],
+        [99, 100],
+        [100, 99],
+        [0x1_0005, 6],
+        [5, 0x1_0006],
+        [0x8000_0000, 0x7FFF_FFFF],
+        [0x7FFF_FFFF, 0x8000_0000],
+        [u32::MAX, 0],
+        [0, u32::MAX],
+        [u32::MAX, 1],
+        [1, u32::MAX],
+        [0xFFFF, 0xFFFE],
+        [0x1_FFFE, 0xFFFF],
+        [0x9E37_79B9, 0x3C6E_F372],
+    ];
+    let numbers = [[3, 0], [9, 5], [6, 7], [4, 2]];
+    let four = (0..THREADS).flat_map(|i| {
+        let ([a, b], [x, y]) = (pairs[i % 16], numbers[(i + i / 16) % 4]);
+        [a, b, x, y]
+    });
+    let four: Vec<u32> = four.collect();
+    let row = |name, fixture| {
+        Row::new(name, fixture, &["differences"], THREADS as u32)
+            .buffers([given(0, four.iter().copied()), answer(1, THREADS * 10, U32)])
+    };
+    vec![
+        row("optimized", "shader_programs/differences_held_at_zero"),
+        row("unoptimized", "shader_programs/differences_held_at_zero_o0"),
+    ]
+}
+
+/// A kernel of four kinds that stores a word a thread: three make a colour and join at its packing,
+/// the fourth makes a hash and comes by it, and all join at the store; four trips of a loop
+/// around the same, one kind of which leaves the trip early; and four trips that each store. Each
+/// kind in threadgroups whose sides are powers of two and in ones whose are not.
+fn joins_left_empty() -> Vec<Row> {
+    // Each kernel's grid is a square of a side, over which a thread stores some words.
+    const KERNELS: [([&str; 1], u32, u32); 3] =
+        [(["pattern"], 48, 1), (["rows"], 48, 1), (["trips"], 32, 4)];
+    let mut rows = Vec::new();
+    for (entries, side, each) in &KERNELS {
+        for group in [[16, 16, 1], [12, 6, 1]] {
+            rows.extend((0..4).map(|kind| {
+                let name = format!("{}-{kind}-by-{}", entries[0], group[0]);
+                Row::new(name, "shader_programs/joins_left_empty", entries, 1)
+                    .over([*side, *side, 1], group)
+                    .buffers([
+                        answer(0, (side * side * each) as usize, U32),
+                        given(1, [*side, kind]),
+                    ])
+            }));
+        }
+    }
+    rows
 }
 
 /// The expressions compilers' pattern tables look for, some thousand of them, each over sixteen

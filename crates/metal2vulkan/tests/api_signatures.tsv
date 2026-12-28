@@ -502,6 +502,7 @@ enum	metal2vulkan-air::abi::DepthQualifier	#[derive(Clone, Copy, Debug, PartialE
 enum	metal2vulkan-air::abi::Filter	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum Filter
 enum	metal2vulkan-air::abi::ImageblockKind	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum ImageblockKind
 enum	metal2vulkan-air::abi::Interpolation	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum Interpolation
+enum	metal2vulkan-air::abi::LanguageVersion	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum LanguageVersion
 enum	metal2vulkan-air::abi::LinkageSignatureKind	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub enum LinkageSignatureKind
 enum	metal2vulkan-air::abi::MemberKind	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub enum MemberKind
 enum	metal2vulkan-air::abi::MeshFieldRole	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub enum MeshFieldRole
@@ -7273,7 +7274,6 @@ struct	metal2vulkan-air::abi::Half	#[derive(Clone, Copy, Debug, PartialEq, Eq, H
 struct	metal2vulkan-air::abi::ImageblockArg	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct ImageblockArg
 struct	metal2vulkan-air::abi::IndirectArg	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct IndirectArg
 struct	metal2vulkan-air::abi::IntersectionFunction	#[derive(Clone, Debug, PartialEq, Eq)] pub struct IntersectionFunction
-struct	metal2vulkan-air::abi::LanguageVersion	#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)] pub struct LanguageVersion(pub Version)
 struct	metal2vulkan-air::abi::LinkageSignature	#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] pub struct LinkageSignature
 struct	metal2vulkan-air::abi::Member	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct Member
 struct	metal2vulkan-air::abi::MeshField	#[derive(Clone, Debug, PartialEq, Eq, Hash)] pub struct MeshField
@@ -7973,6 +7973,8 @@ variant	metal2vulkan-air::abi::ImageblockKind::Explicit	Explicit
 variant	metal2vulkan-air::abi::ImageblockKind::Implicit	Implicit
 variant	metal2vulkan-air::abi::Interpolation::Flat	Flat
 variant	metal2vulkan-air::abi::Interpolation::Smooth	Smooth { sampling: Sampling, perspective: bool }
+variant	metal2vulkan-air::abi::LanguageVersion::Metal	Metal(Version)
+variant	metal2vulkan-air::abi::LanguageVersion::OpenGl	OpenGl(Version)
 variant	metal2vulkan-air::abi::LinkageSignatureKind::LinkedConstants	LinkedConstants
 variant	metal2vulkan-air::abi::LinkageSignatureKind::StitchingModules	StitchingModules
 variant	metal2vulkan-air::abi::MemberKind::Indirect	Indirect(IndirectArg)
@@ -8958,6 +8960,7 @@ variant	metal2vulkan-air::ir::Const::Null	Null
 variant	metal2vulkan-air::ir::Const::Poison	Poison
 variant	metal2vulkan-air::ir::Const::Undef	Undef
 variant	metal2vulkan-air::ir::Const::Unmodeled	Unmodeled(ConstantRecord, u32)
+variant	metal2vulkan-air::ir::Const::Wide	Wide(Box<[u64]>)
 variant	metal2vulkan-air::ir::ConstExpr::BinOp	BinOp { op: BinOp, flags: IntFlags, ops: [ConstId; 2] }
 variant	metal2vulkan-air::ir::ConstExpr::Cast	Cast { op: CastOp, ops: [ConstId; 1] }
 variant	metal2vulkan-air::ir::ConstExpr::Gep	Gep { src_ty: TypeId, inbounds: bool, ops: Box<[ConstId]> }
@@ -9062,6 +9065,7 @@ variant	metal2vulkan-air::ir::Type::Ptr	Ptr { space: AddrSpace }
 variant	metal2vulkan-air::ir::Type::Struct	Struct { fields: Box<[TypeId]>, packed: bool, name: Option<Sym> }
 variant	metal2vulkan-air::ir::Type::Vector	Vector { elem: TypeId, len: u32 }
 variant	metal2vulkan-air::ir::Type::Void	Void
+variant	metal2vulkan-air::ir::Type::Wide	Wide(u32)
 variant	metal2vulkan-air::ir::UnnamedAddr::Global	Global
 variant	metal2vulkan-air::ir::UnnamedAddr::Local	Local
 variant	metal2vulkan-air::ir::UnnamedAddr::Significant	Significant
