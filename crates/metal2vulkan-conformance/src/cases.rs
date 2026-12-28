@@ -52,6 +52,7 @@ pub mod attribute_classes;
 pub mod attribute_formats;
 pub mod attribute_strides;
 pub mod authored_draws;
+pub mod beside_writes;
 pub mod bicubic_formats;
 pub mod bicubic_samples;
 pub mod bicubic_texel_classes;
@@ -184,6 +185,7 @@ pub mod half_read_nans;
 pub mod half_storage_writes;
 pub mod half_texel_nans;
 pub mod half_write_nans;
+pub mod handle_levels;
 pub mod handler_probes;
 pub mod handler_waits;
 pub mod heap_facts;
@@ -416,6 +418,7 @@ pub mod target_views;
 pub mod tessellation_crossings;
 pub mod tessellation_rendered;
 pub mod tessellation_sweeps;
+pub mod texel_swizzle_stages;
 pub mod texel_swizzles;
 pub mod texel_views;
 pub mod texel_words;
@@ -603,6 +606,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(pixel_downscales::all()),
         boxed(half_write_nans::all()),
         boxed(half_read_nans::all()),
+        boxed(handle_levels::all()),
         boxed(read_through::all()),
         boxed(half_texel_nans::all()),
         boxed([denormal_word_fetches::all().remove(0)]),
@@ -684,6 +688,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed([shared_events::handle_round_trip()]),
         boxed(event_orders::all()),
         boxed([host_writes::HostWritesBehindAWait]),
+        boxed([beside_writes::HostWritesBesideTheGpus]),
         boxed(fence_orders::all()),
         boxed([scheduled_handlers::handler_order()]),
         boxed([scheduled_handlers::WithAnEncoderOpen]),
@@ -854,6 +859,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed([storage_alias_writes::StorageAliasWrites]),
         boxed(norm_specials::all()),
         norm_storage_writes::NormStorageWrites::all(),
+        texel_swizzle_stages::all(),
         texel_swizzles::all(),
         texel_views::all(),
         boxed(swizzled_storage::all()),

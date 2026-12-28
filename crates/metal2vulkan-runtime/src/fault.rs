@@ -914,6 +914,10 @@ pub enum RangeKind {
     Sparse,
     /// A block of the parameter ring.
     RingBlock,
+    /// The table of the texture buffers' swizzles.
+    TexelSwizzles,
+    /// The table of the levels of the textures functions reach through handles.
+    HandleLevels,
     /// A region of an indirect command buffer's execution's preprocess memory.
     Preprocess,
 }
@@ -926,6 +930,8 @@ impl fmt::Display for RangeKind {
             RangeKind::Export(block) => write!(f, "export block {}", block.get()),
             RangeKind::Sparse => f.write_str("import over dma-bufs"),
             RangeKind::RingBlock => f.write_str("parameter ring block"),
+            RangeKind::TexelSwizzles => f.write_str("texture buffer swizzle table"),
+            RangeKind::HandleLevels => f.write_str("texture level table"),
             RangeKind::Preprocess => f.write_str("preprocess region"),
         }
     }

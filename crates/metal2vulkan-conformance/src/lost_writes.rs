@@ -29,9 +29,16 @@
 //! [`AGAIN`] replays after all miss it, one time in sixteen. Its line is then its trace, so the count
 //! is the report's last line on such a venue, whether or not it is 0.
 //!
+//! `conformance repeat` reads the same rows: it holds a case against its own first answer, some tens
+//! of times on one device, and one in [`ONE_IN`] of those answers, or two of fewer, may differ as the
+//! first point says. Over so many answers an element may differ twice: the driver loses some writes
+//! rather than others, and on an RX 7900 XTX the same few words of `large-stencil-counted-up` came
+//! back again and again, each with the value it had before.
+//!
 //! The cases show a picture as sums over its tiles, so a word says that its tile differs and not what
 //! its texels held: that they held the clear colour or an older one is not judged.
 
+use crate::case::Venue;
 use crate::diff::{Divergence, DivergenceKind, ElementAt};
 use crate::known_gaps::{Expects, KnownGap, LEDGER_FILE};
 use crate::replay::{ReplayError, Replayed};
@@ -44,6 +51,10 @@ pub const MOST_WORDS: usize = 2;
 
 /// The most cases of one replay that may come to a loss.
 pub const MOST_CASES: usize = 2;
+
+/// Of how many answers of a case repeated on one device one may have lost a write. With eight devices
+/// at work an RX 7900 XTX lost one in some 130 answers, and one in 19 of a case at worst.
+pub const ONE_IN: usize = 10;
 
 /// How often a case that may have lost a write is replayed again, unless a replay ends the judgement.
 pub const AGAIN: usize = 4;
@@ -159,14 +170,18 @@ fn differed(verdict: &Verdict) -> Option<BTreeSet<Place>> {
     let Verdict::Divergent { found, refused } = verdict else {
         return None;
     };
-    let few = |divergence: &Divergence| matches!(&divergence.kind, DivergenceKind::Element { count, .. } if *count <= MOST_WORDS);
-    (refused.is_empty() && found.iter().all(few)).then(|| {
+    (refused.is_empty() && few(found)).then(|| {
         (found.iter())
             .flat_map(|divergence| {
                 (elements(divergence).into_iter()).map(|element| place(divergence, element))
             })
             .collect()
     })
+}
+
+/// Whether each of `found` differs by no more than a lost write does.
+pub(crate) fn few(found: &[Divergence]) -> bool {
+    (found.iter()).all(|divergence| matches!(&divergence.kind, DivergenceKind::Element { count, .. } if *count <= MOST_WORDS))
 }
 
 /// What `verdict` answered, in one line: each site that differs, and the elements it names with both
@@ -196,9 +211,13 @@ fn shown(verdict: &Verdict) -> String {
 
 /// The `loses` row of `ledger` for `row`'s case and venue.
 fn of<'a>(row: &Replayed, ledger: &'a [KnownGap]) -> Option<&'a KnownGap> {
-    (ledger.iter()).find(|gap| {
-        gap.expects == Expects::Loses && gap.case == row.case && gap.covers_venue(&row.venue)
-    })
+    names(&row.case, &row.venue, ledger)
+}
+
+/// The `loses` row of `ledger` for `case` on `venue`.
+pub(crate) fn names<'a>(case: &str, venue: &Venue, ledger: &'a [KnownGap]) -> Option<&'a KnownGap> {
+    (ledger.iter())
+        .find(|gap| gap.expects == Expects::Loses && gap.case == case && gap.covers_venue(venue))
 }
 
 /// What `row` may have lost, where a `loses` row of `ledger` names it and it differs by no more than
@@ -255,7 +274,7 @@ pub fn lines(rows: &[Replayed], suspects: &[Suspect], ledger: &[KnownGap]) -> St
 }
 
 /// `count` of `what`, one or more.
-fn counted(count: usize, what: &str) -> String {
+pub(crate) fn counted(count: usize, what: &str) -> String {
     let s = if count == 1 { "" } else { "s" };
     format!("{count} {what}{s}")
 }

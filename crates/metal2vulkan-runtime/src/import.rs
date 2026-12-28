@@ -9,27 +9,30 @@
 //! The two rules differ. A dma-buf's rule reads the first type its fd's query offers as the
 //! driver's word for where such an import lives: a mappable, coherent view of the memory, which it
 //! takes where the buffer lists it and it is host-visible and host-coherent; or the device's own
-//! memory, where it is device-local, and then the rule takes the first type offered that the
-//! buffer lists and that is device-local, host-visible and host-coherent, in that first type's own
-//! heap. Anything else is refused. It makes one choice from the query and one import, and never
-//! tries a type after another: on NVIDIA's Linux driver (620.70.06) one failed dma-buf import into
-//! a later type broke every later allocation of that type, the Shared type among them, so the rule
-//! attempts nothing it is not sure of. That driver's query offers first a type with no property
-//! flag, neither a coherent view nor device memory, which the rule refuses: an import into it took
-//! at 64 KiB and failed at 4 KiB, `vkAllocateMemory` answering out of device memory, on the RTX
-//! 5080 Laptop (615.71.09), and took at both on the RTX 2080 (620.85.02), and no query tells the
-//! lengths it takes from those it fails. And it is
-//! imported only on a device whose Shared type is host-coherent (one that holds no
-//! `crate::coherence::Coherence`), and refused elsewhere ([`Limit::ImportCoherence`]). The
-//! consumer writes the pages through its own cached mapping, which no Vulkan flush reaches; a
-//! type's `HOST_COHERENT` speaks only for the mappings Vulkan makes, and no Vulkan query says
-//! whether the driver's GPU mapping of a dma-buf from another driver sees the host's caches. So
-//! the Shared type's flag is a proxy, and the refusal errs to the safe side: where it refuses, a
-//! pointer import of the same pages is coherent by its type's flag. On one device it refuses, a
-//! Meteor Lake GPU under Mesa's Intel driver and the i915 kernel driver, the kernel driver maps
-//! such a dma-buf with no cache coherency, and its pointer import (userptr) snoops. Host memory is
-//! imported into the first type the pointer's query offers that is host-visible and
-//! host-coherent, on every device.
+//! memory, where it is device-local, and then the rule takes the first type offered that the buffer
+//! lists and that is device-local, host-visible and host-coherent, in that first type's own heap. A
+//! dma-buf of a device's own memory, whose query offers device-local types the host does not map
+//! and no other but one with no property flag, is imported into the first of them: the one import
+//! that is Private ([`Imports::class`]), which another API writes (a video decoder's driver) and
+//! each submission that uses it hands over (`crate::handed`). Anything else is refused. It makes
+//! one choice from the query and one import, and never tries a type after another: on NVIDIA's
+//! Linux driver (620.70.06) one failed dma-buf import into a later type broke every later
+//! allocation of that type, the Shared type among them, so the rule attempts nothing it is not sure
+//! of. That driver's query offers first a type with no property flag, neither a coherent view nor
+//! device memory, which the rule never takes: an import into it took at 64 KiB and failed at 4 KiB,
+//! `vkAllocateMemory` answering out of device memory, on the RTX 5080 Laptop (615.71.09), and took
+//! at both on the RTX 2080 (620.85.02), and no query tells the lengths it takes from those it
+//! fails. And it is imported, but for a dma-buf of a device's own memory, only on a device whose
+//! Shared type is host-coherent (one that holds no `crate::coherence::Coherence`), and refused
+//! elsewhere ([`Limit::ImportCoherence`]). The consumer writes the pages through its own cached
+//! mapping, which no Vulkan flush reaches; a type's `HOST_COHERENT` speaks only for the mappings
+//! Vulkan makes, and no Vulkan query says whether the driver's GPU mapping of a dma-buf from
+//! another driver sees the host's caches. So the Shared type's flag is a proxy, and the refusal
+//! errs to the safe side: where it refuses, a pointer import of the same pages is coherent by its
+//! type's flag. On one device it refuses, a Meteor Lake GPU under Mesa's Intel driver and the i915
+//! kernel driver, the kernel driver maps such a dma-buf with no cache coherency, and its pointer
+//! import (userptr) snoops. Host memory is imported into the first type the pointer's query offers
+//! that is host-visible and host-coherent, on every device.
 
 use crate::block::Block;
 #[cfg(unix)]
@@ -113,6 +116,10 @@ pub(crate) struct DmaBufTypes {
     pub(crate) coherent: u32,
     /// The device-local types, one bit each.
     pub(crate) device_local: u32,
+    /// The device-local types no host mapping reaches, one bit each.
+    pub(crate) unmapped: u32,
+    /// The types with no property flag, one bit each.
+    pub(crate) bare: u32,
     /// For each type, the types of its heap, one bit each; 0 past the device's types.
     pub(crate) heaps: [u32; vk::MAX_MEMORY_TYPES],
 }
@@ -132,6 +139,9 @@ impl DmaBufTypes {
         DmaBufTypes {
             coherent: with(COHERENT),
             device_local: with(vk::MemoryPropertyFlags::DEVICE_LOCAL),
+            unmapped: with(vk::MemoryPropertyFlags::DEVICE_LOCAL)
+                & !with(vk::MemoryPropertyFlags::HOST_VISIBLE),
+            bare: memory::types_where(types, |kind| kind.property_flags.is_empty()),
             heaps,
         }
     }
@@ -190,7 +200,13 @@ impl Imports {
             kind.property_flags.contains(COHERENT)
         });
         #[cfg(unix)]
-        let dma_buf_types = DmaBufTypes::of(memory.memory_types_as_slice());
+        let mut dma_buf_types = DmaBufTypes::of(memory.memory_types_as_slice());
+        // Memory of a device alone is handed over with its owner (`crate::handed`), which takes the
+        // foreign queue family.
+        #[cfg(unix)]
+        if !enabled(ash::ext::queue_family_foreign::NAME) {
+            dma_buf_types.unmapped = 0;
+        }
         Imports {
             host,
             #[cfg(unix)]
@@ -222,6 +238,19 @@ impl Imports {
         };
         let sparse = (binds.filter(|_| self.dma_buf.is_some())).and_then(made);
         Imports { sparse, ..self }
+    }
+
+    /// The class of an import's block of the memory type `index`: Private where it is a dma-buf's
+    /// in memory of a device alone ([`dma_buf_type`]), and Shared, as Metal's no-copy buffers are,
+    /// in every type the host maps.
+    pub(crate) fn class(&self, index: u32) -> crate::MemoryClass {
+        #[cfg(unix)]
+        if self.dma_buf_types.unmapped >> index & 1 == 1 {
+            return crate::MemoryClass::Private;
+        }
+        #[cfg(not(unix))]
+        let _ = index;
+        crate::MemoryClass::Shared
     }
 
     /// The live block of dma-bufs of the number `id`.
@@ -719,16 +748,20 @@ const COHERENT: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw(
 );
 
 /// The dma-buf rule, for an import of `handle`, on a device whose Shared type is host-coherent
-/// (`shared_coherent`: the device holds no `crate::coherence::Coherence`), over the types the
-/// fd's query `offered` and the buffer's requirements `listed`. The first type offered is either
-/// a mappable, coherent view of the memory or the device's own memory: where it is listed,
+/// (`shared_coherent`: the device holds no `crate::coherence::Coherence`), over the types the fd's
+/// query `offered` and the buffer's requirements `listed`. The first type offered is either a
+/// mappable, coherent view of the memory or the device's own memory: where it is listed,
 /// host-visible and host-coherent, the rule takes it; where it is device-local, the rule takes the
 /// first type offered that is listed, device-local, host-visible and host-coherent, in that first
-/// type's own heap. Anything else is refused. One choice from the query, then one import: no type
-/// is tried after another, as on NVIDIA's Linux driver (620.70.06) one failed dma-buf import into
-/// a later type broke every later allocation of that type. Err: [`Limit::ImportCoherence`] on a
-/// device whose Shared type is not host-coherent, whatever is offered; [`Limit::ImportType`] where
-/// the rule takes no type.
+/// type's own heap. Where every type offered is device-local and none is host-visible, the memory
+/// is a device's own, and the rule takes the first, where it is listed, whatever the Shared type:
+/// no host cache lies before it. A type with no property flag beside them counts for nothing:
+/// NVIDIA's Linux driver (620.85.02) offers one first for every dma-buf, a device's own and the
+/// host's. Anything else is refused. One choice from the query, then one
+/// import: no type is tried after another, as on NVIDIA's Linux driver (620.70.06) one failed
+/// dma-buf import into a later type broke every later allocation of that type. Err:
+/// [`Limit::ImportCoherence`] on a device whose Shared type is not host-coherent, whatever else is
+/// offered; [`Limit::ImportType`] where the rule takes no type.
 #[cfg(unix)]
 pub(crate) fn dma_buf_type(
     handle: ImportHandle,
@@ -737,6 +770,13 @@ pub(crate) fn dma_buf_type(
     listed: u32,
     types: &DmaBufTypes,
 ) -> Result<u32, Limit> {
+    // Memory of a device alone, which the query offers in no other kind of type but one without a
+    // flag, which tells nothing.
+    let told = offered & !types.bare;
+    let own = told.trailing_zeros();
+    if told != 0 && told & !types.unmapped == 0 && listed & (1 << own) != 0 {
+        return Ok(own);
+    }
     if !shared_coherent {
         return Err(Limit::ImportCoherence { handle });
     }
@@ -786,10 +826,21 @@ impl Device {
     /// device that replays none, and [`Block::capture_info`] names the length as why
     /// ([`Unreplayable::ImportLength`]). Textures lie in place over either.
     ///
-    /// It imports only on a device whose Shared memory type is host-coherent, into the type the
-    /// dma-buf rule takes from the fd's query (`vkGetMemoryFdPropertiesKHR`) and the buffer's
-    /// memory requirements: the first type offered, where the requirements list it and it is
-    /// host-visible and host-coherent; else, where that first type is device-local, the first
+    /// A dma-buf of a device's own memory that the host does not map, as a video decoder's driver
+    /// exports, is a block of [`MemoryClass::Private`](crate::MemoryClass::Private): its buffers
+    /// and textures are Private, a zeroed buffer in it is filled by the GPU, and each submission
+    /// that uses it acquires it from the exporter's queue family (`VK_QUEUE_FAMILY_FOREIGN_EXT`)
+    /// and releases it after, as for a block the runtime exports ([`Device::new_exported_block`]).
+    /// The runtime waits for no work of the other API, and reads no fence the dma-buf carries: the
+    /// consumer commits command buffers that read a picture once the decoder has completed it, and
+    /// calls [`Block::external_writes_done`] before; it has the decoder write again once the
+    /// command buffers that read it have completed. The bytes are read as they lie, at the offset
+    /// and pitch the consumer names: a picture its driver tiles or compresses is not one to import.
+    ///
+    /// It imports any other dma-buf only on a device whose Shared memory type is host-coherent,
+    /// into the type the dma-buf rule takes from the fd's query (`vkGetMemoryFdPropertiesKHR`) and
+    /// the buffer's memory requirements: the first type offered, where the requirements list it and
+    /// it is host-visible and host-coherent; else, where that first type is device-local, the first
     /// type offered that the requirements list and that is device-local, host-visible and
     /// host-coherent, in the first type's heap. It returns the block with the index of that type.
     /// Every refusal comes before any allocation is attempted, with nothing imported.
@@ -811,13 +862,17 @@ impl Device {
     ///
     /// The block lives until its last handle and its last buffer, command buffer or upload are
     /// gone. The block-maker thread then frees its memory, which ends the import, and runs
-    /// `release`, Metal's deallocator, once after that: on the block-maker thread, in
-    /// [`Device::quiesce`] on the thread that calls it, or at the device's teardown on the thread
-    /// that ends it. `release` makes no call into the runtime and drops no runtime handle. An
-    /// allocation short of memory waits for frees, never for `release`, which may so wait for a
-    /// lock that a thread inside [`Device::take_block`] holds. It waits for nothing that needs the
-    /// block-maker thread, which does nothing else until it returns: another import's release,
-    /// [`Device::quiesce`], the device's end, or the device's first commands, those after a replay
+    /// `release`, Metal's deallocator, once after that: at the next moment when no command buffer
+    /// records and none committed is due to be submitted, as a driver may hold a submission made
+    /// during the free, and at any time from a second after the block's last holder went (a handle,
+    /// a buffer, or a command buffer that keeps it). `release` runs on the block-maker thread, in
+    /// [`Device::free_given_back`], which frees it at once, and in [`Device::quiesce`] on the
+    /// thread that calls it, or at the device's teardown on the thread that ends it. `release`
+    /// makes no call into the runtime and drops no runtime handle. An allocation short of memory
+    /// waits for frees, never for `release`, which may so wait for a lock that a thread inside
+    /// [`Device::take_block`] holds. It waits for nothing that needs the block-maker thread, which
+    /// does nothing else until it returns: another import's release, [`Device::quiesce`], the
+    /// device's end, or the device's first commands, those after a replay
     /// ([`Device::take_block_replayed`]) included. On an `Err` it is dropped without running.
     /// [`BlockMappings::unmap`](crate::BlockMappings::unmap) never runs for an imported block. Each
     /// import is one `VkDeviceMemory` allocation and counts against the device's
@@ -895,7 +950,7 @@ impl Device {
             bytes: len,
             bound: Err(unreplayable),
         };
-        let max = core.max_allocations;
+        let max = memory::make_room(core);
         // SAFETY: a type the dma-buf's query offered and its buffers can use.
         let import = || unsafe { import_fd(core, max, fd, (len, index), None) };
         // SAFETY: as above.
@@ -1287,8 +1342,9 @@ impl Device {
         let mut made = Vec::with_capacity(chunks.len());
         let mut rest = chunks.into_iter();
         for (fd, chunk) in rest.by_ref() {
+            let max = memory::make_room(core);
             // SAFETY: a type the dma-buf's query offered and the sparse buffer takes.
-            match unsafe { import_fd(core, core.max_allocations, fd, (chunk, index), None) } {
+            match unsafe { import_fd(core, max, fd, (chunk, index), None) } {
                 Ok(memory) => {
                     core.counters.imported(chunk);
                     made.push((memory, chunk));
@@ -1436,10 +1492,17 @@ impl Device {
             .memory_type_index(index)
             .push_next(&mut import)
             .push_next(&mut flags);
-        let (device, counters, max) = (&core.device, &core.counters, core.max_allocations);
-        // SAFETY: an import of the caller's memory, at the device's alignment, into a type its
-        // query offered and its buffers can use.
-        let import = || unsafe { memory::allocate(device, counters, max, &info, None) };
+        let max = memory::make_room(core);
+        let (device, counters) = (&core.device, &core.counters);
+        // Made once more where it fails for want of memory and a free of the runtime's gives some
+        // back: the pointer stays the caller's either way.
+        let import = || {
+            memory::import_retried(core, || {
+                // SAFETY: an import of the caller's memory, at the device's alignment, into a type
+                // its query offered and its buffers can use.
+                unsafe { memory::allocate(device, counters, max, &info, None) }
+            })
+        };
         // SAFETY: as above.
         let memory = unsafe {
             memory::import(

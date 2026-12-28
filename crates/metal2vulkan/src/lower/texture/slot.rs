@@ -71,6 +71,9 @@ pub struct Uses {
     pub top_level: u64,
     /// Its level count is queried (`get_num_mip_levels` of a storage texture).
     pub levels: bool,
+    /// Its size or level count is queried where the texture may be of either access
+    /// (`HeapGroups::either`), and so of any format.
+    pub either: bool,
     /// Its first level's width or height is read: by a query, or to scale pixel coordinates
     /// ([`super::push_sizes`]).
     pub size: bool,
@@ -100,6 +103,7 @@ impl Uses {
             dynamic_level: self.dynamic_level || o.dynamic_level,
             top_level: self.top_level.max(o.top_level),
             levels: self.levels || o.levels,
+            either: self.either || o.either,
             size: self.size || o.size,
             faces: self.faces || o.faces,
             int_channels: self.int_channels || o.int_channels,
@@ -262,8 +266,20 @@ impl SlotPlan {
         matches!(self.access, AbiAccess::Write | AbiAccess::ReadWrite)
     }
 
-    /// Record an operation of shape `shape` with texel class `texel` ([`agree`]).
-    pub fn observe(&mut self, shape: ImageShape, texel: Option<TexelClass>) -> Result<(), Error> {
+    /// Record an operation of shape `shape` with texel class `texel` ([`agree`]). A slot some
+    /// operations read as a colour texture and others as a depth texture of the same type (a
+    /// reference to one made a reference to the other) is one image, declared of depth, as a depth
+    /// texture's is whether it is compared or not: it takes the operations of both, and each reads
+    /// it as its own type does.
+    pub fn observe(
+        &mut self,
+        mut shape: ImageShape,
+        texel: Option<TexelClass>,
+    ) -> Result<(), Error> {
+        if let Some(held) = &mut self.shape {
+            let depth = held.depth || shape.depth;
+            (held.depth, shape.depth) = (depth, depth);
+        }
         agree((&mut self.shape, &mut self.texel), (shape, texel))
     }
 
@@ -302,12 +318,18 @@ impl SlotPlan {
 }
 
 /// One heap group of the function: the handles loaded from argument-buffer members that merges
-/// join, declared as one runtime array of the set-1 heap, like a slot.
+/// join, declared as one runtime array of the set-1 heap, like a slot. Handles whose operations
+/// spell textures of several types, or state both accesses (an array of handles of every kind, one
+/// element read as the kind the run finds it to be), are one such array for each: each operation
+/// goes through that of its own type and access.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct HeapPlan {
+    /// The group of handles (`HeapGroups::group`), which is the array's own number but for the
+    /// second array of a group and those after it.
+    pub handles: u32,
     /// The members' declared access: a sampled or a storage class.
     pub access: ImageAccess,
-    /// The shape its operations spell (all agree).
+    /// The shape its operations spell.
     pub shape: Option<ImageShape>,
     /// The texel class its reads and writes spell; `None` when only queries use it (declared
     /// `Float`).
@@ -326,7 +348,7 @@ pub struct HeapPlan {
     /// write stores the words of a texture held through a view of another format
     /// (`super::alias`), set by [`finish`]: the same binding's.
     pub aliased: Option<(ImageHandleClass, ImageDecl)>,
-    /// A `read_write` storage group whose level count is queried: the sampled class of its shape
+    /// A storage group whose level count is queried: the sampled class of its shape
     /// and its declaration, set by [`finish`]. A query of a storage image needs a sampled one, so
     /// the count is the level count of the sampled view the set-1 sampled array holds at the same
     /// element.
@@ -338,9 +360,16 @@ pub struct HeapPlan {
 }
 
 impl HeapPlan {
+    /// The sampler use whose set-1 array's element 0 the group's reads by face sample through, as
+    /// [`SlotPlan::face_sampler`].
+    pub(crate) fn face_sampler(&self) -> Option<crate::metal::sampler::SamplerUse> {
+        read_by_face(self.uses, self.decl.as_ref())
+    }
+
     /// A group the function has not used yet, of members with `access`.
-    pub fn new(access: ImageAccess) -> HeapPlan {
+    pub fn new(handles: u32, access: ImageAccess) -> HeapPlan {
         HeapPlan {
+            handles,
             access,
             shape: None,
             texel: None,
@@ -363,14 +392,19 @@ impl HeapPlan {
     pub fn observe(&mut self, shape: ImageShape, texel: Option<TexelClass>) -> Result<(), Error> {
         agree((&mut self.shape, &mut self.texel), (shape, texel))
     }
+
+    /// Whether an operation of shape `shape` and texel class `texel` may go through this array.
+    pub(super) fn takes(&self, shape: ImageShape, texel: Option<TexelClass>) -> bool {
+        self.shape.is_none_or(|s| s == shape)
+            && !matches!((self.texel, texel), (Some(a), Some(b)) if a != b)
+    }
 }
 
 /// The heap class and declaration of group `h` with shape `shape` (a sampled group's texture
 /// sampled through a separate heap sampler), checked on the profile: the descriptor-indexing
 /// features the heap array needs (a runtime array, partially bound, indexed non-uniformly, updated
 /// after bind), and a storage class's formatless access. What the profile lacks is one
-/// `Unsupported{ArgumentBufferTextures}` naming all of it, its cause `HeapFeatures`; a cube group
-/// read, written or updated by face is not implemented (`HeapCube`).
+/// `Unsupported{ArgumentBufferTextures}` naming all of it, its cause `HeapFeatures`.
 fn declare_heap(cx: &SelectCx<'_>, h: &HeapPlan, shape: ImageShape) -> Result<HeapDecl, Error> {
     if !(h.access == ImageAccess::Storage && h.uses.atomic) {
         return Ok((declare_heap_as(cx, h, shape, false)?, None));
@@ -379,9 +413,10 @@ fn declare_heap(cx: &SelectCx<'_>, h: &HeapPlan, shape: ImageShape) -> Result<He
     // the atomic. Its reads and writes stay on the formatless class (both arrays hold the member
     // at its handle's element): the descriptor holds the member's own view, which only a
     // formatless access may read in the member's format. Where the device lacks the features of
-    // that access, the group is refused by `declare_heap_as`, naming them.
+    // that access, the group is refused by `declare_heap_as`, naming them. So does a query of a texture
+    // that need not be the one updated.
     let r32 = declare_heap_as(cx, h, shape, true)?;
-    if h.uses.read || h.uses.write {
+    if h.uses.read || h.uses.write || h.uses.either {
         return Ok((declare_heap_as(cx, h, shape, false)?, Some(r32)));
     }
     Ok((r32, Some(r32)))
@@ -409,11 +444,13 @@ fn declare_heap_as(
         // A texture buffer group is a texel-buffer class: a uniform texel buffer array where its
         // members are read only, a formatless storage texel buffer array where they are written.
         ImageDim::Buffer => Dim::Buffer,
-        // A cube group that is only sampled and queried is the sampled cube class, its members
-        // held through their cube views: a size, array-size, or level-count query is the cube
-        // view's own, as a slot cube's is (an arrayed cube's size counts cubes). A cube read or
-        // written by face is addressed through a 2D-array view, which needs its own class.
-        ImageDim::Cube if !storage && !(h.uses.read || h.uses.write || h.uses.atomic) => {
+        // A sampled cube group is the sampled cube class, its members held through their cube
+        // views: a size, array-size, or level-count query is the cube view's own, as a slot cube's
+        // is (an arrayed cube's size counts cubes), and a read by face samples it
+        // ([`samples_cube_element`]). A storage cube group's element is the 2D-array view of its
+        // faces, as a storage cube slot's is.
+        ImageDim::Cube if storage => Dim::D2,
+        ImageDim::Cube => {
             if shape.array && !cx.profile.fields().images.cube_array {
                 return Err(Unsupported::needs(
                     Feature::CubeArray,
@@ -423,10 +460,8 @@ fn declare_heap_as(
             }
             Dim::Cube
         }
-        ImageDim::Cube => {
-            return Err(Unsupported::argument_buffer(ArgumentBufferCause::HeapCube).into())
-        }
     };
+    let cube_as_array = storage && shape.dim == ImageDim::Cube;
     let buffer = shape.dim == ImageDim::Buffer;
     // A depth texture read without comparison is a member of the float class of its shape: the
     // consumer holds a depth texture there through its depth-aspect view, whose texel's first
@@ -548,7 +583,7 @@ fn declare_heap_as(
     }
     let decl = ImageDecl {
         dim,
-        arrayed: shape.array,
+        arrayed: shape.array || cube_as_array,
         multisampled: shape.ms,
         depth: compare,
         usage: if storage {
@@ -558,7 +593,7 @@ fn declare_heap_as(
         },
         format: atomic.map_or(crate::spv::ImageFormat::Unknown, |(f, _)| f),
         texel,
-        cube_as_array: false,
+        cube_as_array,
         class: StorageImageClass::Identity,
         level_views: None,
         extended: None,
@@ -1261,11 +1296,11 @@ fn merged_uses(cx: &mut SelectCx<'_>) -> Result<(), Error> {
     let Some(groups) = &t.heap_groups else {
         return Ok(());
     };
-    for (group, h) in &t.heap {
+    for h in t.heap.values() {
         let Some(shape) = h.shape else {
             continue;
         };
-        for index in groups.slots(*group) {
+        for index in groups.slots(h.handles) {
             let s = (t.slots.get_mut(&index))
                 .ok_or_else(|| crate::error::invariant("a merged texture slot is not planned"))?;
             let padded = (inputs.extended_range.get(&s.slot))
@@ -1279,6 +1314,58 @@ fn merged_uses(cx: &mut SelectCx<'_>) -> Result<(), Error> {
             s.observe(shape, h.texel)?;
             s.merged = s.merged.or(h.uses);
         }
+    }
+    held_uses(inputs, t)
+}
+
+/// [`merged_uses`] of the slots whose textures a group's loads of thread memory may read
+/// (`HeapGroups::held`). Such a load may be of another member than the slot's texture lies in: one
+/// of another access, shape or numeric type reads another texture. `StaticAndHeap` where the slot's
+/// own operations do not say which of several it is.
+fn held_uses(
+    inputs: &crate::pipeline::LoweringInputs,
+    t: &mut super::TexturePlan,
+) -> Result<(), Error> {
+    let Some(groups) = &t.heap_groups else {
+        return Ok(());
+    };
+    let refused = || Err(Unsupported::argument_buffer(ArgumentBufferCause::StaticAndHeap).into());
+    let mut taken: std::collections::BTreeMap<u32, (ImageShape, Option<TexelClass>, Uses)> =
+        Default::default();
+    let arrays = |(group, index): (u32, u32)| {
+        (t.heap.values())
+            .filter(move |h| h.handles == group)
+            .map(move |h| (h, index))
+    };
+    for (h, index) in groups.held().iter().copied().flat_map(arrays) {
+        let (Some(shape), Some(s)) = (h.shape, t.slots.get(&index)) else {
+            continue;
+        };
+        let other =
+            |held: Option<TexelClass>| matches!((held, h.texel), (Some(a), Some(b)) if a != b);
+        if (s.shape.is_some_and(|s| s != shape) || other(s.texel))
+            || s.storage() != (h.access == ImageAccess::Storage)
+        {
+            continue;
+        }
+        let padded = (inputs.extended_range.get(&s.slot))
+            .is_some_and(|form| form.linear_padded_plane())
+            && super::padded_shape(inputs, shape);
+        if aliased(inputs, s) && !padded {
+            return refused();
+        }
+        let (held, texel, uses) = (taken.entry(index)).or_insert((shape, h.texel, Uses::default()));
+        if *held != shape || other(*texel) {
+            return refused();
+        }
+        *texel = texel.or(h.texel);
+        *uses = uses.or(h.uses);
+    }
+    for (index, (shape, texel, uses)) in taken {
+        let s = (t.slots.get_mut(&index))
+            .ok_or_else(|| crate::error::invariant("a merged texture slot is not planned"))?;
+        s.observe(shape, texel)?;
+        s.merged = s.merged.or(uses);
     }
     Ok(())
 }
@@ -1325,7 +1412,7 @@ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
         // answer.
         let levels = match h.access == ImageAccess::Storage && h.uses.levels {
             true => {
-                let mut sampled = HeapPlan::new(ImageAccess::Sampled);
+                let mut sampled = HeapPlan::new(*group, ImageAccess::Sampled);
                 sampled.shape = Some(shape);
                 sampled.uses.query = true;
                 Some(declare_heap(cx, &sampled, shape)?.0)
@@ -1538,10 +1625,14 @@ impl SlotPlan {
     /// slot is a sampled cube or cube array that is read ([`samples_cube_element`]): its
     /// declaration is then its cube element, and nothing else declares a cube read.
     pub(crate) fn face_sampler(&self) -> Option<crate::metal::sampler::SamplerUse> {
-        let d = self.decl.as_ref()?;
-        (self.uses.read && d.dim == Dim::Cube && d.usage == ImageUsage::Sampled)
-            .then(|| face_sampler_use(d))
+        read_by_face(self.uses, self.decl.as_ref())
     }
+}
+
+/// The sampler use of a slot's or heap group's reads by face, of `uses` and declaration `decl`.
+fn read_by_face(uses: Uses, decl: Option<&ImageDecl>) -> Option<crate::metal::sampler::SamplerUse> {
+    let d = decl?;
+    (uses.read && d.dim == Dim::Cube && d.usage == ImageUsage::Sampled).then(|| face_sampler_use(d))
 }
 
 /// Under the identity domains, the class of the set-1 array whose elements texture slot

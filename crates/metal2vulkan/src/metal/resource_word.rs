@@ -4,7 +4,7 @@
 //! [`SamplerWord`](crate::metal::sampler::SamplerWord).
 
 use crate::metal::format::{YCbCrMatrix, YCbCrRange};
-use crate::metal::{PixelFormat, TextureSwizzleChannels, TextureUsage};
+use crate::metal::{PixelFormat, TextureSwizzle, TextureSwizzleChannels, TextureUsage};
 
 /// The high word of a texture's `gpuResourceID`, from its pixel format and swizzle alone. The
 /// bits:
@@ -220,6 +220,55 @@ impl std::fmt::Display for ReservedYCbCrMatrix {
 
 impl std::error::Error for ReservedYCbCrMatrix {}
 
+/// A texture buffer's swizzle as an entry of the table a function compiled under
+/// [`LoweringInputs::texel_swizzles`](crate::pipeline::LoweringInputs::texel_swizzles) reads: the
+/// source of lane `c` (0 red to 3 alpha) in bits `3c` to `3c + 2`, a channel's number (0 to 3), 4
+/// for 0 or 5 for 1, exclusive-or `c`. So each channel's own is 0, as is the entry of an index whose
+/// texture buffer has no swizzle.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct TexelSwizzle(pub u32);
+
+impl TexelSwizzle {
+    /// The entry of `swizzle`.
+    pub fn of(swizzle: TextureSwizzleChannels) -> TexelSwizzle {
+        let sources = [swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha];
+        let entry = (0u32..).zip(sources).fold(0, |entry, (lane, source)| {
+            let source = match source {
+                TextureSwizzle::Red => 0,
+                TextureSwizzle::Green => 1,
+                TextureSwizzle::Blue => 2,
+                TextureSwizzle::Alpha => 3,
+                TextureSwizzle::Zero => 4,
+                TextureSwizzle::One => 5,
+            };
+            entry | (source ^ lane) << (3 * lane)
+        });
+        TexelSwizzle(entry)
+    }
+}
+
+/// A texture's levels as an entry of the table a function that reads or writes a storage texture
+/// through a handle at a level other than the constant 0 reads
+/// ([`PushField::HandleLevels`](crate::pipeline::sym::PushField::HandleLevels)): the first element
+/// of the run of set 1's storage array that holds a single-level view of each of its levels, in
+/// order, in bits 0-23, and its level count in bits 24-31. 0 is an entry without a run: the texture
+/// has one level, the element its resource ID's index names.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct HandleLevels(pub u32);
+
+impl HandleLevels {
+    /// The bit the level count begins at.
+    pub const COUNT_SHIFT: u32 = 24;
+
+    /// The entry of a texture of `count` levels whose run begins at element `first`, which is below
+    /// 2^24.
+    pub const fn of(first: u32, count: u8) -> HandleLevels {
+        HandleLevels(first & ((1 << Self::COUNT_SHIFT) - 1) | (count as u32) << Self::COUNT_SHIFT)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,5 +375,23 @@ mod tests {
             assert_eq!(rgba, plain);
             assert_eq!(rgba, Some(TextureWord(70 << 16 | 0b110_100_100_100)));
         }
+    }
+
+    /// Each channel's own is entry 0, and any other entry says each lane's source.
+    #[test]
+    fn a_texel_swizzle_says_each_lanes_source() {
+        assert_eq!(
+            TexelSwizzle::of(TextureSwizzleChannels::DEFAULT),
+            TexelSwizzle(0)
+        );
+        let by = TextureSwizzleChannels {
+            red: TextureSwizzle::Alpha,
+            green: TextureSwizzle::Zero,
+            blue: TextureSwizzle::One,
+            alpha: TextureSwizzle::Red,
+        };
+        let entry = TexelSwizzle::of(by).0;
+        let sources = [0, 1, 2, 3].map(|lane| entry >> (3 * lane) & 7 ^ lane);
+        assert_eq!(sources, [3, 4, 5, 0]);
     }
 }

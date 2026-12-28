@@ -155,8 +155,10 @@ pub enum MultisampleStencilResolveFilter {
     #[default]
     Sample0,
     /// `MTLMultisampleStencilResolveFilterDepthResolvedSample`: the stencil of the sample whose
-    /// depth the depth resolve keeps. No Vulkan resolve mode picks it: refused, [`Gap::RenderPass`]
-    /// of [`RenderPassKind::ResolveFilter`].
+    /// depth the depth resolve keeps. Beside a depth that resolves by
+    /// [`Sample0`](MultisampleDepthResolveFilter::Sample0) that is sample 0's. Beside any other no
+    /// Vulkan resolve mode picks it: refused, [`Gap::RenderPass`] of
+    /// [`RenderPassKind::DepthResolvedSample`].
     DepthResolvedSample,
 }
 
@@ -454,10 +456,10 @@ pub struct RenderPassDescriptor {
     /// positions than the pass's samples, a coordinate outside `[0, 1)`, other positions in a pass
     /// of one sample, or on a device that answers no. Not built
     /// ([`RenderPassKind::SamplePositions`]): other positions at a sample count whose locations the
-    /// device does not offer, in a pass that resolves its depth attachment, or in a pass with a
-    /// depth attachment on a device without unified image layouts (`unifiedImageLayouts`), or whose
-    /// image format query does not make its image for them. A draw whose fragment function
-    /// interpolates at a sample in such a pass is not built either
+    /// device does not offer, in a pass that resolves its depth attachment, or beside a depth
+    /// attachment whose image format query does not make its image for them. A
+    /// fragment function that interpolates at a sample reads its input at the sample's position
+    /// here, as on Metal; a mesh pipeline state's that does so is not built
     /// ([`DrawKind::SamplePositions`](crate::DrawKind::SamplePositions)).
     pub sample_positions: Vec<crate::SamplePosition>,
     /// `openGLModeEnabled`, Apple SPI, `false` by default: the pass clips and maps clip space's z as
@@ -1962,7 +1964,17 @@ impl Pass {
                             MultisampleDepthResolveFilter::Max => vk::ResolveModeFlags::MAX,
                         };
                         if !core.resolve_modes.depth.contains(mode) {
-                            return Err(gap(RenderPassKind::ResolveFilter));
+                            // The stencil's filter keeps its name whatever the depth's modes.
+                            let s = &d.stencil_attachment;
+                            let into = s.resolve_texture.is_some();
+                            let of_depth = s.texture.is_some()
+                                && matches!(resolving(s.store_action, into), Ok(true))
+                                && s.stencil_resolve_filter
+                                    == MultisampleStencilResolveFilter::DepthResolvedSample;
+                            return Err(gap(match of_depth {
+                                true => RenderPassKind::DepthResolvedSample,
+                                false => RenderPassKind::ResolveFilter,
+                            }));
                         }
                         let into = ResolveInto {
                             texture: into,
@@ -2020,8 +2032,18 @@ impl Pass {
                             MultisampleStencilResolveFilter::Sample0 => {
                                 vk::ResolveModeFlags::SAMPLE_ZERO
                             }
+                            // The depth's resolve keeps sample 0.
+                            MultisampleStencilResolveFilter::DepthResolvedSample
+                                if (self.depth.as_ref())
+                                    .and_then(|depth| depth.resolve.as_ref())
+                                    .is_some_and(|resolve| {
+                                        resolve.mode == vk::ResolveModeFlags::SAMPLE_ZERO
+                                    }) =>
+                            {
+                                vk::ResolveModeFlags::SAMPLE_ZERO
+                            }
                             MultisampleStencilResolveFilter::DepthResolvedSample => {
-                                return Err(gap(RenderPassKind::ResolveFilter))
+                                return Err(gap(RenderPassKind::DepthResolvedSample))
                             }
                         };
                         if !core.resolve_modes.stencil.contains(mode) {

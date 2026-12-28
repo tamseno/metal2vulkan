@@ -2005,10 +2005,10 @@ impl Counters {
     }
 
     /// Gives the first slot of [`Gauges::threads`] that holds `from`, 0 for a free one, to the thread
-    /// `to`, where there is one.
-    pub(crate) fn slot_of(&self, from: u64, to: u64) {
+    /// `to`; false where none does.
+    pub(crate) fn slot_of(&self, from: u64, to: u64) -> bool {
         (self.atomics.threads.iter())
-            .any(|slot| (slot.compare_exchange(from, to, Relaxed, Relaxed)).is_ok());
+            .any(|slot| (slot.compare_exchange(from, to, Relaxed, Relaxed)).is_ok())
     }
 
     /// No Metal counterpart: the live count of each kind of resource.
@@ -2268,8 +2268,9 @@ counted! {
     /// what is owed and moves the attachments from their home layouts to the pass's (none where the
     /// pass opens its command buffer or follows a blit, or an earlier barrier that no command came
     /// after, and moves nothing, where a copy or a move its first draw needs goes ahead of it and
-    /// leaves nothing to move, or where the pass neither begins a rendering nor resolves an image
-    /// directly).
+    /// leaves nothing to move, where the pass touches nothing the passes before it touched
+    /// ([`passes_apart`](Self::passes_apart)), or where the pass neither begins a rendering nor
+    /// resolves an image directly).
     pass_start_barriers: u64 = PassStartBarriers,
     /// Of [`barriers`](Self::barriers), the barrier at a render pass's end that moves its
     /// attachments back to their home layouts. A pass that moves none home owes its barrier: the
@@ -3167,7 +3168,8 @@ counted! {
     /// attachment: each with the image in the feedback layout, after the barrier that moved it
     /// there or the barrier an earlier draw owed it, counted in [`barriers`](Self::barriers), by
     /// region inside the rendering where the draw reads at its fragments' own pixels alone
-    /// ([`in_pass_barriers`](Self::in_pass_barriers)). A
+    /// ([`in_pass_barriers`](Self::in_pass_barriers)), and none where no draw since the last such
+    /// barrier rendered near them. A
     /// count, no bytes. Metal records no barrier for such a draw. On a device without the loop
     /// such a draw reads the image's shadow instead, its copies in
     /// [`attachment_read_copies`](Self::attachment_read_copies).
@@ -3205,7 +3207,9 @@ counted! {
     /// attachment feedback loop ([`attachment_loop_reads`](Self::attachment_loop_reads)), in a
     /// pass of one layer and one sample, or for a colour read (`[[color(n)]]`) in a layered pass
     /// of one sample, to the fragment shader's sampled reads, a global memory barrier, which
-    /// `dynamicRenderingLocalRead` allows in a dynamic rendering. The rendering goes on: no such
+    /// `dynamicRenderingLocalRead` allows in a dynamic rendering, and none where no pixel the draw
+    /// may read lies in a rectangle the draws since the last such barrier rendered. The rendering
+    /// goes on: no such
     /// read, and no such write in a pass of one layer and one sample, ends it.
     in_pass_barriers: u64 = InPassBarriers,
     /// Draws whose functions may read a texture beyond their slots (an argument buffer's
@@ -3312,6 +3316,17 @@ counted! {
     /// return, in total: the time the driver may have held them behind the frees, with their own
     /// time in the driver. Each call's time is added as it returns.
     submit_call_nanos_during_frees: u64 = SubmitCallNanosDuringFrees,
+    /// The longest of those calls, in nanoseconds: the most one submission may have waited out of a
+    /// free. A maximum since the device was made, so the difference of two reads does not apply to
+    /// it.
+    submit_call_during_frees_max_nanos: u64 = SubmitCallDuringFreesMaxNanos,
+    /// The block-maker thread's frees of memory given back (imported and exported blocks, released
+    /// textures' own allocations, surface planes' imports) made at no moment clear of a submit:
+    /// with a command buffer recording, or one committed and due to be submitted. Each had waited
+    /// for such a moment for a second since it was given back, or went as more than 64 MiB
+    /// ([`Gauges::unfreed_bytes`]) or more than 32 pieces waited. A program that leaves such moments
+    /// counts none.
+    frees_past_moment: u64 = FreesPastMoment,
     /// Allocations of the pool's Shared class, unit or long, made within a second after an idle
     /// allocation of the class and of the same length was freed, which would have served the takes
     /// of this one: memory given back and taken again, the pool looping. Each free counts one such
@@ -3468,6 +3483,20 @@ counted! {
     /// copies in [`over`](Self::over) of [`OverCause::HostMemoryRestore`]. No
     /// Metal counterpart: Metal's texture over a no-copy buffer is its bytes, with no move.
     textures_in_place_over_imports: u64 = TexturesInPlaceOverImports,
+    /// Of [`textures_over_compressible_memory`](Self::textures_over_compressible_memory), those on
+    /// a device with no memory type for buffers alone: its device-local, host-visible type is of a
+    /// small heap of its own (a card or a system without resizable BAR), so no Private block of the
+    /// device is kept from the fault. No Metal counterpart.
+    textures_over_compressible_no_type: u64 = TexturesOverCompressibleNoType,
+    /// Of [`textures_over_compressible_memory`](Self::textures_over_compressible_memory), and not of
+    /// [`textures_over_compressible_no_type`](Self::textures_over_compressible_no_type), those over
+    /// a buffer placed in a heap ([`Device::new_heap_buffer`](crate::Device::new_heap_buffer)),
+    /// whose block may hold optimal images and so takes the Private type. No Metal counterpart.
+    textures_over_compressible_heap: u64 = TexturesOverCompressibleHeap,
+    /// Of [`textures_over_compressible_memory`](Self::textures_over_compressible_memory), the rest:
+    /// over a buffer in a Private block taken without the word for buffers alone
+    /// ([`Device::take_block`](crate::Device::take_block)). No Metal counterpart.
+    textures_over_compressible_block: u64 = TexturesOverCompressibleBlock,
     /// Contents lowered for a 4:2:2 texture (`GBGR422`, `BGRG422`): a compute or render state's
     /// content made at the first dispatch or draw that binds one at a slot its functions read, or
     /// that may reach one through a handle while one lives on the device
@@ -3782,6 +3811,12 @@ counted! {
     /// As [`early_passes_vertex_texture`](Self::early_passes_vertex_texture), passes whose first
     /// draw needs no such wait, of a state that began an earlier pass that came to a draw that did.
     early_passes_remembered: u64 = EarlyPassesRemembered,
+    /// Passes that began with no barrier behind passes no barrier had ordered: what they render
+    /// into and what their first draw reads, no such pass wrote, nor read what they render into. A
+    /// later draw of one that reads what such a pass wrote ends the rendering for the barrier and
+    /// counts in [`rendering_interrupts`](Self::rendering_interrupts). No Metal counterpart: Metal
+    /// orders two passes by the resources they share.
+    passes_apart: u64 = PassesApart,
     /// Mesh draws recorded of a state without an object function: each one task workgroup of the
     /// state's launcher, which emits the mesh grid (`drawMeshThreadgroups:`, `drawMeshThreads:` and
     /// `drawMeshThreadgroupsWithIndirectBuffer:`). A draw of an empty grid records nothing and is
@@ -4030,6 +4065,21 @@ impl Metrics {
     pub const fn over(&self, cause: OverCause) -> OverCopies {
         self.over_by_cause[cause.index()]
     }
+
+    /// Textures over a buffer made in place in Private memory that the device's driver may keep
+    /// compressed under the image and not under the buffer, or the other way, each counted at its
+    /// making: their texels may read scrambled. Counted only where the driver-bug row
+    /// [`DriverBug::AliasCompression`](crate::floor::DriverBug::AliasCompression) applies, 0 on every other
+    /// device, each under one cause, the first that holds, in this order:
+    /// [`textures_over_compressible_no_type`](Self::textures_over_compressible_no_type),
+    /// [`textures_over_compressible_heap`](Self::textures_over_compressible_heap) and
+    /// [`textures_over_compressible_block`](Self::textures_over_compressible_block), whose sum it
+    /// is.
+    pub const fn textures_over_compressible_memory(&self) -> u64 {
+        self.textures_over_compressible_no_type
+            + self.textures_over_compressible_heap
+            + self.textures_over_compressible_block
+    }
 }
 
 /// No Metal counterpart: the calls of one part of the consumer's takes, buffer makes and texture
@@ -4198,8 +4248,8 @@ counted! {
     lod_clamp_variants: u64 = LodClampVariants,
     /// Runs of set 1's level elements textures hold, each a texture's single-level storage views
     /// from its first bind to a slot written or read at a level other than the constant 0 until it
-    /// is released and its work retired: at most 4,096
-    /// ([`Limit::LevelElements`](crate::Limit::LevelElements)).
+    /// is released and its work retired: at most 4,096 of textures of 9 to 15 levels, and 32,760 of
+    /// textures of two ([`Limit::LevelElements`](crate::Limit::LevelElements)).
     level_elements: u64 = LevelElements,
     /// `VkPipeline`s.
     pipelines: u64 = Pipelines,
@@ -4637,6 +4687,12 @@ counted! {
     /// (`PipelineInterface::handle_float_images`) runs the content lowered under
     /// `LoweringInputs::xr_srgb_handles`.
     () => XrSrgbTextures,
+    /// The texture buffers, and views of them, that read through a swizzle
+    /// (`TextureInner::texel_swizzle`), read inside the crate alone: while any lives, a draw or
+    /// dispatch of a stage that may read a texture buffer through a handle
+    /// (`PipelineInterface::handle_texel_reads`) runs the content lowered under
+    /// `LoweringInputs::texel_swizzles`.
+    () => SwizzledTextureBuffers,
     /// The textures of an `_sRGB` two-plane format that shaders may read through an index of
     /// their own, read inside the crate alone: while any lives, a draw or dispatch of a stage that
     /// reaches a `float` colour texture through a handle runs the content lowered under

@@ -784,13 +784,16 @@ pub struct AccessPlan {
     /// The stores of handles into thread memory held as data ([`cell`]) and into device memory
     /// ([`handle`]), each writing its handle's resource ID.
     pub data_handles: BTreeSet<InstId>,
-    /// Those of textures whose bytes nothing reads, which write nothing.
-    pub unread_handles: BTreeSet<InstId>,
+    /// The stores of handles, and of pointers no cell encodes, whose bytes nothing reads, which
+    /// write nothing ([`cell`]).
+    pub unread_stores: BTreeSet<InstId>,
     /// The `ptrtoint`s of handles whose every use is one of those stores, which store the handles.
     pub handle_bits: BTreeSet<InstId>,
     /// The argument buffers' textures held as their resource IDs, which such a store writes: every
     /// handle of a group, or none ([`handle`]).
     pub kept_ids: BTreeSet<InstId>,
+    /// The slot groups of thread memory ([`cell`]) that hold such textures, as their IDs too.
+    pub kept_cells: BTreeSet<InstId>,
     /// The groups of handles tried, each with whether it is held so.
     pub kept_groups: BTreeMap<u32, bool>,
     /// The encodings the loads of each pointer-cell slot group read ([`cell`]), by group: planned
@@ -1516,8 +1519,8 @@ fn unaliased_slots(
 /// (`bind::mesh_arguments`), before its slots' forms are chosen: neither a stage-input descriptor
 /// or fetch (`sources`) nor a tile function's attachments. It reads its draw's group counts at
 /// `GroupCountsAddress` and the rest of its region from its own `DispatchRegion`, whatever builtins
-/// it reads ([`object_region`]); its workgroups past Metal's last threadgroup return early as
-/// wholes.
+/// it reads ([`object_region`]), or from its command's record (`stage_io::record::plan_own`); its
+/// workgroups past Metal's last threadgroup return early as wholes.
 fn plan_regions(cx: &mut SelectCx<'_>, sources: &[SlotRef]) -> Result<(), Error> {
     if !sources.is_empty()
         || cx.inputs.stage_input.is_some()
@@ -1525,7 +1528,9 @@ fn plan_regions(cx: &mut SelectCx<'_>, sources: &[SlotRef]) -> Result<(), Error>
     {
         return Err(Unsupported::not_implemented(Feature::GpuEncodedIndirectCommands).into());
     }
-    cx.push.insert(PushField::DispatchRegion);
+    if cx.families.stage_io.record.is_none() {
+        cx.push.insert(PushField::DispatchRegion);
+    }
     cx.push.insert(PushField::GroupCountsAddress);
     Ok(())
 }
@@ -2053,7 +2058,7 @@ pub fn select(
     if let Some(s) = object::select(cx, at, inst, m)? {
         return Ok(AccessStrategy::Object(s));
     }
-    if let Some(s) = cell::select(cx, at, inst)? {
+    if let Some(s) = cell::select(cx, at, inst, m)? {
         return Ok(AccessStrategy::Cell(s));
     }
     if let Some(s) = handle::select(cx, at, inst, m)? {

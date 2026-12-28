@@ -700,24 +700,34 @@ fn a_timed_out_run_takes_its_whole_session_with_it() {
             pid_file.display()
         ),
     );
-    let config = config(scratch.path(), executor, Duration::from_secs(2));
     let runs = plan(std::slice::from_ref(&stuck), &[Pass::Engine], &[], None);
-    let finished = run_batch(&config, &runs, |_| {}).unwrap();
-    assert_eq!(finished.len(), 1);
-    assert_eq!(finished[0].outcome, Outcome::Timeout);
-    assert_eq!(finished[0].ended, "timeout");
-    assert_eq!(finished[0].detail, "killed after 2 s");
-    let worker = fs::read_to_string(&pid_file)
-        .unwrap()
-        .trim()
-        .parse::<libc::pid_t>()
-        .unwrap();
+    // A host at work for others may not have started the worker by the run's deadline: the run is
+    // made again then, with twice the time.
+    let killed_after = |seconds| {
+        let config = config(
+            scratch.path(),
+            executor.clone(),
+            Duration::from_secs(seconds),
+        );
+        let finished = run_batch(&config, &runs, |_| {}).unwrap();
+        assert_eq!(finished.len(), 1);
+        assert_eq!(finished[0].outcome, Outcome::Timeout);
+        assert_eq!(finished[0].ended, "timeout");
+        assert_eq!(finished[0].detail, format!("killed after {seconds} s"));
+        let pid = fs::read_to_string(&pid_file).ok()?;
+        pid.trim().parse::<libc::pid_t>().ok()
+    };
+    let worker = [2, 4, 8, 16].into_iter().find_map(killed_after);
+    let worker = worker.expect("the worker wrote its pid ahead of a deadline");
+    // A killed worker answers the probe until the system's first process reaps it, which a host at
+    // work for others does late: one that was not killed sleeps on for ten minutes.
     // SAFETY: a signal-0 probe of a pid this test's worker wrote.
-    let alive = unsafe { libc::kill(worker, 0) } == 0;
-    assert!(
-        !alive || session_member_is_zombie(worker),
-        "worker {worker} survived its run's timeout"
-    );
+    let alive = || unsafe { libc::kill(worker, 0) } == 0 && !session_member_is_zombie(worker);
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while alive() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(!alive(), "worker {worker} survived its run's timeout");
 }
 
 #[cfg(target_os = "linux")]

@@ -11,14 +11,20 @@
 //! rendering, blending, resolves, sampling, copies of texels and visibility counts. A case whose
 //! answers vary by design ([`Case::answers_vary`]) is left out. So is a site whose known-gaps row
 //! lists several answers for the venue: the device may give either within one process, as an RTX
-//! 5080 did for the bits of a NaN widened from `half`. The texels a case leaves unchecked
-//! ([`Loosening::Unchecked`]) are not compared here either.
+//! 5080 did for the bits of a NaN widened from `half`. So is one where the row says the driver reads
+//! bytes nothing wrote. The texels a case leaves unchecked ([`Loosening::Unchecked`]) are not
+//! compared here either.
+//!
+//! A driver may lose a colour write now and then ([`crate::lost_writes`]). Where a `loses` row of the
+//! known gaps names the case and the venue, an answer that differs as such a loss does is printed and
+//! counted, and is no move, while they are few.
 
 use crate::allowance::{Allowance, Loosening, Offered};
 use crate::case::{Abort, Case};
 use crate::compare::compare_run;
 use crate::device::Venues;
 use crate::known_gaps::ledger;
+use crate::lost_writes::{self, ONE_IN};
 use crate::rt_side::{RtDevice, RtSide};
 use crate::run::selected;
 use crate::transcript::{Sites, Transcript};
@@ -74,7 +80,7 @@ struct Answered {
 struct Held {
     case: &'static str,
     first: Answered,
-    /// The sites not compared: the venue's known gaps list several answers there.
+    /// The sites not compared: a row of the venue's known gaps says its answer may change.
     several: Vec<String>,
     /// What the case leaves unchecked.
     unchecked: Vec<Allowance>,
@@ -84,6 +90,20 @@ struct Held {
     moved: Vec<Duration>,
     /// What the first answer that moved differs by, its "Metal" the case's first answer.
     by: Vec<String>,
+    /// Whether a `loses` row of the known gaps names the case on the venue.
+    loses: bool,
+    /// Whether an answer after the first was the first's, so that the first lost nothing.
+    agreed: bool,
+    /// The device's age at each answer that lost a colour write, and what it differs by.
+    lost: Vec<(Duration, Vec<String>)>,
+}
+
+/// How one answer of a case differs from its first.
+struct Differs {
+    /// A line for each thing that differs.
+    by: Vec<String>,
+    /// Whether a lost colour write could be the whole of it.
+    as_a_loss: bool,
 }
 
 impl Held {
@@ -102,17 +122,36 @@ impl Held {
             taken: 1,
             moved: Vec::new(),
             by: Vec::new(),
+            loses: false,
+            agreed: false,
+            lost: Vec::new(),
         }
+    }
+
+    /// The same, on a venue whose driver may lose a colour write of the case where `loses` holds.
+    fn losing(self, loses: bool) -> Held {
+        Held { loses, ..self }
     }
 
     /// Hold the answer taken when the device was `age` old against the first.
     fn observe(&mut self, age: Duration, again: &Answered) {
         self.taken += 1;
         if *again == self.first {
+            self.agreed = true;
             return;
         }
-        let by = self.differences(again);
+        let Differs { by, as_a_loss } = self.differences(again);
         if by.is_empty() {
+            self.agreed = true;
+            return;
+        }
+        if self.loses && as_a_loss {
+            // Until an answer is the first's again, the first may be the one that lost the write: the
+            // later of the two then stands for it.
+            if !self.agreed {
+                self.first = again.clone();
+            }
+            self.lost.push((age, by));
             return;
         }
         if self.moved.is_empty() {
@@ -121,10 +160,20 @@ impl Held {
         self.moved.push(age);
     }
 
-    /// What `again` differs from the first answer by, a line each, but at the sites not compared.
-    fn differences(&self, again: &Answered) -> Vec<String> {
+    /// Whether the case answered as it first did, but for what the driver may have lost.
+    fn is_steady(&self) -> bool {
+        self.moved.is_empty() && !self.loses_too_many()
+    }
+
+    /// Whether more answers lost a colour write than a driver loses.
+    fn loses_too_many(&self) -> bool {
+        self.lost.len() > 2.max(self.taken as usize / ONE_IN)
+    }
+
+    /// What `again` differs from the first answer by, but at the sites not compared.
+    fn differences(&self, again: &Answered) -> Differs {
         let notices = Offered::notices(&[]);
-        let found = compare_run(
+        let mut found = compare_run(
             &self.first.ours,
             &again.ours,
             &self.unchecked,
@@ -132,8 +181,10 @@ impl Held {
             false,
         );
         let compared = |path: &str| !self.several.iter().any(|site| site == path);
+        found
+            .divergences
+            .retain(|divergence| compared(&divergence.path));
         let mut lines: Vec<String> = (found.divergences.iter())
-            .filter(|divergence| compared(&divergence.path))
             .map(|divergence| match divergence.kind.detail() {
                 Some(detail) => format!("{divergence}, {detail}"),
                 None => divergence.to_string(),
@@ -149,7 +200,11 @@ impl Held {
             let (first, again) = (&self.first.abort, &again.abort);
             lines.push(format!("stopped: first {first:?}, then {again:?}"));
         }
-        lines
+        let alone = lines.len() == found.divergences.len();
+        Differs {
+            by: lines,
+            as_a_loss: alone && lost_writes::few(&found.divergences),
+        }
     }
 }
 
@@ -164,7 +219,7 @@ pub struct Repeats {
 impl Repeats {
     /// Whether every case answered as it first did.
     pub fn is_steady(&self) -> bool {
-        self.held.iter().all(|held| held.moved.is_empty())
+        self.held.iter().all(Held::is_steady)
     }
 
     /// The cases that moved, with when and where, and how much was repeated.
@@ -195,6 +250,30 @@ impl Repeats {
                 let _ = writeln!(out, "    {by}");
             }
         }
+        for held in &self.held {
+            if held.loses_too_many() {
+                let _ = writeln!(
+                    out,
+                    "moved: {}: {} of {} answers differ as a lost colour write does, more than a \
+                     driver loses",
+                    held.case,
+                    held.lost.len(),
+                    held.taken
+                );
+            }
+            for (age, by) in &held.lost {
+                let (case, age) = (held.case, age.as_secs_f64());
+                let _ = writeln!(out, "lost colour write: {case}: the device {age:.2} s old");
+                for by in by {
+                    let _ = writeln!(out, "    {by}");
+                }
+            }
+        }
+        if self.held.iter().any(|held| held.loses) {
+            let lost = self.held.iter().map(|held| held.lost.len()).sum();
+            let lost = lost_writes::counted(lost, "lost colour write");
+            let _ = writeln!(out, "{lost}");
+        }
         let taken: u32 = self.held.iter().map(|held| held.taken).sum();
         let fewest = self.held.iter().map(|held| held.taken).min().unwrap_or(0);
         let _ = writeln!(
@@ -205,7 +284,7 @@ impl Repeats {
             self.held.len(),
             self.devices,
             AGE.as_secs(),
-            moved.len()
+            (self.held.iter()).filter(|held| !held.is_steady()).count()
         );
         out
     }
@@ -303,10 +382,11 @@ fn on_devices(
             }
             let several = (ledger.iter())
                 .filter(|row| row.case == case.name() && row.covers_venue(device.venue()))
-                .filter(|row| row.answers().count() > 1)
+                .filter(|row| row.answer_may_change())
                 .map(|row| row.site.clone())
                 .collect();
-            let mut held = Held::new(case.name(), first, several, case.allowances());
+            let loses = lost_writes::names(case.name(), device.venue(), &ledger).is_some();
+            let mut held = Held::new(case.name(), first, several, case.allowances()).losing(loses);
             // Timed on its second run, whose pipelines the first made.
             let again = Instant::now();
             held.observe(opened.elapsed(), &take(&device, case.as_ref()).0);

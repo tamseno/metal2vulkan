@@ -69,13 +69,17 @@ the last 4,000 for sampler states bound with LOD clamps of their own, which no I
 writes reaches, its sampled-image array 131,072, the last 65,536 the second elements (plus an
 optional 4,096-element fetch tail past `2 * 65,536` for unswizzled `[[color(n)]]` fetches of
 swizzled attachments, and for fetches of a level, slice or cube's face past a texture's first, when the device's update-after-bind limits hold it), and its
-storage-image array 131,072, the last 65,536 the level elements: 4,096
-runs of 16, each the single-level storage views of one texture's levels in order from its first,
+storage-image array 131,072, the last 65,536 the level elements: runs of
+1, 2, 4, 8 or 16, each the single-level storage views of one texture's levels in order from its first,
 which a slot written or read at a level other than the constant 0 indexes. The slot pushes the
 run's first element (`PushField::TextureLevelBase`) beside the texture's level count
 (`PushField::TextureLevels`), and an access at level `l` takes element
 `first + min(l, max(count, 1) - 1)` only where `l < count`; a texture of one level pushes its own
-index, and nil 0 with count 0. No ID reaches a level element. Element `i` of each image array is the
+index, and nil 0 with count 0. A function that reaches a storage texture by its ID at such a level
+has nothing pushed for it: it reads entry `i`, the ID's index, of a table of 65,536 `u32`s at the
+address the consumer pushes (`PushField::HandleLevels`), a `metal::resource_word::HandleLevels`: the
+run's first element in bits 0-23 and the level count in bits 24-31, or 0, one level at element `i`.
+No ID reaches a level element. Element `i` of each image array is the
 texture whose ID holds index `i`, and element `i` of each texel-buffer array the texture buffer
 whose ID holds it (a read texture buffer is a uniform texel buffer, a written one a storage texel
 buffer), so the consumer writes an element once, as it makes the texture, for every pipeline; a
@@ -93,7 +97,8 @@ texture atomic or of `RG32Uint` for a `ulong` texture's reads and writes; a text
 the same, a texel buffer) is a variable of its descriptor type's binding.
 
 A shader takes a texture slot's ID from the slot's push field (`PushField::SlotGuestBase`), and an
-argument buffer's texture's ID from the member's 8 bytes, with no table between. It indexes the
+argument buffer's texture's ID from the member's 8 bytes, with no table between; so also from the 8
+bytes at any place the function reads as a texture, whatever its buffer is declared. It indexes the
 arrays with the low word, answers `is_null_texture` by whether the index is 0, and,
 where it checks a `read` itself (a device without `robustImageAccess2`), takes an out-of-bounds
 alpha of 1 from bit 12 of the word. A texture buffer whose word names a format the device holds
@@ -242,7 +247,9 @@ word's bits, bit 30 clear, and its reads answer the image's raw UNORM fields. It
 ## The texture buffer word
 
 `metal2vulkan::metal::resource_word::TextureWord::of_texture_buffer(pixelFormat, width, usage)`:
-the texture word of its format under each channel's own swizzle. Where the format has a word layout,
+the texture word of its format under each channel's own swizzle, whatever the swizzle it was made
+with, which no word of a texture buffer carries: a function that applies it finds it by the ID's
+index (`PushField::TexelSwizzles`, docs/API.md section 5). Where the format has a word layout,
 bit 13 is set and bits 0-11 hold the layout's fields in place of the border texels; a read
 through a sampler of such a texture buffer takes its format's border texels from its code. Every
 other texture buffer's word is its texture word, border texels included:

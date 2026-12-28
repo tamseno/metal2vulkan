@@ -216,7 +216,9 @@ and the (name id, value) answer pairs.
   the commits before it and before those of every commit after it. The buffer is a no-copy one,
   never Managed. Once a buffer's note is read, and until its release, a written word that
   looks like an address (above) whose value lies in that buffer's recorded range may be its
-  address: the player moves it before the bytes reach the runtime, as it moves an address
+  address, or plain data of that value: a stream may note every buffer, and a recording device
+  may put buffers at addresses as low as small numbers. The player tells the two apart by what
+  reads the word (next item). One it takes for an address it moves, as it moves an address
   argument, to the address the play put the object of the innermost live range the value lies in,
   plus its offset into that range (the buffer's, or a buffer's inside it), and counts it
   (`noted_words`). A word written into a buffer the stream reaches only as texels plays as
@@ -234,6 +236,34 @@ and the (name id, value) answer pairs.
   kind past 3, or of an object no call made, is an invalid stream. A stream recorded before the
   recorder wrote the note holds none, and the report's `addresses` line says it predates the note
   (section 10).
+- **When a noted word moves.** The player writes it as recorded and remembers it
+  (`remembered_words`), and moves it just before the commit of the first command buffer that may
+  read it as an address, or hand it on or write over it where the player cannot follow:
+  - every remembered word, wherever it lies, before a command buffer the runtime does not prove to
+    reach memory through its bound slots alone (`CommandBuffer::reads_unbound` and
+    `writes_unbound`): one of its functions loads an address or a resource ID, reads an argument
+    buffer or cannot be seen into, or it executes an indirect command buffer;
+  - the words of every buffer bound for a draw or dispatch whose pipeline state may write a
+    buffer, by the runtime's interface of the state, from the bind's offset on, or only those in
+    the bytes the translator proves a kernel to reach (a `constant T &`'s object, constant offsets
+    into a pointer). For those bytes the player translates each compute pipeline state that may
+    write a buffer once more, at its first dispatch, in the frame's `player` time (section 10); the
+    report's `kernel windows N translated again, NANOS ns, longest NANOS ns` line names the cost;
+  - the words of every buffer a copy or a fill names, but the source of a copy to a texture.
+
+  A noted word moves as it is written where nothing says who reads or writes its bytes later: in
+  `set*Bytes` data, in a buffer a texture is made over, in one a call names that is none of a
+  buffer binding, a draw or dispatch, a residency declaration, a barrier, a
+  `synchronizeResource:`, a copy or a fill, and while a committed command buffer waits on an
+  event no record has signaled. A word written over is forgotten, one written over in part is
+  judged again by the value it has then, and one in a released buffer goes with its memory, or
+  stays with the block the buffer lay in. No command buffer runs while a
+  word moves, as the player waits for each at its commit. One that waits on an event may read
+  the moved word later: the words moved meanwhile are counted
+  (`words_moved_under_a_wait`). What stays a guess: plain data in a noted buffer's range that lies
+  in memory such a command buffer reaches moves too, and a command that reads it as data then or
+  later, before it is written again, reads the moved value. A texture's texels are no addresses
+  (above): a word a kernel copies into a texture is not followed.
 - **Resource IDs.** A descriptor's resource index places its object at that ID, as Metal places it
   whether or not the index is forced: a texture descriptor's and a render pipeline's
   `resourceIndex` (`[index, forced]`), a sampler's (an index), and a view's `resourceIndex:`
@@ -728,9 +758,12 @@ contract (below) where the surface is made, and each check matches where the sta
   (`Metrics::rendering_interrupts`), its `early_passes_vertex_texture`, `early_passes_vertex_write`,
   `early_passes_vertex_address`, `early_passes_execution` and
   `early_passes_remembered` the passes that waited with every stage from their start, by cause
-  (`Metrics::early_passes_vertex_texture`), its `renderings_before_first_draw` those ended before the
-  encoder's first draw, and its `renderings_not_begun` the render encoders that began none (no draw,
-  no clear, no resolve and no visibility result query). Its `repeated_state_sets` counts the dynamic
+  (`Metrics::early_passes_vertex_texture`), its `passes_apart` those that began with no barrier
+  beside passes they share nothing with (`Metrics::passes_apart`), its
+  `renderings_before_first_draw` those ended before the encoder's first draw, and its
+  `renderings_not_begun` the render encoders that began none (no draw, no clear, no resolve and no
+  visibility result query).
+  Its `repeated_state_sets` counts the dynamic
   state setter calls that set the value the encoder held; and `over_copies_before_clears` and
   `over_copy_bytes_before_clears` the copies into a texture over a buffer in an image of its own
   that a pass whose load writes it whole would overwrite, which the runtime makes none of
@@ -785,8 +818,11 @@ contract (below) where the surface is made, and each check matches where the sta
     offset); a set of the buffer and offset the slot holds is neither. The written words that look like addresses
     (`address_looking_words`) and the 8-byte values at offsets 4 past a multiple of 8 that lie in
     a live range (`misaligned_address_words`), both played as recorded (section 5), but those of
-    the first in a noted buffer's range, moved (`noted_words`), but those written into a buffer
-    reached only as texels (`texel_only_words`, section 5), the address
+    the first in a noted buffer's range that moved (`noted_words`); of those in such a range, the
+    ones written as recorded first (`remembered_words`), the ones moved while a command buffer
+    waited on an event (`words_moved_under_a_wait`) and the ones written into a buffer
+    reached only as texels (`texel_only_words`, section 5); which words move follows the runtime's
+    proofs, so `noted_words` and `words_moved_under_a_wait` can differ between two versions; the address
     arguments (`address_arguments`) and those it moved (`relocated_words`), and the bytes it
     wrote or copied in, `m2v.write`, the copied
     buffers' `contents` and the copies from the guest's RAM (`written_bytes`). A group's calls are those played before it completed:
@@ -1148,7 +1184,8 @@ contract (below) where the surface is made, and each check matches where the sta
   blend color and stencil references, the draws (indexed or not, direct with instance counts,
   base vertex and base instance, or from an indirect buffer), the patch draws (`drawPatches:`
   and `drawIndexedPatches:`, each direct or from an indirect buffer, with a patch index buffer or
-  nil), fences and memory barriers (their stages are the runtime's to order). A bind of a range
+  nil), fences and memory barriers (their scope is played; their stages are the runtime's to
+  order). A bind of a range
   (`withRange:`) of buffers, textures or sampler states plays as the single-slot bind of each,
   from the range's location, on render and compute encoders alike.
   Compute encoders play `setStageInRegion:` (the runtime takes it and it changes nothing a
@@ -1169,12 +1206,13 @@ stream may differ from what the program did` where the stream's header lacks bit
 `device NAME runtime rt buffer alignment N` (the alignment Vulkan's memory requirements give the
 runtime's buffers, `Device::buffer_alignment`), then on a device that keeps a
 device copy of each Managed buffer, `managed digests: ...` (above), then
-`addresses address_looking_words=N misaligned_address_words=N noted_words=N texel_only_words=N
-address_arguments=N relocated_words=N differing_ids=N: written words play as recorded, the noted
-ones moved; NOTES` (the census of the written words that look like addresses, at a multiple of 8
-and 4 past one, which play as the stream holds them, and of the first those a noted buffer's
-range holds, which move, but those in a buffer reached only as texels, which play as recorded
-(section 5); the address arguments and those moved; `NOTES` `the stream predates the escape
+`addresses address_looking_words=N misaligned_address_words=N noted_words=N remembered_words=N
+words_moved_under_a_wait=N texel_only_words=N address_arguments=N relocated_words=N
+differing_ids=N: written words play as recorded, the noted ones moved; NOTES` (the census of the
+written words that look like addresses, at a multiple of 8 and 4 past one, which play as the
+stream holds them, and of the first those a noted buffer's range holds: those that moved, those
+written as recorded and remembered, those moved while a command buffer waited on an event, and
+those in a buffer reached only as texels, which play as recorded (section 5); the address arguments and those moved; `NOTES` `the stream predates the escape
 note` where it holds no `m2v.bufferEscaped` record, else `escape notes N`; and the objects
 whose ID differs from the recording's, those of the compute pipeline states' typed gap and of
 the skipped objects aside: any such object makes the play an error, as a word that names it
@@ -1272,7 +1310,8 @@ the executed counter `commit_lock_wait_nanos` gives the waits by frame, summed),
 translation the play's draws and dispatches waited for on the encoding thread; the executed counter
 `translations_at_encode` gives their count by frame, and `content_lookups_at_encode` the encoders'
 lookups of the device's map of contents, `Metrics::content_lookups_at_encode`, by frame), its
-`loss CALL RESULT` where the device was lost (`Device::loss`: the first loss's call and result,
+`kernel windows N translated again, NANOS ns, longest NANOS ns` (the player's own translations,
+section 5), its `loss CALL RESULT` where the device was lost (`Device::loss`: the first loss's call and result,
 then, where the runtime read the driver's fault report, `; fault "DESCRIPTION"` and an
 `; access KIND ADDRESS precision P PLACES`, `; instruction KIND ADDRESS precision P` or
 `; vendor "DESCRIPTION" code C data D` for each of its records, as the driver gave them; an

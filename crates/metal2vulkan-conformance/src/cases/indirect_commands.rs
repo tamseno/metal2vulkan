@@ -22,18 +22,16 @@
 //! | [`COMPUTE_STAGE_IN`] | one compute command that fetches a `[[stage_in]]` attribute at an attribute stride of its own, over a stage-in region it sets |
 //! | [`RENDER_EXECUTED`] | three render commands into a buffer: a draw, a draw of a base instance from a vertex start, and an indexed draw of a base vertex |
 //! | [`RENDER_DRAWN`] | two render commands that **rasterize**, each with a vertex and a fragment buffer of its own, into one 8 by 8 target, one of them behind a barrier |
-//! | [`LEFT_RENDER_STATES`] | nine descriptors, one property each, whose buffers are made and never executed |
+//! | [`DESCRIPTOR_PROPERTIES`] | five descriptors, one property or two each, whose buffers are made and never executed |
 //!
 //! # What Metal's own API validation says
 //!
-//! Metal's own API validation disagrees with plain Metal twice here, which is the whole reason
+//! Metal's own API validation disagrees with plain Metal once here, which is the whole reason
 //! the recording keeps it:
 //!
 //! - [`RENDER_DRAWN`]: `setBarrier` and `clearBarrier` on a buffer without mesh draws are
 //!   reported ("requires DrawMeshThreadgroups or DrawMeshThreads") while plain Metal takes them
 //!   and orders the draws.
-//! - [`LEFT_RENDER_STATES`]: a descriptor that leaves a render state to its commands is reported
-//!   while plain Metal makes the buffer.
 //!
 //! # Why none of this can hang or fault
 //!
@@ -45,9 +43,8 @@
 //! - **A render command's own render-state setters** (`setCullMode:`, `setDepthStencilState:` and
 //!   the four beside them) raise `APINotSupported` and **end Metal's process** on a device that
 //!   does not claim the `Apple10` family, which this oracle does not. The vocabulary has no step
-//!   for them at all ([`crate::indirect_commands`]), so no row can reach one. What [`LEFT_RENDER_STATES`]
-//!   asks is the *descriptor* half, which plain Metal answers: it makes a buffer that leaves those
-//!   states to its commands, and the row observes that it did without ever setting one.
+//!   for them at all ([`crate::indirect_commands`]), so no row can reach one, nor for the
+//!   descriptor's `inherit*` properties that go with them.
 //! - **An inherited pipeline state made without `supportIndirectCommandBuffers`** faults Metal's
 //!   GPU at the executing encoder. Every state a command here holds is made by
 //!   [`Side::compute_pipeline_for_commands`] or by a [`RenderPipelineSpec::for_indirect_commands`]
@@ -67,9 +64,9 @@
 //! layout of `MTLBufferLayoutStrideDynamic`, and a side that dropped the per-command stride reads
 //! the buffer at 0 — the stride Metal reads a buffer bound without one at — so every vertex of
 //! both commands fetches the same element. [`MESH_OBJECT_LENGTHS`] sets each mesh-draw command's
-//! own object threadgroup memory lengths, which `icb_object_threadgroup`'s object function reads
-//! back by **aliasing**: no builtin reports a length, so a shorter argument 0 letting one array's
-//! writes reach the next is the only way a shader can observe one.
+//! own object threadgroup memory lengths, and `icb_object_threadgroup`'s object function fills both
+//! arrays to the last word its command gave and adds each up: no builtin reports a length, so that
+//! they do not lie over one another is what a shader observes of them.
 //!
 //! # What is left, and why
 //!
@@ -1088,12 +1085,11 @@ pub const MESH_OBJECT_LENGTHS: &str = "indirect-mesh-commands-object-threadgroup
 /// The owned fixture the row runs: an object function with threadgroup memory at arguments 0 and
 /// 1 and no size of its own for either.
 ///
-/// Its thread 0 writes `0xb` into `b[0]`, then `0xa` into `a[0..63]`, then `b[0]` into word 0 of
-/// object buffer 0 and `a[63]` into word 1. So the **length** is what the words read back: where
-/// argument 0 is 256 bytes, `a`'s 64 words stay inside it and `b[0]` is still `0xb`; where it is
-/// 16 bytes, `a`'s writes reach `b`, which follows it, and `a[63]` — past both — reads 0. No
-/// builtin reports a threadgroup memory length, so this aliasing is the only way a shader can
-/// observe one at all.
+/// Its thread 0 writes every word of both, as many as words 2 and 3 of object buffer 0 say, then
+/// adds up each array into words 0 and 1. No builtin reports a threadgroup memory length, and what a
+/// write past one reaches is undefined, so what a shader observes is that the lengths its command
+/// set are there: an array shorter than its command says lies over the other, and one of the two
+/// sums is another.
 const OBJECT_LENGTH_FIXTURE: &str = "icb_object_threadgroup";
 
 /// The fixture's three stages.
@@ -1106,16 +1102,13 @@ const OBJECT_LENGTH_FUNCTIONS: MeshFunctions<'static> = MeshFunctions {
     constants: None,
 };
 
-/// The lengths the row's two commands set at arguments 0 and 1, with the words each then writes.
-///
-/// The first keeps `a` off `b` and the second does not, so the two commands answer differently
-/// with everything else about them equal: a side that set one command's lengths for both, or none
-/// at all, cannot answer both rows. Measured on an Apple M3 Max under macOS 27.0.1.
-const OBJECT_LENGTHS: [[u32; 2]; 2] = [[256, 16], [16, 16]];
+/// The bytes the row's two commands set at arguments 0 and 1: the longer at one in the first command
+/// and at the other in the second, so a side that set one command's lengths for both, or none at
+/// all, gives one of them too few.
+const OBJECT_LENGTHS: [[u32; 2]; 2] = [[1024, 16], [16, 1024]];
 
 /// Words one command's slice of the object buffer holds: the function writes words 0 and 1 of its
-/// own binding, and a third no command writes, so a command that wrote past its own slice reads
-/// as a word in the next one.
+/// own binding and reads the words of its lengths from the others ([`object_words`]).
 const OBJECT_LENGTH_WORDS: u64 = 4;
 
 /// Bytes one command's slice of the object buffer takes.
@@ -1143,6 +1136,14 @@ const OBJECT_LENGTH_DRAW: RenderCommandStep = RenderCommandStep::DrawMeshThreadg
     object: [1, 1, 1],
     mesh: [32, 1, 1],
 };
+
+/// The object buffer as the host fills it: in each command's slice, the words of the lengths it sets.
+fn object_words() -> Vec<u8> {
+    (OBJECT_LENGTHS.iter())
+        .flat_map(|[first, second]| [0, 0, first / 4, second / 4])
+        .flat_map(u32::to_le_bytes)
+        .collect()
+}
 
 /// The row's descriptor: mesh-threadgroup draws, one object and one mesh buffer, and **two**
 /// object threadgroup memory lengths, which is what lets a command set either.
@@ -1214,10 +1215,7 @@ impl Case for ObjectLengthCommands {
             )
             .as_bytes(),
         ));
-        inputs.push(Input::bytes(
-            "buffer:out",
-            &vec![0u8; OBJECT_BUFFER_WORDS as usize * 4],
-        ));
+        inputs.push(Input::bytes("buffer:out", &object_words()));
         inputs.push(Input::bytes(
             "render-targets",
             format!(
@@ -1242,11 +1240,7 @@ impl Case for ObjectLengthCommands {
             "target",
             side.render_target(OBJECT_LENGTH_SIDE, OBJECT_LENGTH_SIDE),
         )?;
-        let out = made(
-            sites,
-            "buffer:out",
-            side.buffer(&vec![0u8; OBJECT_BUFFER_WORDS as usize * 4]),
-        )?;
+        let out = made(sites, "buffer:out", side.buffer(&object_words()))?;
         let texels = (OBJECT_LENGTH_SIDE * OBJECT_LENGTH_SIDE * crate::case::TARGET_TEXEL) as usize;
         let read_back = made(sites, "buffer:read-back", side.buffer(&vec![0; texels]))?;
 
@@ -1841,7 +1835,12 @@ impl Case for DrawnCommands {
 // The descriptor row
 
 /// The name of the row that makes a buffer for each descriptor property no other row sets.
-pub const LEFT_RENDER_STATES: &str = "indirect-command-buffer-descriptor-properties";
+///
+/// Row: Color attachment mapping, from Apple7
+/// Row: Indirect command buffers containing mesh draws, from Apple9
+/// Row: Indirect command buffers (compute), from Apple3
+/// Row: Indirect command buffers (rendering), from Apple3
+pub const DESCRIPTOR_PROPERTIES: &str = "indirect-command-buffer-descriptor-properties";
 
 /// How many commands each descriptor of the row is made for.
 const DESCRIPTOR_COMMANDS: usize = 2;
@@ -1854,37 +1853,9 @@ struct Property {
 
 /// Every property the row asks about, each on a descriptor of its own.
 ///
-/// The six `inherit*` ones are the feature whose **setters** end Metal's process on this oracle.
-/// What plain Metal does with the descriptor is another matter and is what this row measures: it
-/// makes the buffer. Metal's own API validation stops that creation, which the recording's second
-/// oracle keeps beside the behaviour. The runtime's descriptor has none of the six: its commands
-/// draw with the executing encoder's states, so its side makes one buffer six times here and those
-/// sites compare that a buffer is made, not which states its commands take.
+/// Dispatches beside another command type are not asked for: `MTLIndirectCommandBuffer.h` says that
+/// they "cannot be mixed with any other command type".
 const PROPERTIES: &[Property] = &[
-    Property {
-        name: "inherit-depth-stencil-state",
-        change: |d| d.inherit_depth_stencil_state = false,
-    },
-    Property {
-        name: "inherit-depth-bias",
-        change: |d| d.inherit_depth_bias = false,
-    },
-    Property {
-        name: "inherit-depth-clip-mode",
-        change: |d| d.inherit_depth_clip_mode = false,
-    },
-    Property {
-        name: "inherit-cull-mode",
-        change: |d| d.inherit_cull_mode = false,
-    },
-    Property {
-        name: "inherit-front-facing-winding",
-        change: |d| d.inherit_front_facing_winding = false,
-    },
-    Property {
-        name: "inherit-triangle-fill-mode",
-        change: |d| d.inherit_triangle_fill_mode = false,
-    },
     Property {
         name: "support-color-attachment-mapping",
         change: |d| d.support_color_attachment_mapping = true,
@@ -1913,6 +1884,14 @@ const PROPERTIES: &[Property] = &[
             d.max_vertex_buffer_bind_count = 0;
         },
     },
+    // Commands of two kinds that no one pipeline state runs.
+    Property {
+        name: "draws-and-mesh-draws",
+        change: |d| {
+            d.command_types =
+                IndirectCommandType::DRAW.union(IndirectCommandType::DRAW_MESH_THREADGROUPS);
+        },
+    },
 ];
 
 /// The descriptor the row starts each property from: draws of primitives and one vertex buffer, so
@@ -1939,7 +1918,7 @@ pub struct DescriptorProperties;
 
 impl Case for DescriptorProperties {
     fn name(&self) -> &'static str {
-        LEFT_RENDER_STATES
+        DESCRIPTOR_PROPERTIES
     }
 
     fn metal_source(&self) -> MetalSource {

@@ -114,18 +114,21 @@
 //! neutral (the out-of-bounds texel, its alpha from the slot's resource ID's word where the
 //! function observes it). `get_num_mip_levels` of a storage texture is the pushed count, 0 for a
 //! neutral; of a 1D texture or 1D texture array, sampled or storage, always 0 (Metal has no
-//! mipmapped 1D textures). Heap storage images take only the constant 0, and a texture atomic on a
-//! slot with level views is not implemented. A `read_write` heap element's level count is the level
-//! count of the sampled view at the same element of the set-1 sampled array (`HeapPlan::levels`):
-//! the group declares that sampled class beside its storage class (a query of a storage image
-//! needs a sampled one, VUID-StandaloneSpirv-OpImageQuerySizeLod-04659). That is a texture made for
-//! shader reads, as Metal requires of `read_write` (Apple's `MTLTextureUsage.shaderWrite`
-//! documentation: a read-write texture also accessed with `read()` sets `shaderRead`); a `write`
-//! member's level count stays refused. A heap texture atomic goes through the `R32ui` / `R32i`
-//! class of the group's shape. The group's reads and writes stay on its formatless class (the
-//! descriptor holds the member's own view, which only a formatless access reads in its format), and
-//! the group is `Unsupported{ArgumentBufferTextures}` (`HeapFeatures`) where the device lacks a
-//! feature they need.
+//! mipmapped 1D textures). A heap storage image's access at such a level finds the same views and
+//! count in a table of the device by the texture's index ([`levels`]). A texture atomic on a slot with
+//! level views is not implemented. A heap element's level count is
+//! the level count of the sampled view at the same element of the set-1 sampled array
+//! (`HeapPlan::levels`): the group declares that sampled class beside its storage class (a query
+//! of a storage image needs a sampled one, VUID-StandaloneSpirv-OpImageQuerySizeLod-04659). A
+//! `read_write` one is a texture made for shader reads, as Metal requires (Apple's
+//! `MTLTextureUsage.shaderWrite` documentation: a read-write texture also accessed with `read()`
+//! sets `shaderRead`); a `write` one, made for shader writes alone, has that view where it has
+//! more than one level, so its count is one at least where its storage view has a size. A heap
+//! texture atomic goes through the `R32ui` / `R32i` class of the group's shape. The group's reads
+//! and writes stay on its formatless class (the descriptor holds the member's own view, which only
+//! a formatless access reads in its format), and the group is
+//! `Unsupported{ArgumentBufferTextures}` (`HeapFeatures`) where the device lacks a feature they
+//! need.
 //!
 //! Why the two classes are safe over one descriptor (Vulkan 1.4.366):
 //!
@@ -167,13 +170,15 @@
 //! (`PushField::TextureLevelBase`) beside the level count, with no fact. An access at level `l`
 //! takes element `first + min(l, max(n, 1) − 1)` within the `l < n` check, `NonUniform` where `l`
 //! is not a constant, and the level 0 the first element. A texture of one level is its own run
-//! (its resource ID's element), and nil's run is element 0, the null descriptor, of count 0.
+//! (its resource ID's element), and nil's run is element 0, the null descriptor, of count 0. An
+//! access through a handle finds the texture's run in a table of the device by the index of its
+//! resource ID ([`levels`]).
 //!
 //! **Size queries at a level** (`emit::level_extent`). A width, height, or depth query at a level
 //! that is not the constant 0, of a sampled or storage texture, answers Metal's
 //! `max(1, e >> (l & 255))` of the extent `e` of the texture's first level, at every level `l`,
 //! past its level count too: it queries no other level, so a storage slot needs no level views
-//! for it. A heap storage element's query takes only the constant 0, as its other accesses.
+//! for it, and a heap storage element, its texture's first level, answers it too.
 //!
 //! **Sampling.** Samples, gathers, and LOD queries take a sampler: they are the sampler family's
 //! (`lower::sampler`), selected here once the texture's candidates are known, as
@@ -197,9 +202,6 @@
 //! **Atomics** (`atomic`). `atomic_fetch_max` is `OpAtomic{U,S}Max` on the texel pointer of an
 //! `R32ui` / `R32i` storage image: a slot's, or a heap group's R32 class element
 //! (`slot::declare_heap`); only lane 0 of its result may be read.
-//!
-//! Not lowered yet (`Unsupported{Lowering(Texture), NotImplemented}`): reads and writes of a heap
-//! storage image at a level other than the constant 0.
 
 pub(crate) mod alias;
 mod alpha;
@@ -209,11 +211,13 @@ mod cooperative;
 mod emit;
 
 pub(crate) mod extended_unorm;
+mod levels;
 pub(crate) mod planes;
 mod rows;
 mod slice;
 mod slot;
 mod status;
+mod swizzles;
 mod words;
 
 /// The marks of a handle to a padded plane (`docs/RESOURCE-ID.md`, "A heap handle's marks"), in a
@@ -268,7 +272,8 @@ use crate::air::intrinsics::{
 use crate::air::ir::{Callee, Const, Inst, InstId, InstKind, Users, Value, ValueId};
 use crate::budget::Meter;
 use crate::error::{
-    invariant, Error, Feature, FormatCause, ImageblockCause, LowerFamily, Unsupported,
+    invariant, ArgumentBufferCause, Error, Feature, FormatCause, ImageblockCause, LowerFamily,
+    Unsupported,
 };
 use crate::lower::arith::{FloatFmt, Form, Held};
 use crate::lower::emit::EmitCx;
@@ -412,6 +417,9 @@ pub struct Read {
     /// The slot's variant binds a texture that reads through a swizzle
     /// (`LoweringInputs::storage_swizzles`), which the read applies (`emit::from_image`).
     pub swizzled: bool,
+    /// The read, of a texture buffer, takes its texel's channels as the texture buffer's entry of
+    /// the swizzle table names them ([`swizzles`]).
+    pub by_entry: bool,
     /// The slot's variant binds a texture of this extended-range format: the read decodes the
     /// raw texel ([`extended_range::decode`](crate::lower::arith::extended_range::decode)), and
     /// selects Metal's out-of-bounds texel (zero, alpha the format's) in the shader.
@@ -436,6 +444,11 @@ fn read_words(r: &Read) -> u32 {
     64 + if r.checked() { 80 } else { 0 }
         + if r.alpha { 12 } else { 0 }
         + if r.level_views { 48 } else { 0 }
+        + if r.level_views && r.image.heap() {
+            levels::WORDS
+        } else {
+            0
+        }
         + if r.image.heap() { 32 } else { 0 }
         + if r.padded {
             // The format test, unsigned fetch, check and conversion in the second arm.
@@ -456,6 +469,11 @@ fn read_words(r: &Read) -> u32 {
             _ => 0,
         }
         + if r.swizzled { SWIZZLE_WORDS } else { 0 }
+        + if r.by_entry {
+            swizzles::TEXEL_SWIZZLE_WORDS
+        } else {
+            0
+        }
         + if r.srgb_codes {
             SRGB_DECODE_WORDS
         } else if r.extended.is_some() {
@@ -617,6 +635,14 @@ pub struct QueryOp {
     /// The query is of a slot whose variant binds a two-plane extended-range 3D texture, whose
     /// depth and level count Metal answers otherwise (`emit::planes_volume`).
     pub volume: bool,
+    /// The query is the level count of a heap element whose texture may be made for shader writes
+    /// alone: the runtime keeps a sampled view of such a texture where it has more than one level,
+    /// so one whose storage view has a size has one level at least.
+    pub written: bool,
+    /// The query is a size of a heap element that may be of a sampled texture or of a storage one
+    /// (`HeapGroups::either`): the larger of what the two arrays' elements answer, of which the one
+    /// that does not hold the texture is null and answers 0.
+    pub either: bool,
 }
 
 /// Whether strategy `s` is an imageblock slice write every invocation of the workgroup shares
@@ -626,8 +652,8 @@ pub struct QueryOp {
 /// at a workgroup-uniform point, is taken by every invocation.
 pub fn shared_slice(s: &crate::lower::strategy::Strategy) -> bool {
     matches!(
-        s,
-        crate::lower::strategy::Strategy::Texture(TextureStrategy::ImageblockSlice(slice))
+        s.texture(),
+        Some(TextureStrategy::ImageblockSlice(slice))
             if slice.cooperative
     )
 }
@@ -892,6 +918,10 @@ impl TextureStrategy {
                         0
                     }
                     + if w.aliased { alias::WRITE_WORDS } else { 0 }
+                    + match (w.image.heap(), w.level) {
+                        (true, Some(_)) => levels::WORDS,
+                        _ => 0,
+                    }
                     // A two-plane 3D texture's first-slice coordinate and its test.
                     + if matches!(
                         w.extended,
@@ -966,6 +996,10 @@ pub struct TexturePlan {
     /// The function writes a `float` texture through a handle, which may be a padded plane, or one
     /// stored through a view of another format (`StageInterface::handle_float_writes`).
     pub handle_float_writes: bool,
+    /// The function reads a texture buffer through a handle and applies no swizzle to it
+    /// (`StageInterface::handle_texel_reads`): it is not lowered under
+    /// `LoweringInputs::texel_swizzles`.
+    pub handle_texel_reads: bool,
     /// Under `LoweringInputs::alias_handles`, the forms such a texture is stored in, each with its
     /// pixel formats ([`alias`]), set by [`finish`].
     pub aliases: Vec<(
@@ -1428,7 +1462,7 @@ pub fn select(
     }
     let slice = t.op == TexOp::WriteImageblockSlice;
     if let Some(handle) = heap_target(cx, tex, HandleClass::Texture)? {
-        let group = heap_group(cx, tex, m)?;
+        let group = heap_group(cx, tex, t, m)?;
         if slice {
             // A slice write to a heap element writes it as a heap write does.
             return slice::select(cx, (at, t), &ops, ImageRef::Heap { group, handle }, m);
@@ -1534,8 +1568,14 @@ pub(crate) fn heap_groups<'s>(
         .ok_or_else(|| crate::error::invariant("heap handle groups"))
 }
 
-/// The heap group of heap texture handle `tex`, planned for its first use.
-fn heap_group(cx: &mut SelectCx<'_>, tex: Value, m: &mut Meter) -> Result<u32, Error> {
+/// The array of the heap group of texture handle `tex` that operation `t` goes through
+/// ([`HeapPlan`]), planned for its first use.
+fn heap_group(
+    cx: &mut SelectCx<'_>,
+    tex: Value,
+    t: &crate::air::intrinsics::Texture,
+    m: &mut Meter,
+) -> Result<u32, Error> {
     heap_groups(cx, m)?;
     let groups = (cx.families.texture.heap_groups.as_ref())
         .ok_or_else(|| cx.invariant("heap handle groups"))?;
@@ -1545,26 +1585,59 @@ fn heap_group(cx: &mut SelectCx<'_>, tex: Value, m: &mut Meter) -> Result<u32, E
     let group = groups
         .group(i)
         .ok_or_else(|| cx.invariant("a heap handle outside every group"))?;
-    let access = groups
-        .access(group)
-        .ok_or_else(|| cx.invariant("a heap group without an access"))?;
-    cx.families
-        .texture
-        .heap
-        .entry(group)
-        .or_insert_with(|| HeapPlan::new(access));
+    // A handle's marks say how a storage image holds its texture or how a sampled one does.
+    if cx.inputs.alias_handles && groups.both(group) {
+        return Err(Unsupported::argument_buffer(ArgumentBufferCause::MixedAccess).into());
+    }
+    let shape = t.image;
+    // A query of a texture of either access is the storage array's ([`QueryOp::either`]): no depth or
+    // multisampled texture is a storage image.
+    let queried = matches!(t.op, TexOp::Query(_));
+    let access = match queried {
+        true if shape.depth || shape.ms => Some(ImageAccess::Sampled),
+        true if groups.either(group) => Some(ImageAccess::Storage),
+        _ => groups.access_of(group, t),
+    };
+    let access = access.ok_or_else(|| cx.invariant("a heap group without an access"))?;
+    // A slice write's texel is the group's from another operation (`slice::select`).
+    let texel = match (t.op, t.texel) {
+        (TexOp::WriteImageblockSlice, _) | (_, None) => None,
+        (_, Some(x)) => Some(image_texel_conv(x.ty.elem, x.sign)?.1),
+    };
+    let (first, heap) = (groups.count(), &mut cx.families.texture.heap);
+    let array = (heap.iter())
+        .find(|(_, h)| h.handles == group && h.access == access && h.takes(shape, texel))
+        .map(|(array, _)| *array);
+    let array = match array {
+        Some(array) => array,
+        None => {
+            // The first has the group's number, and any other one past every group's.
+            let more = (heap.last_key_value()).map_or(first, |(last, _)| first.max(last + 1));
+            let array = if heap.contains_key(&group) {
+                more
+            } else {
+                group
+            };
+            m.charge(crate::budget::tree_bytes(
+                1,
+                std::mem::size_of::<HeapPlan>(),
+            ))?;
+            heap.insert(array, HeapPlan::new(group, access));
+            array
+        }
+    };
     cx.families.texture.heap_uses = cx.families.texture.heap_uses.saturating_add(1);
-    Ok(group)
+    Ok(array)
 }
 
 /// The heap group of texture `tex`, a static handle of the candidates `cands`, some of them slots'
-/// textures, that an operation of image shape `shape` samples, gathers or queries the level of, and
+/// textures, that operation `t` samples, gathers or queries the level of, and
 /// the handle it reaches the group's array by: the element of the resource ID the slot the handle
 /// names pushes. A slot whose texture's own element holds none of what the operation reads
 /// (`slot::aliased`'s forms) is refused as its own sampling is (`IdentityCause::TextureState`).
 pub(crate) fn chosen_texture(
     cx: &mut SelectCx<'_>,
-    (tex, shape): (Value, ImageShape),
+    (tex, t): (Value, &crate::air::intrinsics::Texture),
     cands: &[Candidate],
     m: &mut Meter,
 ) -> Result<(u32, ValueId), Error> {
@@ -1573,13 +1646,13 @@ pub(crate) fn chosen_texture(
             continue;
         };
         if let Some(form) = extended_range(cx, ImageRef::Slot(index))? {
-            if !(form.linear_padded_plane() && plain_2d(shape)) {
+            if !(form.linear_padded_plane() && plain_2d(t.image)) {
                 let slot = slot_of(cx, index)?.slot;
                 return Err(crate::lower::select::refuse_texture_state(slot));
             }
         }
     }
-    let group = heap_group(cx, tex, m)?;
+    let group = heap_group(cx, tex, t, m)?;
     Ok((
         group,
         crate::lower::access::handle::plan_chosen(cx, tex, m)?,
@@ -1999,11 +2072,20 @@ fn heap_write_only(cx: &SelectCx<'_>, image: ImageRef) -> bool {
     let ImageRef::Heap { group, .. } = image else {
         return false;
     };
-    cx.families
-        .texture
-        .heap_groups
-        .as_ref()
-        .is_some_and(|g| g.write_only(group))
+    let t = &cx.families.texture;
+    (t.heap.get(&group).zip(t.heap_groups.as_ref()))
+        .is_some_and(|(h, groups)| groups.write_only(h.handles))
+}
+
+/// Whether `image` is a heap element of a group whose textures may be sampled or storage images
+/// (`HeapGroups::either`).
+fn heap_either(cx: &SelectCx<'_>, image: ImageRef) -> bool {
+    let ImageRef::Heap { group, .. } = image else {
+        return false;
+    };
+    let t = &cx.families.texture;
+    (t.heap.get(&group).zip(t.heap_groups.as_ref()))
+        .is_some_and(|(h, groups)| h.access == ImageAccess::Storage && groups.either(h.handles))
 }
 
 /// Note that the function reads the first level's width or height of texture `image`, of shape
@@ -2177,7 +2259,7 @@ fn coord(cx: &SelectCx<'_>, ops: &Operands<'_>, shape: ImageShape) -> Result<Coo
 }
 
 /// A level operand that must be the constant 0: a multisampled image and a texture buffer have
-/// one level, and a heap storage element is a view of its texture's base level.
+/// one level.
 fn level_zero(cx: &SelectCx<'_>, ops: &Operands<'_>) -> Result<(), Error> {
     match ops.get(TexRole::Lod) {
         None => Ok(()),
@@ -2187,8 +2269,8 @@ fn level_zero(cx: &SelectCx<'_>, ops: &Operands<'_>) -> Result<(), Error> {
 }
 
 /// The level operand of a storage access on `image`: `None` for the constant 0 (or none), which
-/// every view's base level is; any other level indexes the slot's level views, which it marks. A
-/// heap storage element takes only the constant 0.
+/// every view's base level is; any other level indexes the slot's level views, which it marks, or
+/// those of a heap handle's texture ([`levels`]).
 fn storage_level(
     cx: &mut SelectCx<'_>,
     ops: &Operands<'_>,
@@ -2201,10 +2283,11 @@ fn storage_level(
     if constant == Some(0) {
         return Ok(None);
     }
-    if image.heap() {
-        return Err(refuse());
-    }
     let level = id(cx, v)?;
+    if image.heap() {
+        cx.push.insert(PushField::HandleLevels);
+        return Ok(Some(level));
+    }
     mark(cx, image, |u| {
         u.level_views = true;
         match constant {
@@ -2250,6 +2333,8 @@ fn select_read(
     if image.heap() && !storage && float && !shape.depth && shape.dim != ImageDim::Buffer {
         cx.families.access.reads_float_handles(cx.inputs);
     }
+    let texels = !storage && shape.dim == ImageDim::Buffer;
+    cx.families.texture.handle_texel_reads |= image.heap() && texels && !cx.inputs.texel_swizzles;
     let level = if shape.ms || shape.dim == ImageDim::Buffer {
         level_zero(cx, ops)?;
         None
@@ -2270,10 +2355,9 @@ fn select_read(
     // An extended-range texel is decoded from its raw code, so the device's out-of-bounds texel
     // (raw zero) is not Metal's (zero, measured): the shader selects it.
     let extended = extended_range(cx, image)?;
-    // A slot's read that samples its cube element is clamped by the sample, never left to the
-    // device's robustness.
-    let cube_element =
-        matches!(image, ImageRef::Slot(_)) && slot::samples_cube_element(storage, shape);
+    // A read that samples its cube element is clamped by the sample, never left to the device's
+    // robustness.
+    let cube_element = slot::samples_cube_element(storage, shape);
     let padded = image.heap() && float && padded_shape(cx.inputs, shape);
     let check = match slot::read_check(cx, shape.dim == ImageDim::Buffer) {
         ReadCheck::Device if extended.is_some() || cube_element => ReadCheck::Shader,
@@ -2299,10 +2383,14 @@ fn select_read(
         }
         _ => false,
     };
+    let by_entry = cx.inputs.texel_swizzles && texels;
+    if by_entry {
+        cx.push.insert(PushField::TexelSwizzles);
+    }
     let observed = (check == ReadCheck::Shader || level_views)
         && texel.lanes == 4
         && !matches!(texel.conv, TexelConv::U64Words)
-        && (swizzled || alpha_read(cx, at, m)?);
+        && (swizzled || by_entry || alpha_read(cx, at, m)?);
     let alpha = match image {
         ImageRef::Slot(index) if observed => {
             if let Some(s) = cx.families.texture.slots.get_mut(&index) {
@@ -2367,6 +2455,7 @@ fn select_read(
         through,
         srgb_codes,
         swizzled,
+        by_entry,
         extended,
         padded,
         coherent: None,
@@ -2635,14 +2724,8 @@ fn select_query(
         // array always returns 0 (MSL 4.1, their member functions), sampled or not.
         Query::NumMipLevels if shape.dim == ImageDim::D1 => QueryKind::NoLevels,
         // A storage image's level count is not queryable (VUID-StandaloneSpirv-
-        // OpImageQuerySizeLod-04659), and a heap element has no slot to push it for: a
-        // `read_write` heap element's count is the sampled view's at the same element
-        // (`HeapPlan::levels`), which the runtime keeps for every texture made for shader reads,
-        // as Metal requires of `read_write` (Apple's `MTLTextureUsage.shaderWrite` documentation).
-        // A `write` member's texture need not have a sampled view, so its count stays refused.
-        Query::NumMipLevels if storage && image.heap() && heap_write_only(cx, image) => {
-            return Err(refuse())
-        }
+        // OpImageQuerySizeLod-04659), and a heap element has no slot to push it for: a heap
+        // element's count is the sampled view's at the same element (`HeapPlan::levels`).
         Query::NumMipLevels if storage => {
             mark(cx, image, |u| u.levels = true);
             QueryKind::Levels
@@ -2656,12 +2739,11 @@ fn select_query(
     };
     // A size query at a level that is not the constant 0 answers from the image's first level
     // (`emit::level_extent`), as Metal does at every level: it queries no level the image may
-    // lack, and a storage slot no level view. A heap storage element takes only the constant 0.
+    // lack, and a storage slot no level view. A heap storage element is that first level.
     let level = match kind {
         QueryKind::Size { .. } if !shape.ms && shape.dim != ImageDim::Buffer => {
             match ops.get(TexRole::Lod) {
                 Some(v) if cx.entry.module.int(v) == Some(0) => None,
-                Some(_) if storage && image.heap() => return Err(refuse()),
                 Some(v) => Some(id(cx, v)?),
                 None if storage => None,
                 None => return Err(cx.invariant("a size query without a level")),
@@ -2681,7 +2763,13 @@ fn select_query(
             extended_range(cx, image)?,
             Some(crate::metal::format::ExtendedRange::Planes { .. })
         );
-    mark(cx, image, |u| u.query = true);
+    let unsaid = heap_either(cx, image);
+    let either = unsaid && matches!(kind, QueryKind::Size { .. } | QueryKind::ArraySize);
+    mark(cx, image, |u| {
+        u.query = true;
+        u.levels |= either;
+        u.either |= unsaid;
+    });
     if matches!(kind, QueryKind::Size { component: 0 | 1 }) {
         reads_size(cx, image, shape);
     }
@@ -2690,5 +2778,9 @@ fn select_query(
         kind,
         level,
         volume,
+        written: matches!(kind, QueryKind::Levels)
+            && storage
+            && (heap_write_only(cx, image) || unsaid),
+        either,
     }))
 }

@@ -113,7 +113,7 @@
 //!     regions' bytes flat between the 100th and the 200th; every indirect gauge is zero once the
 //!     device is dropped.
 
-use crate::command_functions::Types;
+use crate::command_functions::Stated;
 use crate::indirect::{tokens, CommandDraw, Commands, PartCounts, Tokens, UNCHECKED_BOUNDS};
 use crate::pipeline::FieldValue;
 use crate::render::{Addresses, BindingStride, DrawBinding, DrawPlace, Draws, FRAGMENT, VERTEX};
@@ -171,20 +171,26 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
         levels: Vec::new(),
         bindings: Vec::new(),
         strides: false,
+        mesh_records: false,
         rotated_blend_color: false,
         early: None,
         reads_unbound: false,
         copies_commands: false,
-        encodes: Types::default(),
+        encodes: Stated::default(),
         reaches_commands: false,
         handle_float_images: false,
         handle_float_writes: false,
+        handle_texel_reads: false,
+        texel_swizzles: [false; crate::render::TABLES],
         planes: false,
         inputs: false,
         writes_unbound: false,
         unbound_storage: false,
+        asks_textures: false,
         reaches_unbound: false,
         writes_memory: false,
+        slots_alone: false,
+        texture_slots: [0; crate::render::TABLES],
         push_len: 128,
         addresses: Addresses::of(&fields),
         fields,
@@ -192,6 +198,7 @@ fn draws(fields: Vec<(DrawPlace, usize, FieldValue)>) -> Draws {
         pushes_levels: false,
         ids: None,
         blocks: [None; crate::render::TABLES],
+        spills: false,
         first_instance_zero: false,
         patches: false,
         factor_stride: false,
@@ -519,8 +526,8 @@ pub(crate) mod on_device {
     }
 
     /// A buffer of command types the runtime does not build is refused naming the descriptor's
-    /// types, so that a log line of the refusal says which: dispatches beside a draw, and a mesh
-    /// draw beside a plain draw.
+    /// types, so that a log line of the refusal says which: dispatches beside a draw, and beside a
+    /// mesh draw. A mesh draw beside a plain draw, which Metal takes, is a refusal of its own.
     #[test]
     fn every_device_names_the_command_types_it_refuses() {
         each_form(|name, _, device| {
@@ -530,7 +537,7 @@ pub(crate) mod on_device {
             }
             for types in [
                 IndirectCommandType::DRAW | IndirectCommandType::CONCURRENT_DISPATCH,
-                IndirectCommandType::DRAW | IndirectCommandType::DRAW_MESH_THREADS,
+                IndirectCommandType::DRAW_MESH_THREADS | IndirectCommandType::CONCURRENT_DISPATCH,
             ] {
                 let mut d = descriptor(1, 0);
                 d.command_types = types;
@@ -540,6 +547,14 @@ pub(crate) mod on_device {
                     })) if named == types => {}
                     other => panic!("{name}: {types:?}: {other:?}"),
                 }
+            }
+            let mut d = descriptor(1, 0);
+            d.command_types = IndirectCommandType::DRAW | IndirectCommandType::DRAW_MESH_THREADS;
+            match device.new_indirect_command_buffer(&d, N).err() {
+                Some(Error::Unsupported(Gap::IndirectCommandBuffers {
+                    kind: IndirectCommandsKind::DrawsAndMeshDraws,
+                })) => {}
+                other => panic!("{name}: draws and mesh draws: {other:?}"),
             }
             println!("{name}: a refusal of command types names them");
         });

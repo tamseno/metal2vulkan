@@ -85,14 +85,15 @@ pub mod zero_minus;
 #[cfg(test)]
 mod tests;
 
+use crate::air::abi::{Builtin, ParamRole};
 use crate::air::intrinsics::{
     AirIntrinsic, Convert, LlvmFloatOp, LlvmIntOp, LlvmIntrinsic, MathFn, NumKind, Pack, PackDir,
     PackFormat, Sign as AirSign,
 };
 use crate::air::intrinsics::{Elem, Math};
 use crate::air::ir::{
-    BinOp as AirBin, CastOp, Const, FastMath, FloatPredicate, Inst, InstId, InstKind, IntFlags,
-    IntPredicate, Type, TypeId as AirTypeId, Value, ValueId,
+    ArgIdx, BinOp as AirBin, CastOp, Const, FastMath, FloatPredicate, Inst, InstId, InstKind,
+    IntFlags, IntPredicate, Type, TypeId as AirTypeId, Value, ValueId,
 };
 use crate::air::Entry;
 use crate::budget::Meter;
@@ -103,6 +104,7 @@ use crate::lower::emit::EmitCx;
 use crate::lower::select::{FamilyPlans, Plan, SelectCx};
 use crate::lower::strategy::FamilyStrategy;
 use crate::pipeline::artifact::PrecisionNote;
+use crate::pipeline::sym::Stage;
 use crate::spirv::builder::{FunctionBuilder, ModuleBuilder, QuantizeForm};
 use crate::spirv::error::BResult;
 use crate::spirv::ids::{DemoteTy, FuncId, TypeId, Value as SValue};
@@ -472,6 +474,10 @@ impl FamilyStrategy for ArithStrategy {
                 ..
             } => "arith.convert.saturating",
             S::Convert {
+                kind: ConvertKind::PixelToInt { .. },
+                ..
+            } => "arith.convert.pixel",
+            S::Convert {
                 kind:
                     ConvertKind::ToFloat {
                         directed: Some(_), ..
@@ -731,6 +737,10 @@ pub struct ArithPlan {
     /// `OpQuantizeToF16` alone (noted `NativeHalfQuantize` on every such profile: a result below
     /// the smallest normal half may be a zero).
     pub quantize: QuantizeForm,
+    /// Whether the function reads the sign of a `half`: its bits as an integer, as `signbit` and
+    /// Metal's compiler do, or as `copysign`'s ([`ArithPlan::reads_half`]). Each rounding by the
+    /// device's `OpQuantizeToF16` then keeps the sign of its operand ([`narrow::round`]).
+    pub half_signs: bool,
     /// Whether [`ArithPlan::quantize`] is the device's own rounding (native half rounding,
     /// [`narrow::native_rounding`]), decided with it by [`finish`].
     pub native_half: bool,
@@ -757,6 +767,12 @@ impl ArithPlan {
     /// without `SignedZeroInfNanPreserve` for 32 bits ([`ArithPlan::nan_tests`]).
     pub fn tests_nan(&mut self) {
         self.nan_tests = true;
+    }
+
+    /// Record that the function reads the bits of a value held as `from`, a `half`'s sign among them
+    /// ([`ArithPlan::half_signs`]).
+    pub fn reads_half(&mut self, from: Held) {
+        self.half_signs |= from == Held::Float(FloatFmt::Half);
     }
 
     /// Record a fused multiply-add, selected: the device's `Fma`, on `float` or on 16-bit floats
@@ -1550,6 +1566,7 @@ fn select_cast(
                 // The packed integer is a legal type on this profile.
                 legal::check_scalar(cx.profile, ops::packed_form(total).scalar())?;
             }
+            cx.families.arith.reads_half(from.held);
             return Ok(ArithStrategy::Bitcast { plan, from, to });
         }
         CastOp::PtrToInt | CastOp::IntToPtr | CastOp::AddrSpaceCast => {
@@ -1778,10 +1795,18 @@ fn llvm_math(op: &LlvmIntrinsic) -> Result<Fun, Error> {
 /// answer of a call without flags. A function the device has an instruction for answers its
 /// special operands as the instruction does in every combination (`fract`), but `sign`, on every
 /// format: Metal's `+0` of a NaN, which MSL states and the instruction leaves open, unless the
-/// call carries `nnan` ([`FloatFn::FastSign`]).
+/// call carries `nnan` ([`FloatFn::FastSign`]). A `powr` that carries `nnan` and `ninf` is
+/// [`FloatFn::FinitePowr`] with either symbol and on `half` too.
 fn refine_float(op: FloatFn, fast: bool, fmf: FastMath, f: Form) -> FloatFn {
     if op == FloatFn::Sign && fmf.contains(FastMath::NNAN) {
         return FloatFn::FastSign;
+    }
+    let finite = FastMath::NNAN.union(FastMath::NINF);
+    if op == FloatFn::Powr
+        && fmf.contains(finite)
+        && matches!(f.float_fmt(), Some(FloatFmt::F32 | FloatFmt::Half))
+    {
+        return FloatFn::FinitePowr;
     }
     if f.float_fmt() != Some(FloatFmt::F32) {
         return op;
@@ -1924,7 +1949,11 @@ fn select_call(
             {
                 if matches!(
                     refined,
-                    FloatFn::Pow | FloatFn::FastPow | FloatFn::Powr | FloatFn::FastPowr
+                    FloatFn::Pow
+                        | FloatFn::FastPow
+                        | FloatFn::Powr
+                        | FloatFn::FastPowr
+                        | FloatFn::FinitePowr
                 ) {
                     // The chain keeps the notes `select_float_fn` recorded for the call,
                     // `NativeTranscendentals` among them: its products are the device's, where
@@ -1932,7 +1961,8 @@ fn select_call(
                     if let Some(k) = args.get(1).and_then(|v| const_pow_exponent(cx, *v, form)) {
                         return Ok(ArithStrategy::PowConstInt {
                             k,
-                            precise_powr: refined == FloatFn::Powr
+                            precise_powr: op == FloatFn::Powr
+                                && !fast
                                 && form.float_fmt() == Some(FloatFmt::F32),
                             form,
                             contract,
@@ -1957,6 +1987,9 @@ fn select_float_fn(
     let lowered =
         float_call(&mut cx.precision, op, fast, fmf, f, routes).ok_or_else(not_lowered)?;
     fp_env(cx, fmf, f);
+    if op == FloatFn::CopySign {
+        cx.families.arith.reads_half(f.held);
+    }
     if let FloatLowering::Fn(op) = lowered.how {
         let fmod = libm::takes_fmod(op, f);
         let arith = &mut cx.families.arith;
@@ -2509,11 +2542,21 @@ fn select_convert(
             saturate: None,
         },
     };
-    let kind = honored(cx.inputs.open_cl_mode, c, kind, from, to);
+    let kind = match honored(cx.inputs.open_cl_mode, c, kind, from, to) {
+        ConvertKind::ToInt {
+            signed,
+            round: None,
+        } if to.bits() >= 16 && from.float_fmt() == Some(FloatFmt::F32) && of_pixel(cx, x) => {
+            ConvertKind::PixelToInt { signed }
+        }
+        kind => kind,
+    };
     let consistent = match kind {
         ConvertKind::Float => from.is_float() && to.is_float(),
         ConvertKind::ToFloat { .. } => !from.is_float() && to.is_float(),
-        ConvertKind::ToInt { .. } => from.is_float() && to.is_int(),
+        ConvertKind::ToInt { .. } | ConvertKind::PixelToInt { .. } => {
+            from.is_float() && to.is_int()
+        }
         ConvertKind::Int { .. } => !from.is_float() && to.is_int(),
         ConvertKind::FromFp8(_)
         | ConvertKind::Fp8ToInt { .. }
@@ -2530,6 +2573,34 @@ fn select_convert(
         _ => None,
     };
     Ok(with_nan(cx, s, nan))
+}
+
+/// Whether every lane of `x` is a fragment function's `[[position]]`'s x or y itself: lanes 0 and 1
+/// of the parameter, taken out by an extract of a constant lane or by a shuffle, with nothing
+/// computed between. A position's z or w, and a value computed from x or y, are not.
+fn of_pixel(cx: &SelectCx<'_>, x: Value) -> bool {
+    let position = |v: Value| match v {
+        Value::Arg(arg) if cx.stage == Stage::Fragment => (cx.entry.ep.params.iter()).any(|b| {
+            matches!(b.role, ParamRole::Builtin(Builtin::Position(_)))
+                && ArgIdx::new(b.param) == arg
+        }),
+        _ => false,
+    };
+    let Value::Inst(i) = x else {
+        return false;
+    };
+    match cx.body.insts.get(i).map(|inst| &inst.kind) {
+        Some(InstKind::ExtractElement { vec, idx }) => {
+            position(*vec) && cx.entry.module.int(*idx).is_some_and(|lane| lane < 2)
+        }
+        // Both sources are a `float4` where one is the position.
+        Some(InstKind::ShuffleVector { a, b, mask }) => mask.iter().all(|lane| {
+            lane.is_some_and(|lane| {
+                (lane < 2 && position(*a)) || ((4..6).contains(&lane) && position(*b))
+            })
+        }),
+        _ => false,
+    }
 }
 
 /// `kind`, the conversion `c`'s types name, with the suffix `c` spells where the pipeline honors

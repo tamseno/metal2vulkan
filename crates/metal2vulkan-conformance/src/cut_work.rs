@@ -235,6 +235,16 @@ impl Cuts {
         self.made().goes_on_in(next, command_buffer)
     }
 
+    /// How many pieces there are.
+    pub(crate) fn pieces_so_far(&self) -> usize {
+        self.made().pieces.len()
+    }
+
+    /// The pieces from the place `first` on, in their order.
+    pub(crate) fn pieces_from(&self, first: usize) -> Vec<rt::CommandBuffer> {
+        self.made().pieces[first..].to_vec()
+    }
+
     /// The pieces of the cuts from here on wait for the case's own commit ([`go`](Self::go)) where
     /// the case has them wait, or the way has all of them.
     pub(crate) fn wait(&self, wait: bool) {
@@ -353,9 +363,43 @@ enum Told {
 }
 
 /// The longest a case may take from its begin, or from the end of one of its command buffers, to the
-/// next: one that takes longer hangs, and the rest go on without it. A bound of a whole case would
-/// be the host's: a busy one holds up a case of many command buffers for minutes.
+/// next, on a host that has the processors for it ([`still_works`]): one that takes longer hangs, and
+/// the rest go on without it. A bound of a whole case would be the host's: a busy one holds up a case
+/// of many command buffers for minutes.
 const HANGS: Duration = Duration::from_secs(150);
+
+/// This process's CPU time so far, where the host tells it.
+fn process_cpu() -> Option<Duration> {
+    #[cfg(unix)]
+    return crate::late::clock(libc::CLOCK_PROCESS_CPUTIME_ID);
+    #[cfg(not(unix))]
+    None
+}
+
+/// Whether a case that told nothing for [`HANGS`] once more may be held up by its host alone, by its
+/// process's CPU time as it last told something (`told`), `HANGS` ago (`before`) and `now`. It gets
+/// some, which a case that waits for ever does not, and had less than `HANGS` in all, which one that
+/// runs for ever has.
+fn still_works(told: Option<Duration>, before: Option<Duration>, now: Option<Duration>) -> bool {
+    let since = |then: Option<Duration>| Some(now?.saturating_sub(then?));
+    since(before).is_some_and(|got| got > HANGS / 20)
+        && since(told).is_some_and(|spent| spent < HANGS)
+}
+
+/// What the thread that replays a part tells next, unless it hangs ([`still_works`]).
+fn told_next(told: &mpsc::Receiver<Told>) -> Result<Told, mpsc::RecvTimeoutError> {
+    let last = process_cpu();
+    let mut before = last;
+    loop {
+        let next = told.recv_timeout(HANGS);
+        let now = process_cpu();
+        let silent = matches!(next, Err(mpsc::RecvTimeoutError::Timeout));
+        if !(silent && still_works(last, before, now)) {
+            return next;
+        }
+        before = now;
+    }
+}
 
 thread_local! {
     /// Where this thread, which replays a part, tells of it.
@@ -427,7 +471,7 @@ fn replayed_cut(ahead: Ahead, part: usize) {
         let replaying = std::thread::spawn(move || replays(ahead, part, first, &tell));
         let mut now = None;
         loop {
-            match told.recv_timeout(HANGS) {
+            match told_next(&told) {
                 Ok(Told::Begins(at, name)) => now = Some((at, name)),
                 Ok(Told::GoesOn) => {}
                 Ok(Told::Ended(one)) => {
@@ -546,3 +590,131 @@ parts!(
     part_6 = 6,
     part_7 = 7
 );
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The bug class: a case that a loaded host gave little of a processor counted as hanging, and
+    /// turned the replay red.
+    #[test]
+    fn a_case_hangs_by_what_it_was_given_not_by_the_time_that_passed() {
+        let at = |seconds| Some(Duration::from_secs(seconds));
+        // Held up: 40 seconds of a processor in each of the first three periods.
+        assert!(still_works(at(5), at(5), at(45)));
+        assert!(still_works(at(5), at(45), at(85)));
+        assert!(still_works(at(5), at(85), at(125)));
+        // It waits for what never comes, from the start or behind some work.
+        assert!(!still_works(at(5), at(5), at(5)));
+        assert!(!still_works(at(5), at(45), at(46)));
+        // It ran for all of a period, or for as long in parts.
+        assert!(!still_works(at(5), at(5), at(155)));
+        assert!(!still_works(at(5), at(125), at(165)));
+        // A host that tells no such time.
+        assert!(!still_works(None, None, None));
+        // This process's own clock goes on with its work.
+        if cfg!(unix) {
+            let before = process_cpu().unwrap();
+            while process_cpu().unwrap() <= before {}
+        }
+    }
+    use crate::case::{Abort, PassOutcome, Side as _};
+    use crate::indirect_commands::{ComputeCommandStep, EncodedCommand, IcbDescriptor};
+    use crate::render::{CommitsAt, PassColor, Queued, RenderPass, RenderWork, TargetSpec};
+    use crate::scene::{on_side, Bench};
+    use crate::transcript::Sites;
+    use metal2vulkan::metal::{IndirectCommandType, PixelFormat};
+
+    /// A list of two executions around a pass that draws. Behind them it encodes what they run: a
+    /// dispatch of `size` threads a threadgroup and one of one more, past what any device takes,
+    /// which the commit finds.
+    fn refusing(b: &mut Bench<'_>, size: u32) -> Result<Vec<RenderWork>, Abort> {
+        let pipeline = b.kernel_for_commands("icb_replay_template", "icb_replay_template")?;
+        let of = |command_types| IcbDescriptor {
+            command_types,
+            ..IcbDescriptor::new()
+        };
+        let dispatches = of(IndirectCommandType::CONCURRENT_DISPATCH_THREADS);
+        let none = || EncodedCommand::Compute(Vec::new());
+        let commands = b.commands(&dispatches, &[none(), none()])?;
+        let draws = of(IndirectCommandType::DRAW);
+        let undrawn = b.commands(&draws, &[EncodedCommand::Render(Vec::new())])?;
+        let screen = b.target(&TargetSpec::read(PixelFormat::RGBA8Unorm, [4, 4]))?;
+        let executed = |first| RenderWork::ComputeCommands {
+            commands,
+            first,
+            count: 1,
+            used: Vec::new(),
+        };
+        let color = PassColor::cleared(screen, [0.0; 4]);
+        let drawn = RenderStep::ExecuteCommands {
+            commands: undrawn,
+            first: 0,
+            count: 1,
+        };
+        let pass = RenderPass::clearing(vec![color]).drawing(vec![drawn]);
+        let mut work = vec![executed(0), RenderWork::Pass(pass), executed(1)];
+        work.extend([(0, size), (1, size + 1)].map(|(at, size)| {
+            let steps = vec![
+                ComputeCommandStep::Pipeline(pipeline),
+                ComputeCommandStep::DispatchThreads {
+                    threads: [size, 1, 1],
+                    per_group: [size, 1, 1],
+                },
+            ];
+            RenderWork::EncodeCommand {
+                commands,
+                at,
+                command: EncodedCommand::Compute(steps),
+            }
+        }));
+        Ok(work)
+    }
+
+    /// The bug class: an execution refused as its command buffer commits was asked of the last of
+    /// the command buffers a list was cut into alone, so that a cut replay read the words nothing
+    /// wrote where the whole one read the refusal. Whatever the cut, each list answers its own
+    /// refusals, in the order of its work.
+    #[test]
+    fn a_cut_list_answers_the_executions_its_pieces_refused() {
+        let device = RtDevice::open(VENUE).unwrap();
+        let answered = |ahead: Option<Ahead>, commits: CommitsAt| {
+            let mut side = RtSide::new(&device);
+            side.cuts = ahead.map(Cuts::new);
+            let mut queued = Vec::new();
+            let mut sites = Sites::default();
+            on_side(&mut side, &mut sites, |b| {
+                b.row("made", |b| {
+                    for size in [1 << 20, 1 << 21] {
+                        let work = refusing(b, size)?;
+                        queued.push(Queued { other: false, work });
+                    }
+                    Ok(())
+                });
+            });
+            assert_eq!(queued.len(), 2, "{sites:?}");
+            let outcomes = side.render_on_queues(&queued, commits).unwrap();
+            let refused = |of: PassOutcome| Vec::from_iter(of.refused.into_iter().flatten());
+            let cuts = side.cuts.map_or(0, |cuts| cuts.pieces_so_far());
+            assert_eq!(cuts > 0, ahead.is_some(), "{ahead:?}: {cuts} cuts");
+            Vec::from_iter(outcomes.into_iter().map(refused))
+        };
+        for commits in [CommitsAt::AsEncoded, CommitsAt::AfterTheLast] {
+            let whole = answered(None, commits);
+            let counts = Vec::from_iter(whole.iter().map(Vec::len));
+            assert_eq!(counts, [2, 2], "{whole:?}");
+            for ahead in [
+                Ahead::Draws,
+                Ahead::EveryStep,
+                Ahead::Encoders,
+                Ahead::Elsewhere,
+            ] {
+                assert_eq!(
+                    answered(Some(ahead), commits),
+                    whole,
+                    "{ahead:?}, {commits:?}"
+                );
+            }
+        }
+    }
+}

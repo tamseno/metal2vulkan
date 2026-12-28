@@ -127,6 +127,10 @@ pub struct ModuleBuilder {
     /// The heap bytes of [`ModuleBuilder::vector_parts`]' part lists, for
     /// [`ModuleBuilder::footprint`].
     pub(super) vector_part_bytes: usize,
+    /// The constant lanes of each vector of 64-bit integers the builder made one lane at a time of
+    /// constants and other values, by result (`FunctionBuilder::long_lanes`). Nothing here changes the
+    /// IR.
+    pub(super) long_lanes: HashMap<Value, [Option<u64>; 4]>,
     /// The value and constant each 32-bit unsigned sum of a value and a constant the lowering
     /// noted adds (`FunctionBuilder::note_sum`). Nothing here changes the IR.
     pub(super) sums: HashMap<Value, (Value, u32)>,
@@ -168,6 +172,9 @@ pub struct ModuleBuilder {
     /// Whether a `half`'s NaN bits are the device's conversion's under the float controls
     /// ([`ModuleBuilder::native_half_nans`]).
     native_half_nans: bool,
+    /// Whether a `half` rounded by the device's `OpQuantizeToF16` takes the sign of the value
+    /// rounded ([`ModuleBuilder::half_signs`]).
+    half_signs: bool,
     /// Whether the module computes `half` on the device's 16-bit instructions
     /// ([`ModuleBuilder::sixteen_bit_half`]).
     sixteen_bit_half: bool,
@@ -278,6 +285,21 @@ impl ModuleBuilder {
         self.native_half_nans
     }
 
+    /// Set whether each `half` rounding in [`QuantizeForm::Device`] gives its result the sign of
+    /// the value rounded: `OpQuantizeToF16` may answer a zero of either sign for a negative zero or
+    /// a value too small for a normal `half`. Emission sets it where the function reads the sign of
+    /// a `half` (`ArithPlan::half_signs`); a builder that never sets it leaves the sign to the
+    /// device.
+    pub fn set_half_signs(&mut self, kept: bool) {
+        self.half_signs = kept;
+    }
+
+    /// Whether a `half` rounded by the device's `OpQuantizeToF16` takes the sign of the value
+    /// rounded ([`ModuleBuilder::set_half_signs`]).
+    pub fn half_signs(&self) -> bool {
+        self.half_signs
+    }
+
     /// Set whether the module computes `half` on the device's 16-bit instructions
     /// (`lower::arith::narrow::half_in_16_bits`): a `half` `/` and `sqrt` are then the device's
     /// 16-bit instructions. Emission sets it from the profile; a builder that never sets it
@@ -346,6 +368,7 @@ impl ModuleBuilder {
             + self.top_clear.capacity() * std::mem::size_of::<Value>()
             + map_bytes(&self.vector_parts)
             + self.vector_part_bytes
+            + map_bytes(&self.long_lanes)
             + map_bytes(&self.sums)
             + map_bytes(&self.structs)
             + self.struct_bytes

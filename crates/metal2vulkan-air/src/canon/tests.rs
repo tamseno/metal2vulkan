@@ -40,6 +40,7 @@ mod interpolant_choice;
 mod live_blocks;
 mod merged_calls;
 mod opencl;
+mod payloads;
 mod private_memory;
 mod private_reach;
 mod promoted_fields;
@@ -56,6 +57,7 @@ mod undefined_parts;
 mod unobserved;
 mod unrolling;
 mod vector_data;
+mod walked_calls;
 
 pub(super) fn abi(entries: Vec<EntryPoint>, fcs: Vec<FunctionConstantDecl>) -> AirAbi {
     AirAbi {
@@ -3437,8 +3439,8 @@ pub(super) fn refusal(r: Result<Entry, Error>) -> Unsupported {
 /// A surviving call is refused at its location in the inlined entry, naming its callee, as its
 /// typed feature (not implemented yet): binding an intersection function table (an undecoded
 /// `air.set_intersection_function_table.*` intrinsic, by its family), a multisample imageblock's
-/// operation (imageblocks), a call to link, and an indirect call; another unknown intrinsic is
-/// `UnknownIntrinsic`.
+/// operation (imageblocks), an atomic of a cube texture, a call to link, and an indirect call;
+/// another unknown intrinsic is `UnknownIntrinsic`.
 #[test]
 fn surviving_calls_are_refused_by_family_naming_the_callee() {
     let at = Location::function(DiagName::new("k"), Some(0), Some(0));
@@ -3462,6 +3464,18 @@ fn surviving_calls_are_refused_by_family_naming_the_callee() {
         u.symbol,
         Some(DiagName::new("air.get_imageblock_num_colors"))
     );
+
+    for name in [
+        "air.atomic_fetch_add_explicit_texture_cube.u.v4i32",
+        "air.atomic_min_explicit_texture_cube_array.u.v4i64",
+    ] {
+        let u = refusal(specialize_call(|m, fty| {
+            Callee::UnknownIntrinsic(m.declare(name, fty))
+        }));
+        assert_eq!(u.feature, Feature::CubeAtomics);
+        assert_eq!(u.location, Some(at.clone()));
+        assert_eq!(u.symbol, Some(DiagName::new(name)));
+    }
 
     let u = refusal(specialize_call(|m, fty| {
         Callee::UnknownIntrinsic(m.declare("air.some_future_op", fty))
@@ -3807,7 +3821,7 @@ fn post_tessellation(
     };
     let mut control_points = buffer(0, 0);
     control_points.role = ParamRole::PatchInput(crate::abi::PatchInput::ControlPoints {
-        function: control_point,
+        function: Some(control_point),
         fields: Vec::new(),
     });
     ep.params = vec![control_points, buffer(1, 1)];
@@ -3823,8 +3837,10 @@ fn a_control_point_fetch_survives_specialization() {
         call(f, point, Callee::Direct(cp), &[arg(1), arg(0)]);
     });
     let e = specialize(module, &abi, &request(&[]), &mut meter()).expect("specialized");
-    let ParamRole::PatchInput(crate::abi::PatchInput::ControlPoints { function, .. }) =
-        &e.ep.params[0].role
+    let ParamRole::PatchInput(crate::abi::PatchInput::ControlPoints {
+        function: Some(function),
+        ..
+    }) = &e.ep.params[0].role
     else {
         panic!("{:?}", e.ep.params);
     };

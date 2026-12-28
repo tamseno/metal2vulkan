@@ -585,18 +585,13 @@ fn a_refusal_at_a_step_of_a_program_is_refused_and_the_ledger_holds_it() {
     assert!(printed.contains("now matches"), "{printed}");
     assert!(printed.contains("drop the row"), "{printed}");
 
-    // A venue that lacks a feature the case needs ran nothing of it: the row no longer holds, and
-    // the report says why apart from a row that now matches.
+    // A venue that lacks a feature the case needs ran nothing of it, so it says nothing of the row,
+    // which names a driver whose other cards have the feature (the RX 550 beside the 7900 XTX).
     let mut lacking = passed.clone();
     lacking.verdict = Verdict::LacksFeature {
         needs: "a feature the venue lacks".to_owned(),
     };
-    let found = against(std::slice::from_ref(&lacking), &listed);
-    let [lacks @ Expectation::NoLongerHeld { now, .. }] = found.as_slice() else {
-        panic!("{found:?}");
-    };
-    assert_eq!(*now, Now::LacksFeature);
-    assert_eq!(lacks.class(), "now lacks the feature");
+    assert_eq!(against(std::slice::from_ref(&lacking), &listed), Vec::new());
 
     // And the row's identity is the step as well as the site: the same program refusing at
     // another step is another gap, so the listed row no longer holds and the new one is unlisted.
@@ -2332,7 +2327,7 @@ fn a_refusal_before_the_venues_own_gap_outranks_it() {
         assert_eq!(site, "case/swept");
         assert!(answer.contains("Error::Invalid"), "{answer}");
 
-        // The ledger can name it, in both directions, which is what being `Refused` buys.
+        // The ledger can name it, which is what being `Refused` buys.
         let rows = vec![replayed];
         let found = against(&rows, &[]);
         let [Expectation::Unlisted { expects, .. }] = found.as_slice() else {
@@ -2349,11 +2344,12 @@ fn a_refusal_before_the_venues_own_gap_outranks_it() {
                 .to_owned(),
         }];
         assert_eq!(against(&rows, &listed), Vec::new());
-        let found = against(std::slice::from_ref(&only_lacking), &listed);
-        let [gone @ Expectation::NoLongerHeld { .. }] = found.as_slice() else {
-            panic!("{found:?}");
-        };
-        assert!(gone.to_string().contains("drop the row"), "{gone}");
+        // A run that stopped at the venue's own gap compared too little to call the row fixed: a
+        // venue with the feature does.
+        assert_eq!(
+            against(std::slice::from_ref(&only_lacking), &listed),
+            Vec::new()
+        );
     }
 }
 
@@ -4032,8 +4028,9 @@ const RDNA3: [&str; 2] = ["780M", "RX 7900 XTX"];
 
 /// The cases that an RX 550 answers otherwise than Metal and both cards of [`RDNA3`] answer as
 /// Metal: jobs 137842 (RX 7900 XTX) and 137867 (Radeon 780M), for the authored programs
-/// (`program-*`) 144445 and 144395, for the cases of `RGB9E5Float` targets, which an RX 550 does not
-/// offer, 146728 and 146727, and for `expressions-compilers-match` 153207 and 154286.
+/// (`program-*`) 144445 and 144395, and for the cases of `RGB9E5Float` targets, which an RX 550 does
+/// not offer, 146728 and 146727, and for the buffer of mesh draw commands, for which it has no mesh
+/// shaders, 160142 and 159858.
 const RX_550_ALONE: [&str; 29] = [
     "border-swizzles-a8unorm",
     "border-swizzles-bgra8unorm",
@@ -4044,12 +4041,12 @@ const RX_550_ALONE: [&str; 29] = [
     "border-swizzles-rgba16float",
     "border-swizzles-rgba8unorm",
     "edge-functions-half",
-    "expressions-compilers-match",
     "failed-stencil-tests-beside-a-fetch-of-rgb9e5",
     "half-texel-nans-rgb9e5f",
     "half-write-nans-r16f",
     "half-write-nans-rg16f",
     "half-write-nans-rgba16f",
+    "indirect-command-buffer-descriptor-properties",
     "mipmaps-of-a-drawn-line",
     "option-pairs-render-rgb9e5",
     "pixel-samplers-rgba16f-nearest-border",
@@ -5279,6 +5276,10 @@ fn a_row_of_bytes_nothing_wrote_covers_any_of_them_and_dies_with_the_fault() {
     for ours in [0, 9, u32::MAX] {
         assert_eq!(against(&[answering(ours)], &row), Vec::new(), "{ours}");
     }
+    // Nor may `repeat` hold one run's bytes against another's there, as it does at any other row's site.
+    assert!(row[0].answer_may_change());
+    let named = rows("a card", "divergent", answer, gap).unwrap();
+    assert!(!named[0].answer_may_change());
 
     // The right bytes: the row must go.
     let found = against(&[answering(7)], &row);
@@ -5309,6 +5310,51 @@ fn a_row_of_bytes_nothing_wrote_covers_any_of_them_and_dies_with_the_fault() {
         let why = rows(venue, expects, answer, gap).unwrap_err();
         assert!(why.contains("stands for our value"), "{why}");
     }
+}
+
+/// The refusal of a stage past the stage bound names a weight every translator change may move: its row
+/// holds it at each weight, and holds no other refusal; a row that names a weight holds none.
+#[test]
+fn a_row_of_a_stage_past_the_bound_holds_it_at_every_weight() {
+    use crate::known_gaps::{against, parse, Expectation};
+    let case = LedgerCase::new("ledger-stage-weight");
+    let recording = recording_of(&case, case.metal(7), 3);
+    let refused = |why: &str| {
+        let mut side = StubSide::new(words(&[7]))
+            .refusing("texture", Failure::named("Error::Unsupported", why));
+        replay_against(&case, &mut side, &recording).unwrap()
+    };
+    let heavy =
+        |weight: &str| format!("a stage of entry weight {weight} past the stage bound is not made");
+    let first = refused(&heavy("262149"));
+    let found = against(std::slice::from_ref(&first), &[]);
+    let [Expectation::Unlisted { site, answer, .. }] = found.as_slice() else {
+        panic!("{found:?}");
+    };
+    assert!(answer.contains(&heavy("N")), "{answer}");
+    let rows = |answer: &str| {
+        let name = case.name();
+        parse(&format!(
+            "{name}\t*\trefused\t{site}\t{answer}\ta gap of ours\n"
+        ))
+        .unwrap()
+    };
+    let row = rows(answer);
+    for weight in ["262149", "262142", "7"] {
+        assert_eq!(
+            against(&[refused(&heavy(weight))], &row),
+            Vec::new(),
+            "{weight}"
+        );
+    }
+    for other in [
+        "a stage of entry weight past the stage bound is not made",
+        "no helper is set",
+    ] {
+        assert_eq!(against(&[refused(other)], &row).len(), 2, "{other}");
+    }
+    let named = rows(&answer.replace(&heavy("N"), &heavy("262149")));
+    assert_eq!(against(&[first], &named).len(), 2);
 }
 
 /// A divergence never launders a refusal of the same case: the verdict carries both, and the
@@ -6612,7 +6658,7 @@ fn the_default_sampler_words_are_the_words_they_always_were() {
     assert_eq!(SamplerSpec::new().for_argument_buffer().words(), seven);
 }
 
-/// Each of the eight fields added to [`crate::case::SamplerSpec`] fingerprints apart from every
+/// Each of the seven fields added to [`crate::case::SamplerSpec`] fingerprints apart from every
 /// other and from `supportArgumentBuffers`.
 ///
 /// `supportArgumentBuffers` writes a bare `1`, so an added field writing its raw ordinal would
@@ -6622,9 +6668,7 @@ fn the_default_sampler_words_are_the_words_they_always_were() {
 #[test]
 fn the_tagged_sampler_words_tell_every_field_apart() {
     use crate::case::SamplerSpec;
-    use metal2vulkan::metal::{
-        CompareFunction, SamplerAddressMode, SamplerMipFilter, SamplerReductionMode,
-    };
+    use metal2vulkan::metal::{CompareFunction, SamplerAddressMode, SamplerMipFilter};
     use std::collections::BTreeSet;
 
     let mut specs = vec![SamplerSpec::new(), SamplerSpec::new().for_argument_buffer()];
@@ -6649,18 +6693,12 @@ fn the_tagged_sampler_words_tell_every_field_apart() {
     let mut one = SamplerSpec::new();
     one.compare_function = CompareFunction::Less;
     specs.push(one);
-    let mut one = SamplerSpec::new();
-    one.reduction_mode = SamplerReductionMode::Minimum;
-    specs.push(one);
-    let mut one = SamplerSpec::new();
-    one.lod_bias = 1.0;
-    specs.push(one);
 
     let words: BTreeSet<Vec<u8>> = specs.iter().map(SamplerSpec::words).collect();
     assert_eq!(
         words.len(),
         specs.len(),
-        "two of the eleven states fingerprint alike"
+        "two of the nine states fingerprint alike"
     );
     // A clamp fingerprints as its bits, so a signed zero and a NaN are each their own input
     // rather than values a float comparison would fold into the default or into each other.

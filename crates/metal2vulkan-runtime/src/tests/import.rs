@@ -11,7 +11,8 @@
 //! at the query, with nothing imported, everywhere else; and, on every device the floor opens
 //! through the refused device's memory view, that a dma-buf is refused for the Shared type's
 //! coherence, alone and several behind one buffer, with nothing imported, while host memory of
-//! the same length takes the host-memory rule's answer.
+//! the same length takes the host-memory rule's answer; and, where the device imports a dma-buf,
+//! that a zeroed buffer over it is refused and none of its pages written.
 
 use crate::import::host_type;
 #[cfg(unix)]
@@ -111,14 +112,11 @@ fn a_dma_buf_takes_the_first_offered_type_or_a_coherent_type_of_its_device_memor
     ]);
     assert_eq!(dma_buf_type(handle, true, 0x7f, 0b111, &iris), Ok(1));
     assert_eq!(dma_buf_type(handle, true, 0b101, 0b111, &iris), Ok(2));
-    // Nothing coherent offered, or nothing coherent listed: refused.
-    for (offered, listed) in [(0b001, 0b111), (0b111, 0b001)] {
-        assert_eq!(
-            dma_buf_type(handle, true, offered, listed, &iris),
-            refused(offered, listed),
-            "offered {offered:#x}, listed {listed:#x}"
-        );
-    }
+    // Nothing coherent listed: refused.
+    assert_eq!(
+        dma_buf_type(handle, true, 0b111, 0b001, &iris),
+        refused(0b111, 0b001)
+    );
     // A coherent device-local type of another heap than the first offered type's: refused.
     let apart = table(&[(dl, 0), (dl | hv | hc, 1)]);
     assert_eq!(
@@ -171,6 +169,75 @@ fn a_dma_buf_takes_the_first_offered_type_or_a_coherent_type_of_its_device_memor
         dma_buf_type(handle, true, 0, 0b111, &iris),
         refused(0, 0b111)
     );
+}
+
+/// A dma-buf of a device's own memory: over RADV's types on a Radeon RX 7900 XTX, whose driver
+/// offers for a buffer object with no CPU access the device-local types the host does not map, the
+/// rule takes the first of them, whatever the Shared type, and the import is of the class Private;
+/// none where the buffer does not list it, and none where the query offers any other type beside
+/// them that the rule for the consumer's pages does not take.
+#[cfg(unix)]
+#[test]
+fn a_dma_buf_of_device_memory_alone_takes_the_first_type_offered() {
+    use crate::import::dma_buf_type;
+    use ash::vk::MemoryPropertyFlags as F;
+    let (dl, hv, hc, cached) = (
+        F::DEVICE_LOCAL,
+        F::HOST_VISIBLE,
+        F::HOST_COHERENT,
+        F::HOST_CACHED,
+    );
+    let handle = ImportHandle::DmaBuf;
+    let refused = |offered, listed| {
+        Err(Limit::ImportType {
+            handle,
+            offered,
+            listed,
+        })
+    };
+    // 0, 1 and 6 device memory alone, 3 and 4 device memory the host maps.
+    let types = table(&[
+        (dl, 1),
+        (dl, 1),
+        (hv | hc, 0),
+        (dl | hv | hc, 1),
+        (dl | hv, 1),
+        (hv | hc | cached, 0),
+        (dl, 1),
+    ]);
+    assert_eq!(types.unmapped, 0b100_0011);
+    for coherent in [true, false] {
+        let of = |offered, listed| dma_buf_type(handle, coherent, offered, listed, &types);
+        assert_eq!(of(0b100_0011, 0x7f), Ok(0), "{coherent}");
+        assert_eq!(of(0b100_0010, 0x7f), Ok(1), "{coherent}");
+    }
+    let of = |offered, listed| dma_buf_type(handle, true, offered, listed, &types);
+    // The first offered, not listed.
+    assert_eq!(of(0b11, 0b10), refused(0b11, 0b10));
+    // Beside a type of device memory the host maps and that is coherent, that one, as ever.
+    assert_eq!(of(0b1011, 0x7f), Ok(3));
+    // Beside one that is not coherent: neither rule.
+    assert_eq!(of(0b1_0001, 0x7f), refused(0b1_0001, 0x7f));
+    // NVIDIA's types on an RTX 2080, whose driver offers one with no property flag first for any
+    // dma-buf: device memory's is the type after it, and the host's stays refused.
+    let nvidia = table(&[
+        (F::empty(), 1),
+        (dl, 0),
+        (dl, 0),
+        (hv | hc, 1),
+        (hv | hc | cached, 1),
+        (dl | hv | hc, 2),
+    ]);
+    assert_eq!(nvidia.bare, 0b1);
+    assert_eq!(dma_buf_type(handle, true, 0b11, 0x3b, &nvidia), Ok(1));
+    for offered in [0b1, 0x11] {
+        assert_eq!(
+            dma_buf_type(handle, true, offered, 0x3b, &nvidia),
+            refused(offered, 0x3b)
+        );
+    }
+    // None offered.
+    assert_eq!(of(0, 0x7f), refused(0, 0x7f));
 }
 
 /// The dma-buf rule over Meteor Lake's types under Mesa's Intel driver and the i915 kernel driver
@@ -285,11 +352,11 @@ fn a_dma_buf_is_refused_where_the_shared_type_is_not_host_coherent() {
         Ok(1)
     );
     assert_eq!(
-        dma_buf_type(ImportHandle::DmaBuf, !held, 0b001, 0b111, rule),
+        dma_buf_type(ImportHandle::DmaBuf, !held, 0b001, 0b110, rule),
         Err(Limit::ImportType {
             handle: ImportHandle::DmaBuf,
             offered: 0b001,
-            listed: 0b111
+            listed: 0b110
         })
     );
 }
@@ -320,6 +387,7 @@ pub(crate) mod on_device {
     use crate::tests::devices_of_the_cfgs_kind;
     use crate::tests::draw::on_device::{fixture, put};
     use crate::tests::export::on_device::buffers_answer;
+    use crate::tests::memory::on_device::blocks_at_rest;
     use crate::tests::skips::skipped;
     use crate::texture::TextureObject;
     use crate::{
@@ -336,10 +404,6 @@ pub(crate) mod on_device {
     use std::sync::Arc;
     use std::thread;
     use std::time::{Duration, Instant};
-
-    /// The runtime's own allocations besides the pool's, which the block-maker thread makes as
-    /// its first work: the zero source and the parameter ring's first block.
-    const INTERNALS: u32 = 2;
 
     /// Waits up to 120 s for `done` on `device`. A timeout's message says what the device did
     /// during the wait: its submissions, the command buffers that completed with GPU times,
@@ -1116,13 +1180,13 @@ pub(crate) mod on_device {
     /// release dropped unrun.
     #[test]
     fn every_device_counts_imports_against_its_allocations() {
-        const MAX: u32 = INTERNALS + 3;
         let instance = crate::tests::validation::instance(&[]);
         let devices = devices_of_the_cfgs_kind(&instance);
         assert!(!devices.is_empty(), "no device of this cfg's kind");
         for (name, physical) in &devices {
+            let count = blocks_at_rest(name, physical) + 1;
             let device = Device::open(physical, idle_clock_held(), |limits| {
-                limits.max_memory_allocation_count = MAX;
+                limits.max_memory_allocation_count = count;
             })
             .unwrap_or_else(|error| panic!("{name}: {error}"));
             let counters = device.counters();
@@ -1134,7 +1198,7 @@ pub(crate) mod on_device {
             device.core().pool.await_internals();
             assert_eq!(
                 counters.gauges().blocks,
-                u64::from(MAX - 1),
+                u64::from(count - 1),
                 "{name}: the first allocation of each class and the internals"
             );
             let len = (64u64 << 10).next_multiple_of(alignment);
@@ -1144,14 +1208,14 @@ pub(crate) mod on_device {
             // SAFETY: the memory is the test's, mapped until it unmaps it after the release.
             let (block, _) = unsafe { device.import_host_memory(first, len, release) }
                 .unwrap_or_else(|error| panic!("{name}: the first import: {error}"));
-            assert_eq!(counters.gauges().blocks, u64::from(MAX), "{name}");
+            assert_eq!(counters.gauges().blocks, u64::from(count), "{name}");
             let (release, second_released) = releasing();
             // SAFETY: as above.
             match unsafe { device.import_host_memory(second, len, release) } {
-                Err(Error::Limit(Limit::MemoryAllocations { max: MAX })) => {}
+                Err(Error::Limit(Limit::MemoryAllocations { max })) if max == count => {}
                 other => panic!("{name}: an import past the count: {other:?}"),
             }
-            assert_eq!(counters.gauges().blocks, u64::from(MAX), "{name}");
+            assert_eq!(counters.gauges().blocks, u64::from(count), "{name}");
             drop(block);
             wait_until(&device, "the release", || {
                 first_released.load(Ordering::SeqCst)
@@ -1215,6 +1279,68 @@ pub(crate) mod on_device {
             }
             Err(error) => panic!("{name}: the import: {error}"),
         }
+    }
+
+    /// A zeroed buffer over an imported dma-buf is refused, as its pages are the consumer's to
+    /// write from the call on: what the consumer's CPU wrote, before the call and after it, is
+    /// there byte for byte once later work completed, whether or not the block went first. A buffer
+    /// that zeroes nothing is made there.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_zeroed_buffer_over_a_dma_buf_is_refused_and_writes_none_of_its_pages() {
+        use crate::Refusal;
+        use std::os::unix::fs::FileExt;
+        const LEN: u64 = 64 << 10;
+        each_device(|name, _, device| {
+            let written: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8 | 1).collect();
+            let queue = device.new_command_queue(4).expect("a queue");
+            let own = (device.take_block(MemoryClass::Shared, 4096)).expect("a Shared block");
+            let target = (device.new_buffer(own.id, 0, 4096, None)).expect("a buffer");
+            for dropped in [false, true] {
+                let Some((block, file, released)) = import_memfd(name, &device, &written, LEN)
+                else {
+                    return;
+                };
+                let made = device.new_buffer(block.id, 0, LEN, Some(4096));
+                let refused = matches!(
+                    &made,
+                    Err(Error::Refused(Refusal::ZeroRangeShared { block: named }))
+                        if *named == block.id
+                );
+                drop(made);
+                // What the consumer's CPU writes once the call returned.
+                let late = vec![0xa5; 4096];
+                file.write_all_at(&late, 32 << 10)
+                    .expect("the CPU's write after the call");
+                let kept = (!dropped).then(|| {
+                    let whole = device.new_buffer(block.id, 0, LEN, Some(LEN));
+                    whole.unwrap_or_else(|error| panic!("{name}: nothing to zero: {error}"))
+                });
+                drop(block);
+                let work = queue.command_buffer().expect("a command buffer");
+                let mut encoder = work.blit_command_encoder().expect("an encoder");
+                (encoder.fill_buffer(&target, 0..4096, 0x5a)).expect("a fill");
+                encoder.end_encoding();
+                ran(name, &work);
+                drop(work);
+                drop(kept);
+                wait_until(&device, "the import's release", || {
+                    released.load(Ordering::SeqCst)
+                });
+                let mut expected = written.clone();
+                expected[32 << 10..][..4096].copy_from_slice(&late);
+                let mut seen = vec![0; LEN as usize];
+                file.read_exact_at(&mut seen, 0).expect("the pages");
+                let changed = seen.iter().zip(&expected).filter(|(a, b)| a != b).count();
+                assert_eq!(
+                    changed, 0,
+                    "{name}: bytes of the consumer's pages the runtime changed, its block \
+                     dropped first: {dropped}"
+                );
+                assert!(refused, "{name}: a zeroed buffer over a dma-buf made");
+            }
+            println!("import: {name}: a zeroed buffer over a dma-buf refused, {LEN} bytes kept");
+        });
     }
 
     /// A memfd of `len` bytes, sealed against shrinking, as `/dev/udmabuf` takes one.

@@ -109,6 +109,7 @@ mod serde_round_trips {
             pulled_attributes: true,
             input_attachments: 8,
             tile_image_attachments: true,
+            texel_swizzles: true,
         });
         round_trip(&ArtifactError::WrongDevice);
     }
@@ -130,6 +131,7 @@ mod serde_round_trips {
         round_trip(&LoweringInputs {
             vertex_fetch: Some(VertexFetchProjection { attributes }),
             storage_images: BTreeMap::new(),
+            texel_swizzles: true,
             storage_swizzles: BTreeMap::from([(
                 slot(Stage::Kernel, SlotClass::Texture, 2),
                 metal::TextureSwizzleChannels::DEFAULT,
@@ -273,6 +275,7 @@ mod serde_round_trips {
             depth_range_fold: true,
             viewport_fold: true,
             indirect_records: true,
+            mesh_records: true,
             push_base: 24,
             word_bound_buffers: BTreeSet::from([slot(Stage::Kernel, SlotClass::Buffer, 2)]),
             stated_alignments: true,
@@ -298,6 +301,7 @@ mod serde_round_trips {
             input_attachments: BTreeMap::from([(0, SampledType::Float), (2, SampledType::Uint)]),
             tile_image_attachments: true,
             texture_rows: true,
+            placed_samples: true,
         });
     }
 
@@ -465,6 +469,7 @@ mod serde_round_trips {
             }],
             handle_float_images: true,
             handle_float_writes: true,
+            handle_texel_reads: true,
         });
         round_trip(&RuntimeDependency {
             fact: RuntimeFact::StorageTextureNumericType {

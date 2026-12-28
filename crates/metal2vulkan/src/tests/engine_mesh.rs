@@ -4,6 +4,7 @@
 //! and fragment functions the Metal probes ran; `engine/mesh_gated` and
 //! `engine/mesh_amplified` what Apple's VFX particle meshes declare (members and an
 //! amplification id under function constants, a primitive's render target slice and viewport);
+//! `engine/mesh_bools` `bool` data of a vertex and of a primitive;
 //! `engine/mesh_simd` object and mesh functions of SIMD-group and quad-group operations; and
 //! `mesh_memory/mesh_memory` a mesh function whose outputs fill the device's output memory.
 //! Each mesh function that lowers compiles, on every committed profile whose device lists
@@ -1134,4 +1135,116 @@ fn builtin_input_reads(words: &[u32]) -> Result<usize, String> {
         }
     }
     Ok(reads)
+}
+
+/// A mesh render pipeline made for indirect command buffers reads what a command states in the
+/// command's record (`LoweringInputs::mesh_records`): each of its functions that takes a region or a
+/// buffer is pushed the record's address and layout word and no region, one that takes neither is
+/// pushed nothing of it, the grid stays at its own address, and every stage passes L3. One made
+/// without is pushed its regions. On every committed profile with the mesh stages, with an object
+/// function and without.
+#[test]
+fn a_mesh_pipeline_made_for_commands_reads_them_in_their_records() {
+    use crate::budget::Budget;
+    use crate::library::Library;
+    use crate::pipeline::descriptor::{
+        ColorAttachmentDescriptor, FunctionDescriptor, MeshPipelineDescriptor, StageSource,
+    };
+    use crate::pipeline::sym::Stage;
+    use crate::spirv::testing::check_words_valid;
+    let library = Library::from_air(&engine_fixture("mesh_barrier")).expect("library");
+    let stage = |name: &str| {
+        StageSource::Function(FunctionDescriptor::new(
+            library.function(name).expect("function"),
+        ))
+    };
+    let stems = threadgroup_profiles().expect("committed profiles");
+    let stems = (stems.into_iter().map(|(stem, _)| stem)).filter(|stem| lists_mesh_shader(stem));
+    let mut compiled = 0;
+    for stem in stems {
+        let dev = device(&stem);
+        for (object, mesh, fragment) in [
+            (
+                Some("mesh_barrier_object"),
+                "mesh_barrier_mesh",
+                "mesh_barrier_fragment_writer",
+            ),
+            (None, "mesh_barrier_grid", "mesh_barrier_fragment"),
+        ] {
+            for commands in [false, true] {
+                let what = format!("{stem} {object:?} commands {commands}");
+                let mut d = MeshPipelineDescriptor::new(stage(mesh));
+                d.object = object.map(stage);
+                d.fragment = Some(stage(fragment));
+                d.color_attachments[0] = Some(ColorAttachmentDescriptor::new(
+                    crate::metal::PixelFormat::RGBA32Uint,
+                ));
+                d.support_indirect_command_buffers = commands;
+                let p = (dev.compile_mesh_pipeline(&d, &Budget::standard()))
+                    .unwrap_or_else(|e| panic!("{what}: {e}"));
+                for m in &p.stages {
+                    check_words_valid(&m.spirv, &p.requirements, dev.profile())
+                        .unwrap_or_else(|e| panic!("{what} {:?}: L3: {e}", m.stage));
+                }
+                for (of, region, buffers) in [
+                    (Stage::Object, object.is_some(), object.is_some()),
+                    (Stage::Mesh, true, object.is_none()),
+                    (Stage::Fragment, false, object.is_some()),
+                ] {
+                    let fields = pushed(&p, of);
+                    let has = |field: &str| fields.iter().any(|f| f == field);
+                    let records = commands && (region || buffers);
+                    assert_eq!(
+                        (
+                            has("IndirectRecords"),
+                            has("IndirectLayout"),
+                            has("DispatchRegion"),
+                            has("GroupCountsAddress"),
+                        ),
+                        (records, records, region && !commands, of == Stage::Object),
+                        "{what} {of:?}: {fields:?}"
+                    );
+                }
+                compiled += 1;
+            }
+        }
+    }
+    assert!(compiled > 0, "no committed profile lists the extension");
+}
+
+/// A mesh function's `bool` data, of a vertex and of a primitive and of one to three lanes
+/// (`engine/mesh_bools`), leaves as a `uint` of 0 or 1 a lane: each user output has the type of the
+/// fragment function's input of its key, as a vertex function's does.
+#[test]
+fn a_mesh_function_s_bools_are_the_fragment_function_s_inputs() {
+    use crate::pipeline::stage_io::{IoRole, IoVariable};
+    use crate::pipeline::testing::link_and_validate;
+    use std::collections::BTreeMap;
+    let bc = engine_fixture("mesh_bools");
+    let types = |io: &[IoVariable]| -> BTreeMap<_, _> {
+        (io.iter())
+            .filter_map(|v| match &v.role {
+                IoRole::Varying { user, .. } | IoRole::PrimitiveVarying { user } => {
+                    Some((user.0.clone(), v.ty))
+                }
+                _ => None,
+            })
+            .collect()
+    };
+    let mut checked = 0;
+    for (stem, p) in threadgroup_profiles().expect("committed profiles") {
+        if !lists_mesh_shader(&stem) {
+            continue;
+        }
+        let [mesh, fragment] = ["mesh_bools", "mesh_bools_fragment"].map(|entry| {
+            let a = compile(&bc, entry, &p).unwrap_or_else(|e| panic!("{stem} {entry}: {e}"));
+            link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem} {entry}: L3: {e}"));
+            a
+        });
+        let written = types(&mesh.interface.io.outputs);
+        assert_eq!(written.len(), 6, "{stem}");
+        assert_eq!(written, types(&fragment.interface.io.inputs), "{stem}");
+        checked += 1;
+    }
+    assert!(checked > 0, "no committed profile compiled them");
 }

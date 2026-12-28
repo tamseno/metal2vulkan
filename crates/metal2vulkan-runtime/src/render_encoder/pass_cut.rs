@@ -181,6 +181,7 @@ impl RenderCommandEncoder {
             away_deferred: _,
             leaves: _,
             keeps_unordered: _,
+            notes_writes: _,
             listed: _,
             // What the state set and what is bound ask of a draw: found by `set_base` below, and by
             // the next draw, whose facts are not held.
@@ -231,6 +232,9 @@ impl RenderCommandEncoder {
             pixel_owed: _,
             color_aliases: _,
             feedback_dirty: _,
+            first: _,
+            earlier: _,
+            drawn_since: _,
             cleared: _,
             unordered: _,
             read_alone: _,
@@ -254,6 +258,9 @@ impl RenderCommandEncoder {
             bytes |= unsafe { table.carry(held, building) };
         }
         building.carry(before, bytes);
+        // What the tables hold, the piece may read, as if it were bound in it. Every pass before
+        // the piece is ordered before it, so it reads nothing one of them wrote unordered.
+        building.unordered().read_any();
         self.memoryless = *memoryless;
         self.samples_away = *samples_away;
         self.factors = (factors.as_ref()).map(|(buffer, offset)| {

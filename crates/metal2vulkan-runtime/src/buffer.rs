@@ -91,6 +91,9 @@ pub(crate) struct BufferInner {
     block: Arc<Block>,
     offset: u64,
     length: u64,
+    /// The address of the first byte shaders reach ([`Buffer::gpu_address`]): a draw or a dispatch
+    /// reads it for each slot, and it is the block's and its memory's for the buffer's life.
+    address: u64,
     contents: Option<Mapping>,
     /// A Managed buffer's device copy, on a device whose Shared memory is not device-local.
     copy: Option<Arc<DeviceCopy>>,
@@ -98,8 +101,9 @@ pub(crate) struct BufferInner {
     /// with unified memory, none: the storage mode a texture over it reports.
     managed: bool,
     /// Its textures over it in images of their own, as a Managed buffer with a device copy keeps
-    /// them (`crate::over::ManagedOvers`); a capture of its ranges holds them too.
-    overs: Arc<ManagedOvers>,
+    /// them (`crate::over::ManagedOvers`), from the first that asks; a capture of its ranges holds
+    /// them too.
+    overs: OnceLock<Arc<ManagedOvers>>,
 }
 
 /// A Managed buffer's device copy: `len` bytes at `offset` in a Private block the consumer placed
@@ -224,7 +228,7 @@ impl BufferInner {
     /// no texture over it in an image of its own follows, and is at most [`WHOLE_COPY_IN`] bytes.
     fn whole(&self) -> bool {
         self.length <= WHOLE_COPY_IN
-            && !self.overs.any()
+            && !self.has_overs()
             && (self.copy.as_ref()).is_some_and(|copy| !copy.written())
     }
 
@@ -297,7 +301,7 @@ impl BufferInner {
             copy: Arc::clone(copy),
             cpu: Arc::clone(&self.block),
             offset: self.offset,
-            overs: Arc::clone(&self.overs),
+            overs: Arc::clone(self.overs()),
             ranges,
             named,
         })
@@ -343,14 +347,16 @@ impl Device {
     /// bytes from that offset in it to its end: `Some(0)` all of them, as
     /// `newBufferWithLength:options:` zeroes a new buffer in Metal, and `None` none, for a buffer
     /// placed in a heap, whose memory Metal does not zero, or one whose bytes the consumer writes
-    /// itself. An offset at or past the length zeroes nothing. In a block the host maps (Shared,
-    /// or host memory imported by its address) the bytes are zeroed through the mapping, before
-    /// the call returns; in one it does not map (Private, or an imported dma-buf) by a GPU fill in
-    /// the upload of the next commit, which is submitted ahead of every command buffer committed
-    /// after this call, the last upload of its submission ending with a barrier that orders the
-    /// fill before every later command (a copy into the buffer among them), and which holds the
-    /// block until it completes. The bytes zeroed are counted in
-    /// [`Metrics::bytes_zeroed`](crate::Metrics::bytes_zeroed).
+    /// itself. An offset at or past the length zeroes nothing. In a block the runtime maps (Shared,
+    /// or host memory imported by its address) the bytes are zeroed through the mapping, before the
+    /// call returns; in a Private one by a GPU fill in the upload of the next commit, which is
+    /// submitted ahead of every command buffer committed after this call, the last upload of its
+    /// submission ending with a barrier that orders the fill before every later command (a copy
+    /// into the buffer among them), and which holds the block until it completes. In an imported
+    /// dma-buf, whose pages the consumer maps and the runtime does not, no bytes are zeroed and the
+    /// call is refused ([`Refusal::ZeroRangeShared`]): the consumer writes the zeros, as a fill of
+    /// the next commit's would run over what its CPU wrote after the call. The bytes zeroed are
+    /// counted in [`Metrics::bytes_zeroed`](crate::Metrics::bytes_zeroed).
     ///
     /// Err: [`Refusal::EmptyBuffer`] for a length of 0, [`Refusal::BufferTooLong`] for a length
     /// past [`MAX_BUFFER_LENGTH`] and [`Refusal::BufferPastBlock`] for a range that leaves the
@@ -409,9 +415,19 @@ impl Device {
     ) -> Result<Buffer, Error> {
         check_length(length)?;
         let block = self.core().placed(block, offset, length)?;
+        if heap.is_some() {
+            block.memory.check_heap()?;
+        }
         let end = offset + length;
         let contents = contents_at(&block, offset);
         if let Some(from) = zero_from.filter(|&from| from < length) {
+            // Shared and not mapped here: a dma-buf's import, whose pages the consumer's CPU
+            // writes from the call on.
+            if contents.is_none() && block.memory.class == MemoryClass::Shared {
+                return Err(Error::Refused(Refusal::ZeroRangeShared {
+                    block: block.memory.id,
+                }));
+            }
             match contents {
                 Some(contents) => {
                     let started = crate::host_time();
@@ -605,7 +621,7 @@ impl Device {
     /// with the loss's call and result where the device is lost; [`Error::Quiesced`].
     pub fn settle_managed_copies(&self) -> Result<(), Error> {
         let core = self.core();
-        if crate::device::on_completion_thread(core) {
+        if crate::device::on_completion_thread(core) || crate::device::on_submit_thread(core) {
             return Err(Error::Refused(Refusal::WaitOnOwnThread));
         }
         let command_buffers = core.pool.in_flight();
@@ -861,6 +877,9 @@ impl BufferInner {
         core.counters.rise_by(gauge, length);
         let place = (heap.as_ref())
             .map(|heap| Placement::new(heap, offset, offset.saturating_add(length), None));
+        let copy = managed.as_ref().and_then(Option::as_ref);
+        let (reached, start) = copy.map_or((&block, offset), |copy| (&copy.block, copy.offset));
+        let address = reached.memory.address + start;
         Arc::new(BufferInner {
             kept_by: crate::kept::KeptBy::default(),
             core: Arc::clone(core),
@@ -872,11 +891,23 @@ impl BufferInner {
             block,
             offset,
             length,
+            address,
             contents,
             managed: managed.is_some(),
             copy: managed.flatten(),
-            overs: Arc::new(ManagedOvers::new(core.counters.clone())),
+            overs: OnceLock::new(),
         })
+    }
+
+    /// Its textures over it in images of their own, as it keeps them.
+    fn overs(&self) -> &Arc<ManagedOvers> {
+        let made = || Arc::new(ManagedOvers::new(self.core.counters.clone()));
+        self.overs.get_or_init(made)
+    }
+
+    /// Whether it keeps one.
+    fn has_overs(&self) -> bool {
+        self.overs.get().is_some_and(|overs| overs.any())
     }
 
     /// Where the bytes shaders reach start: in its device copy, where it has one.
@@ -1106,7 +1137,7 @@ impl ModifiedRange<'_> {
             .rebar_mapping_at(0)
             .zip(self.buffer.contents())
             .filter(|_| {
-                !self.buffer.overs.any()
+                !self.buffer.overs.get().is_some_and(|overs| overs.any())
                     && !copy.has_named()
                     && Arc::strong_count(self.buffer) == 1
                     && Arc::strong_count(copy) == 1
@@ -1164,8 +1195,7 @@ pub(crate) trait BufferObject {
 
     /// [`Buffer::gpu_address`].
     fn gpu_address(&self) -> u64 {
-        let (block, offset) = self.reached();
-        block.memory.address + offset
+        self.object().address
     }
 
     /// A public call put the bytes shaders reach (a Managed buffer's device copy, where it has
@@ -1222,12 +1252,12 @@ pub(crate) trait BufferObject {
     /// with a device copy and has one (`crate::over::ManagedOvers`).
     fn managed_overs(&self) -> Option<&ManagedOvers> {
         let inner = self.object();
-        (inner.copy.is_some() && inner.overs.any()).then_some(&*inner.overs)
+        (inner.copy.is_some() && inner.has_overs()).then(|| &**inner.overs())
     }
 
     /// Its textures over it in images of their own, as it keeps them.
     fn over_entries(&self) -> &ManagedOvers {
-        &self.object().overs
+        self.object().overs()
     }
 
     /// Whether it is a Managed buffer, with a device copy or, with unified memory, none.

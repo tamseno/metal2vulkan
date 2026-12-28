@@ -18,6 +18,7 @@ use crate::fence::Fence;
 use crate::floor;
 use crate::function_table::VisibleFunctionTable;
 use crate::hazard::{Access, Dependency, Hazards, Marked, OVER};
+use crate::index_tables::{address, IndexTable};
 use crate::indirect::IndirectCommandBuffer;
 use crate::indirect::UNCHECKED_BOUNDS;
 use crate::kept::{Handle, Lent, Loan, Uncounted};
@@ -131,12 +132,17 @@ pub(crate) fn check_usage(
 ) -> Result<(), Error> {
     match texture.uses().contains(asked) {
         true => Ok(()),
-        false => Err(Error::Refused(Refusal::TextureUsageAtSlot {
-            stage,
-            index,
-            usage: texture.metal_usage(),
-        })),
+        false => Err(usage_refused(stage, index, texture)),
     }
+}
+
+/// [`Refusal::TextureUsageAtSlot`] of `texture`, bound at texture slot `index` of `stage`.
+pub(crate) fn usage_refused(stage: Stage, index: u32, texture: &Arc<TextureInner>) -> Error {
+    Error::Refused(Refusal::TextureUsageAtSlot {
+        stage,
+        index,
+        usage: texture.metal_usage(),
+    })
 }
 
 /// [`Gap::SwizzledReadWrite`] where `texture`, bound at texture slot `slot`, which a function that
@@ -371,9 +377,12 @@ impl StageIn {
 /// alone, which the next dispatch looks at of the moved slots (`moved`): where the state's own
 /// module takes each before and after, the facts stay. Nothing outside the encoder changes what a
 /// fact holds: each is of the objects bound (a buffer's device copy and storage, a texture's
-/// storage) and of the kernel, which do not change. What can change outside it between two
-/// dispatches, a Managed buffer's textures over its device copy and the textures over a buffer in
-/// images of their own that live, each dispatch looks at again where a fact says it may matter.
+/// storage) and of the kernel, which do not change, but one. A render target sampled though its
+/// usage does not ask it loses that read as another texture is placed over it in its heap, so a
+/// dispatch asks it of each such texture bound (`crate::away`). What else can change outside the
+/// encoder between two dispatches, a Managed buffer's textures over its device copy and the textures
+/// over a buffer in images of their own that live, each dispatch looks at again where a fact says it
+/// may matter.
 #[derive(Default)]
 struct DispatchFacts {
     /// A dispatch looked for them since the last change: where none did, they are the default's, and
@@ -395,8 +404,8 @@ struct DispatchFacts {
     /// texture over one, bound or declared, or through an address outside the dispatch's
     /// resources.
     host: bool,
-    /// With [`aligned`](Self::aligned) unset, the buffer slot whose offset moved since the facts
-    /// were found, plus one, or [`SEVERAL_MOVED`], where moves are all that changed since; else 0.
+    /// With [`aligned`](Self::aligned) unset, [`MOVED`] where moves of the slots
+    /// [`refill`](Self::refill) holds are all that changed since the facts were found; else 0.
     /// With it set, [`OFF_PLACE`] where a buffer is bound where the state's own module does not
     /// take it, which its variant does (`LoweringInputs::word_bound_buffers`,
     /// `LoweringInputs::storage_constant_buffers`): a move may then need another variant, and the
@@ -404,8 +413,9 @@ struct DispatchFacts {
     moved: u8,
     /// The nil buffer's address where a buffer argument the kernels reach is bound to nothing
     /// (`Ring::nil`), else 0, and the zero range's where the kernels check a load (`Ring::zero`),
-    /// else 0, found with the alignments.
-    nil: (u64, u64),
+    /// else 0, and the texture buffers' swizzle table's and the textures' level table's where they
+    /// look one up (`crate::index_tables`), else 0 each, found with the alignments.
+    nil: Owns,
     /// A texture slot the kernel writes is bound to a view through the storage usage its image
     /// took for the view's format alone ([`TextureObject::extended_view`]), found with the
     /// alignments.
@@ -428,21 +438,35 @@ struct DispatchFacts {
     /// with the alignments ([`ComputeCommandEncoder::rows_slots`]): the content that runs is
     /// lowered for them, and each pushes its texture's word.
     rows: u128,
-    /// The texture slots the kernel reaches whose textures have rows but whose images it uses,
-    /// over a Managed buffer's device copy, found with the alignments: each dispatch marks them
-    /// for their copies in ([`Building::imaged_managed`]).
-    imaged: u128,
+    /// The texture slots the kernel reaches whose textures each dispatch looks at again, found with
+    /// the alignments: those with rows whose images it uses, over a Managed buffer's device copy,
+    /// which it marks for their copies in ([`Building::imaged_managed`]), and those it moves out of
+    /// their home layout, whose read another texture placed over them takes away (`crate::away`).
+    again: u128,
     /// The parameters the last dispatch filled ([`Parameters`]) hold the module's fields of the
     /// state and the argument tables as they are: a sampler, a `set_bytes` copy or a stride set
     /// since, which change none of the facts above, clears it alone.
     filled: bool,
-    /// Where they are, the buffer slots (bit `i` slot `i`) that moved to another offset since,
-    /// whose fields the next dispatch writes first ([`Parameters::refill`]).
+    /// The buffer slots (bit `i` slot `i`) that moved since, to another offset or to another
+    /// buffer, whose fields the next dispatch writes first where they are ([`Parameters::refill`]).
     refill: u32,
+    /// Those of them that hold another buffer, of the memory the last was of
+    /// ([`Kind`]), so the facts above are its too.
+    replaced: u32,
 }
 
-/// [`DispatchFacts::moved`] where more than one slot moved.
-const SEVERAL_MOVED: u8 = BUFFER_SLOTS as u8 + 1;
+/// What a dispatch's facts hold of a bound buffer's memory: whether it has a device copy, and
+/// whether the host reads what a kernel writes there ([`DispatchFacts::managed`],
+/// [`DispatchFacts::host`]).
+type Kind = (bool, bool);
+
+/// The [`Kind`] of `buffer`.
+fn kind(buffer: &impl BufferObject) -> Kind {
+    (buffer.held().1.is_some(), buffer.is_shared())
+}
+
+/// [`DispatchFacts::moved`] where slots moved.
+const MOVED: u8 = 1;
 
 /// [`DispatchFacts::moved`] where a buffer is bound off its place.
 const OFF_PLACE: u8 = u8::MAX;
@@ -450,15 +474,19 @@ const OFF_PLACE: u8 = u8::MAX;
 impl DispatchFacts {
     /// The buffer of slot `slot` moved to another offset.
     fn move_slot(&mut self, slot: usize) {
-        let one = slot as u8 + 1;
         self.moved = match (self.aligned, self.moved) {
-            (true, 0) => one,
+            (true, 0) | (false, MOVED) => MOVED,
             // Where the facts are to be found again, every slot is looked at.
-            (true, _) | (false, 0) => 0,
-            (false, moved) if moved == one => one,
-            (false, _) => SEVERAL_MOVED,
+            _ => 0,
         };
         self.aligned = false;
+        self.refill |= 1 << slot;
+    }
+
+    /// Slot `slot` holds another buffer, of the last one's [`Kind`].
+    fn replace_slot(&mut self, slot: usize) {
+        self.move_slot(slot);
+        self.replaced |= 1 << slot;
     }
 
     /// At a dispatch that finds [`aligned`](Self::aligned) unset: takes the slots of `table` that
@@ -467,16 +495,14 @@ impl DispatchFacts {
     /// buffer before, and it and the content that runs take each now. Any other move may change the
     /// variant that runs.
     fn take_moved(&mut self, table: &Tables, interface: &Interface, bases: Bases) -> bool {
-        let moved = match self.moved {
-            0 => return false,
-            SEVERAL_MOVED => u32::MAX,
-            one => 1 << (one - 1),
-        };
+        if self.moved == 0 {
+            return false;
+        }
         self.moved = 0;
+        let moved = self.refill;
         let off = |interface: &Interface| moved_off_place(table, interface, bases, moved);
         self.aligned = !off(interface)
             && !(self.variant.as_ref()).is_some_and(|ran| off(&ran.whole.interface));
-        self.refill |= moved;
         self.aligned
     }
 }
@@ -805,13 +831,23 @@ impl ComputeCommandEncoder {
             return self.bind_buffer_past(buffer, offset, stride, index);
         }
         let slot = index as usize;
+        // Whether the slot held a buffer of the same memory, whose facts are this one's, and stride.
+        let mut same = (false, false);
         let bound = match buffer {
             Some(buffer) => {
-                if matches!(&self.table().buffers[slot], Bound::Buffer { buffer: held, .. }
-                    if held.address() == buffer.address())
+                if let Bound::Buffer {
+                    buffer: held,
+                    stride: kept,
+                    ..
+                } = &self.table().buffers[slot]
                 {
-                    self.move_buffer(slot, offset, stride);
-                    return Ok(());
+                    if held.address() == buffer.address() {
+                        self.move_buffer(slot, offset, stride);
+                        return Ok(());
+                    }
+                    // Where a dispatch looked for no facts since the last change, none are to keep.
+                    let looked = self.facts.looked && kind(&**held) == kind(buffer);
+                    same = (looked, *kept == stride);
                 }
                 let building = self.building();
                 if !buffer.is_of(building.device.core()) {
@@ -833,7 +869,13 @@ impl ComputeCommandEncoder {
             None => Bound::Empty,
         };
         self.tables[0].set_buffer(slot, bound);
-        self.changed();
+        match same {
+            (true, stride) => {
+                self.facts.filled &= stride;
+                self.facts.replace_slot(slot);
+            }
+            _ => self.changed(),
+        }
         Ok(())
     }
 
@@ -1292,9 +1334,10 @@ impl ComputeCommandEncoder {
     /// slots, which orders against every write since the last barrier. One declared with a usage
     /// that writes takes what the encoder's kernels encode of its commands that no command's record
     /// holds, a dispatch's threadgroup size and a draw's primitive type among it, for every
-    /// execution encoded after it. A kernel that copies dispatches
-    /// (`compute_command::copy_command`) copies what the commands of every buffer the encoder
-    /// declares hold of it, whatever the usage: declare the buffers it copies from.
+    /// execution encoded after it. A kernel that copies commands
+    /// (`compute_command::copy_command`, `render_command::copy_command`) copies what the commands of
+    /// every buffer the encoder declares hold of it, whatever the usage: declare the buffers it
+    /// copies from.
     ///
     /// A texture of `Memoryless` storage, of any usage, declares nothing, answers `Ok`, and fails
     /// the command buffer with
@@ -1599,11 +1642,13 @@ impl ComputeCommandEncoder {
         // extended-range one's end, as a draw's does. One that may write a texture through a handle
         // runs its content for one written through its storage alias once one is declared written.
         let interface = &inner.whole.interface;
-        let (reads, writes) = (interface.handle_float_images, interface.handle_float_writes);
+        // One that may read a texture buffer through a handle looks its swizzle up while one that has
+        // one lives.
+        let handles = interface.through_handles();
         let mut kinds = Kinds::default();
-        if reads || writes {
+        if handles.any() {
             let aliased = self.declared.alias_write.is_some();
-            kinds = Kinds::reached(&self.core.counters, reads, writes, aliased);
+            kinds = Kinds::reached(&self.core.counters, handles, aliased);
             if !kinds.reads_under(self.facts.chroma.kinds) {
                 self.facts.aligned = false;
                 self.facts.moved = 0;
@@ -1675,6 +1720,9 @@ impl ComputeCommandEncoder {
             let mut extended = state.extended() || kinds.maps();
             // - whether a slot it writes is bound to a view through its image's extended usage;
             let mut extended_view = false;
+            // - the first slot bound to a texture buffer that reads through a swizzle, which the
+            //   content looks up;
+            let mut swizzled = None;
             // - whether one held in two planes is of an `_sRGB` format;
             let mut srgb_planes = false;
             // - and the slots whose textures have rows and lie over a Managed buffer's device copy.
@@ -1718,6 +1766,8 @@ impl ComputeCommandEncoder {
                         swizzle: None,
                     });
                     first.get_or_insert_with(|| texture.conversion_gap());
+                } else if texture.texel_swizzle().is_some() {
+                    swizzled = swizzled.or(Some(slot));
                 }
                 let srgb = texture.xr_srgb();
                 undecoded = undecoded.or(srgb.then(|| texture.descriptor().pixel_format));
@@ -1729,7 +1779,7 @@ impl ComputeCommandEncoder {
                 let managed = texture.texel_rows().is_some() && texture.managed_over().is_some();
                 managed_rows |= u128::from(managed) << slot;
             }
-            let kinds = kinds.srgb_planes(srgb_planes);
+            let kinds = kinds.srgb_planes(srgb_planes).texels(swizzled.is_some());
             let chroma = Chroma {
                 slots: [slots, 0],
                 planes: [planes, 0],
@@ -1805,6 +1855,9 @@ impl ComputeCommandEncoder {
                         if let (true, Some(gap)) = (kinds.aliased(), self.declared.alias_write) {
                             return Err(gap.refused(None));
                         }
+                        if kinds.has_texels() {
+                            return Err(crate::texture::unswizzled(swizzled));
+                        }
                         match first {
                             Some(error) => return Err(error),
                             None => None,
@@ -1827,10 +1880,16 @@ impl ComputeCommandEncoder {
                 Some(variant) if rows != 0 => rows & variant.whole.interface.rows,
                 _ => 0,
             };
-            // The slots whose textures have rows but whose images the kernel uses, over a
-            // Managed buffer's device copy, which their binding did not mark
-            // (`Building::lend_slot_texture`).
-            self.facts.imaged = managed_rows & !self.facts.rows;
+            // The slots each dispatch looks at again: whose textures have rows but whose images the
+            // kernel uses, over a Managed buffer's device copy, which their binding did not mark
+            // (`Building::lend_slot_texture`), and whose textures it samples out of their home
+            // layout.
+            let away = match table.samples_away {
+                0 => 0,
+                held => (interface.textures.iter())
+                    .fold(0, |slots, &(slot, _)| slots | held & 1 << slot),
+            };
+            self.facts.again = (managed_rows | away) & !self.facts.rows;
             let mut levels = false;
             for field in &ran.texture_fields {
                 match field.value {
@@ -1841,6 +1900,16 @@ impl ComputeCommandEncoder {
                         levels = true;
                     }
                     FieldValue::TextureLevels(_) => levels = true,
+                    // Those of each texture it may reach through a handle: declared, or bound where
+                    // a choice takes a slot's beside an argument buffer's.
+                    FieldValue::HandleLevels => {
+                        self.declared.name_levels()?;
+                        for &(slot, _) in &ran.usages {
+                            if let Some(texture) = table.texture(slot) {
+                                texture.name_levels()?;
+                            }
+                        }
+                    }
                     _ => {}
                 }
             }
@@ -1857,15 +1926,9 @@ impl ComputeCommandEncoder {
             };
         }
         let variant = self.facts.variant.as_deref();
-        // The images over a Managed buffer's device copy the kernel uses of textures with rows
-        // take the copies in their events owe them (`crate::over::ManagedOvers`).
-        let mut imaged = self.facts.imaged;
-        while imaged != 0 {
-            let slot = imaged.trailing_zeros();
-            imaged &= imaged - 1;
-            if let Some(texture) = table.texture(slot) {
-                recording(&mut self.building).imaged_managed(texture);
-            }
+        if self.facts.again != 0 {
+            let building = recording(&mut self.building);
+            textures_again(building, table, interface, self.facts.again)?;
         }
         let inner: &Compiled = variant.unwrap_or(inner);
         let core = &*self.core;
@@ -2004,25 +2067,27 @@ impl ComputeCommandEncoder {
             // The nil buffer and the zero range where the module that runs reads them, which the
             // facts hold for the state's own module: each is one address, whichever asked.
             if !std::ptr::eq(interface, &state.compiled.whole.interface) {
-                let ((nil, zero), _) = check_alignments(core, table, interface, false)?;
+                let ((nil, zero, [texels, levels]), _) =
+                    check_alignments(core, table, interface, false)?;
                 let held = &mut self.facts.nil;
-                *held = (held.0.max(nil), held.1.max(zero));
+                let tables = [held.2[0].max(texels), held.2[1].max(levels)];
+                *held = (held.0.max(nil), held.1.max(zero), tables);
             }
             if interface.reaches_commands {
-                // Looked at by each dispatch of such a kernel, which never holds its facts.
-                if let (true, Some(indirect)) = (interface.copies_commands, &core.indirect) {
-                    indirect.no_command_copies()?;
-                }
                 // What it encodes of commands that no record holds goes to each buffer it may
                 // write, once for the facts: a buffer declared later takes it as it is.
-                if interface.encodes.is_some() || !interface.draws.is_empty() {
+                if !interface.encodes.is_empty() {
                     let building = recording(&mut self.building);
                     let written = self.declared.commands_written();
-                    written.encode(building, interface.encodes.as_ref(), interface.draws)?;
+                    written.encode(building, &interface.encodes)?;
                 }
                 if interface.copies_dispatches {
                     let building = recording(&mut self.building);
                     self.declared.commands_written().copies(building)?;
+                }
+                if interface.copies_commands {
+                    let building = recording(&mut self.building);
+                    self.declared.commands_written().copies_draws(building)?;
                 }
             }
             // Whether its bound slots reach a device copy or write Shared memory, and what they
@@ -2055,7 +2120,7 @@ impl ComputeCommandEncoder {
             }
             (self.facts.managed, self.facts.host) = (managed, host);
             (self.facts.images, self.facts.turn) = (images, None);
-            self.facts.module = (!interface.copies_commands).then_some(module);
+            self.facts.module = Some(module);
             self.facts.filled = false;
             building.again = Again::default();
             // What the kernel may reach past its bound slots, once for the facts: the state is
@@ -2069,7 +2134,12 @@ impl ComputeCommandEncoder {
             }
         }
         if self.facts.refill != 0 {
-            let moved = std::mem::take(&mut self.facts.refill);
+            let moved = (self.facts.refill, self.facts.replaced);
+            (self.facts.refill, self.facts.replaced) = (0, 0);
+            if moved.1 != 0 {
+                recording(&mut self.building).replaced(table, interface, moved.1);
+                self.facts.turn = None;
+            }
             if self.facts.filled {
                 let facts = (table, self.facts.nil, core.bases, self.facts.rows);
                 let kept = self.parameters.refill(interface, facts, moved);
@@ -2174,16 +2244,13 @@ impl ComputeCommandEncoder {
             }
             // The images it samples out of their home layout move first (`crate::away`).
             if table.samples_away != 0 || declared.samples_away {
-                let sampled = accesses
-                    .overs(interface, false, false)
-                    .filter(|(_, access)| access.reads());
-                let sampled = sampled.filter_map(|(reached, _)| match reached {
-                    Reached::Texture(texture) => Some(texture),
-                    _ => None,
-                });
-                let owed = self.away.owed(sampled);
-                building.move_images(&away::barriers(&owed))?;
-                self.away.moved(owed);
+                let rows = self.facts.rows;
+                sampled_away(
+                    building,
+                    &mut self.away,
+                    (table, interface, rows),
+                    accesses.declared,
+                )?;
             }
             building.again.views &= self.facts.filled;
             let wrote = building.dispatch_hazards(self.serial, waits, interface, &accesses)?;
@@ -2703,10 +2770,16 @@ pub(crate) fn check_arguments(
     Ok(())
 }
 
+/// The addresses of the runtime's own memory a launch's parameters hold, each 0 where they hold
+/// none: the nil buffer's (`Ring::nil`), the zero range's (`Ring::zero`) and the texture buffers'
+/// swizzle table's and the textures' level table's (`crate::index_tables`).
+type Owns = (u64, u64, [u64; 2]);
+
 /// [`check_alignment`] of each buffer bound in `slots` that `interface` reaches, its uniform views'
 /// by their masks (`Interface::uniform_masks`), the nil buffer's
-/// address where one it reaches is bound to nothing (`Ring::nil`), else 0, and the zero range's
-/// where it checks a load (`Ring::zero`), else 0. A `set_bytes` copy is at a multiple of 16 in the
+/// address where one it reaches is bound to nothing (`Ring::nil`), else 0, the zero range's
+/// where it checks a load (`Ring::zero`), else 0, and the texture buffers' swizzle table's and the
+/// textures' level table's where it looks one up, else 0 each. A `set_bytes` copy is at a multiple of 16 in the
 /// ring, which every mask divides, and so is the nil buffer. Where `words`, a buffer whose
 /// argument's alignment is 8 or 16, bound at a multiple of 4 below it, is not refused: the mask
 /// of those slots, bit `i` slot `i`, which plain Metal runs, each element at its own address
@@ -2716,8 +2789,8 @@ fn check_alignments(
     table: &Tables,
     interface: &Interface,
     words: bool,
-) -> Result<((u64, u64), u32), Error> {
-    let (mut nil, mut zero, mut bound) = (0, 0, 0);
+) -> Result<(Owns, u32), Error> {
+    let (mut nil, mut zero, mut texels, mut levels, mut bound) = (0, 0, 0, 0, 0);
     let mut check = |slot: u32, mask: u64| -> Result<(), Error> {
         match table.buffers.get(slot as usize) {
             Some(Bound::Buffer { buffer, offset, .. }) => {
@@ -2744,6 +2817,8 @@ fn check_alignments(
             FieldValue::BufferAddress { slot, mask } => check(slot, mask)?,
             FieldValue::BindOffset { slot, mask } if set0(slot) => check(slot, mask)?,
             FieldValue::ZeroAddress => zero = core.ring.zero(core)?,
+            FieldValue::TexelSwizzles => texels = address(core, IndexTable::TexelSwizzles)?,
+            FieldValue::HandleLevels => levels = address(core, IndexTable::HandleLevels)?,
             _ => {}
         }
     }
@@ -2752,7 +2827,7 @@ fn check_alignments(
             check(slot, mask)?;
         }
     }
-    Ok(((nil, zero), bound))
+    Ok(((nil, zero, [texels, levels]), bound))
 }
 
 /// The length of `set_bytes` data, which a shader reaches as it reaches a buffer argument's bytes:
@@ -2846,8 +2921,9 @@ impl Parameters {
     /// it, and whose state gave its numbered samplers `sampler_ids`.
     /// The block's address is written by [`Building::record_dispatch`] once the block is in the
     /// ring. A buffer argument bound to nothing takes `nil`, the nil buffer's address, and bounds
-    /// of 0 and 0; the zero range's address is `zero`. The texture slots of `rows` push their
-    /// textures' rows' words ([`FieldValue::TextureRows`]).
+    /// of 0 and 0; the zero range's address is `zero`, the swizzle table's `texels` and the level
+    /// table's `levels`. The texture slots of `rows` push their textures' rows' words
+    /// ([`FieldValue::TextureRows`]).
     ///
     /// Every buffer address is a multiple of the alignment the module takes it to have, which the
     /// dispatch checked first ([`check_alignments`], which gave `nil`).
@@ -2859,7 +2935,7 @@ impl Parameters {
     fn fill(
         &mut self,
         (interface, filled): (&Interface, bool),
-        facts: (&Tables, (u64, u64), Bases, u128),
+        facts: (&Tables, Owns, Bases, u128),
         past: Option<&Slots>,
         sampler_ids: &[u32],
         regions: (&[u8; 32], u64, [u64; 2]),
@@ -2925,19 +3001,20 @@ impl Parameters {
     }
 
     /// Writes the fields of the buffer slots `moved` (bit `i` slot `i`) over those the last dispatch
-    /// filled, and the uniform views, which start at their slots' addresses, of those that have one.
-    /// Whether every view is as it was: a storage view of a moved slot is, its bind offset a word.
+    /// filled, and the views of those that hold another buffer, `replaced` among them, with the
+    /// uniform views, which start at their slots' addresses, of the others. Whether every view is as
+    /// it was: a storage view of a slot at another offset is, its bind offset a word.
     #[inline(never)]
     fn refill(
         &mut self,
         interface: &Interface,
-        facts: (&Tables, (u64, u64), Bases, u128),
-        moved: u32,
+        facts: (&Tables, Owns, Bases, u128),
+        (moved, replaced): (u32, u32),
     ) -> bool {
         // A slot past the table has no bit, and may answer another's: nothing is bound at one where
         // buffers moved alone, so its field takes what it holds.
         let has = |slot: u32| moved.wrapping_shr(slot) & 1 == 1;
-        for field in &interface.fields {
+        for field in &interface.other_fields {
             if let FieldValue::BufferAddress { slot, .. }
             | FieldValue::BindOffset { slot, .. }
             | FieldValue::BufferBounds(slot) = field.value
@@ -2956,13 +3033,29 @@ impl Parameters {
         }
         let (table, _, align, _) = facts;
         let mut kept = true;
-        for (held, &(slot, uniform)) in self.views.iter_mut().zip(&interface.views) {
-            if uniform && has(slot) {
-                *held = view(table, slot, align, true).0;
+        let views = interface.views.iter().zip(&interface.view_words);
+        for (held, (&(slot, uniform), word)) in self.views.iter_mut().zip(views) {
+            if !has(slot) {
+                continue;
+            }
+            let (descriptor, offset) = view(table, slot, align, uniform);
+            if uniform || replaced.wrapping_shr(slot) & 1 == 1 {
+                *held = descriptor;
                 kept = false;
                 #[cfg(all(test, debug_assertions, any(m2v_gpu, m2v_cpu_icd)))]
                 wrote_slot(1, slot);
             }
+            let (bytes, at) = match *word {
+                None => continue,
+                Some(Place::Push(at)) => (&mut self.push, at as usize),
+                Some(Place::Block(at)) => {
+                    self.block_address = Some(interface.block_address);
+                    (&mut self.block, at as usize)
+                }
+            };
+            bytes[at..at + 4].copy_from_slice(&offset.to_le_bytes());
+            #[cfg(all(test, debug_assertions, any(m2v_gpu, m2v_cpu_icd)))]
+            wrote_slot(0, slot);
         }
         kept
     }
@@ -2973,7 +3066,7 @@ impl Parameters {
     fn check_kept(
         &self,
         interface: &Interface,
-        facts: (&Tables, (u64, u64), Bases, u128),
+        facts: (&Tables, Owns, Bases, u128),
         past: Option<&Slots>,
         sampler_ids: &[u32],
         regions: (&[u8; 32], u64, [u64; 2]),
@@ -3040,7 +3133,7 @@ impl Parameters {
         &mut self,
         fields: &[Field],
         interface: &Interface,
-        (table, (nil, zero), align, rows): (&Tables, (u64, u64), Bases, u128),
+        (table, (nil, zero, [texels, levels]), align, rows): (&Tables, Owns, Bases, u128),
         sampler_ids: &[u32],
         (region, stage_in, [arena, counts]): (&[u8; 32], u64, [u64; 2]),
     ) {
@@ -3079,6 +3172,12 @@ impl Parameters {
                     bytes[at..at + 8].copy_from_slice(&bounds);
                 }
                 FieldValue::ZeroAddress => bytes[at..at + 8].copy_from_slice(&zero.to_le_bytes()),
+                FieldValue::TexelSwizzles => {
+                    bytes[at..at + 8].copy_from_slice(&texels.to_le_bytes());
+                }
+                FieldValue::HandleLevels => {
+                    bytes[at..at + 8].copy_from_slice(&levels.to_le_bytes());
+                }
                 FieldValue::TextureId(slot) => {
                     let id = match table.texture(slot) {
                         Some(texture) => texture.gpu_resource_id().to_bits(),
@@ -3185,8 +3284,9 @@ impl ComputeCommandEncoder {
     }
 
     /// Whether the encoder holds the facts its last dispatch found for its next one: it does where
-    /// each setter since set the value it replaced or moved a bound buffer's offset, whose slots the
-    /// next dispatch looks at, which `tests::push_window` reads.
+    /// each setter since set the value it replaced, moved a bound buffer's offset or put another
+    /// buffer of the same memory at a slot, whose slots the next dispatch looks at, which
+    /// `tests::push_window` reads.
     pub(crate) fn facts_held(&self) -> bool {
         self.facts.aligned || self.facts.moved != 0
     }
@@ -3551,6 +3651,72 @@ fn textures_through<'a>(
     })
 }
 
+/// The texture slots `again` of `table`, which each dispatch of a kernel of `interface` looks at
+/// ([`DispatchFacts::again`]).
+///
+/// Another texture placed over one since the facts were found takes away the read its usage does
+/// not ask (`crate::away`): the one thing they hold that no call of the encoder changes. The images
+/// over a Managed buffer's device copy the kernel uses of textures with rows take the copies in
+/// their events owe them (`crate::over::ManagedOvers`).
+// Out of line: nearly no dispatch calls it, and its registers are the dispatch's.
+#[cold]
+#[inline(never)]
+fn textures_again(
+    building: &mut Building,
+    table: &Tables,
+    interface: &Interface,
+    mut again: u128,
+) -> Result<(), Error> {
+    if again & table.samples_away != 0 {
+        for (slot, usage) in asked(table, interface, &interface.usages) {
+            if let Some(texture) = table.texture(slot) {
+                check_usage(Stage::Kernel, slot, usage, texture)?;
+            }
+        }
+    }
+    while again != 0 {
+        let slot = again.trailing_zeros();
+        again &= again - 1;
+        if let Some(texture) = table.texture(slot) {
+            building.imaged_managed(texture);
+        }
+    }
+    Ok(())
+}
+
+/// The images a dispatch of a kernel of `interface` samples out of their home layout move first
+/// (`crate::away`): of the textures at the slots of `table` but those that take rows (`rows`), and
+/// of those declared read.
+// Out of line, as `textures_again`.
+#[cold]
+#[inline(never)]
+fn sampled_away(
+    building: &mut Building,
+    away: &mut Away,
+    (table, interface, rows): (&Tables, &Interface, u128),
+    declared: &[Declared],
+) -> Result<(), Error> {
+    let mut owed = Vec::new();
+    let moves = |slot: u32| table.samples_away >> slot & !(rows >> slot) & 1 == 1;
+    let slots =
+        (interface.textures.iter()).filter(|&&(slot, access)| moves(slot) && access.reads());
+    for &(slot, _) in slots {
+        // Another thread placed a texture over it since `textures_again` asked it.
+        if let Some(texture) = table.texture(slot) {
+            if !away.owes(texture, &mut owed) {
+                return Err(usage_refused(Stage::Kernel, slot, texture));
+            }
+        }
+    }
+    let reads = (declared.iter()).filter(|(_, access, ..)| access.reads());
+    for texture in reads.filter_map(|(_, _, texture, ..)| texture.as_deref()) {
+        away.owes(texture, &mut owed);
+    }
+    building.move_images(&away::barriers(&owed))?;
+    away.moved(owed);
+    Ok(())
+}
+
 /// What a dispatch touches besides its pipeline's own facts, or, where `COMMANDS`, commands of an
 /// indirect command buffer ([`ComputeCommandEncoder::dispatch`]): a type of its own, so that the
 /// walks of the one stay inlined beside those of the other.
@@ -3893,6 +4059,21 @@ impl Depends {
 }
 
 impl Building {
+    /// A dispatch of a kernel of `interface` finds other buffers at the slots `replaced` of `table`
+    /// than the last one did, of memory the last ones' facts are true of: what it writes of them, and
+    /// it no longer touches what the last dispatch did.
+    #[inline(never)]
+    fn replaced(&mut self, table: &Tables, interface: &Interface, replaced: u32) {
+        for &(slot, access) in &interface.buffers {
+            if replaced.wrapping_shr(slot) & 1 == 1 && access.writes() {
+                if let Some(buffer) = table.buffer(slot) {
+                    self.wrote_buffer(buffer);
+                }
+            }
+        }
+        (self.again.marked, self.again.overs) = (None, None);
+    }
+
     /// Places a dispatch's barrier where it needs one, and adds what it touches to the sets.
     /// True where the dispatch writes.
     ///

@@ -9,8 +9,8 @@ use crate::memory::{BlockId, MemoryClass};
 use crate::{OverCause, StorageMode};
 use ash::vk;
 use metal2vulkan::metal::{
-    PixelFormat, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureSwizzleChannels,
-    TextureType, TextureUsage,
+    PixelFormat, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureType,
+    TextureUsage,
 };
 use metal2vulkan::pipeline::{Stage, StageSource};
 use std::{fmt, io};
@@ -193,6 +193,22 @@ pub enum Refusal {
         /// The heap's bytes.
         heap_len: u64,
     },
+    /// A heap placed in a block the consumer took for buffers alone
+    /// ([`Device::take_buffer_block`](crate::Device::take_buffer_block)): a heap's texture
+    /// ([`Device::new_heap_texture`](crate::Device::new_heap_texture),
+    /// [`Device::new_heap_texture_for_views`](crate::Device::new_heap_texture_for_views)) or buffer
+    /// ([`Device::new_heap_buffer`](crate::Device::new_heap_buffer)). Refused is what names the
+    /// block as a heap's; a buffer placed in the block
+    /// ([`Device::new_buffer`](crate::Device::new_buffer)) and a texture over it, a linear image or
+    /// a texture buffer ([`Buffer::new_texture`](crate::Buffer::new_texture)), are made as in any
+    /// block. On a device whose driver has the fault the word is for, the block's memory takes no
+    /// optimal image, as a heap's textures are; the refusal is the same on every device.
+    ///
+    /// Basis: ours (the consumer said the block holds no heap; Metal's heaps have no such word).
+    BuffersOnlyBlock {
+        /// The block.
+        block: BlockId,
+    },
     /// A Managed buffer whose bytes are in a Private block
     /// ([`Device::new_managed_buffer`](crate::Device::new_managed_buffer)): a Managed buffer's
     /// bytes are the consumer's, which it writes, and a Private block has no pages the consumer
@@ -251,7 +267,10 @@ pub enum Refusal {
         /// The block's length.
         block_len: u64,
     },
-    /// A zero fill of a Shared block ([`Device::zero_block_range`](crate::Device::zero_block_range)).
+    /// A zero fill of a Shared block
+    /// ([`Device::zero_block_range`](crate::Device::zero_block_range)), or a zeroed buffer over an
+    /// imported dma-buf ([`Device::new_buffer`](crate::Device::new_buffer)), whose pages the
+    /// consumer alone maps.
     ///
     /// Basis: ours (the host maps a Shared block, and its bytes are zeroed through the mapping, as
     /// a zeroed Shared buffer's are; the fill is for the memory the host does not map).
@@ -259,12 +278,13 @@ pub enum Refusal {
         /// The block named.
         block: BlockId,
     },
-    /// A call about another API's access of a block that is not exported: the mark of its writes
-    /// ([`Block::external_writes_done`](crate::Block::external_writes_done)) or the wait for the
-    /// block's making ([`Block::wait_until_ready`](crate::Block::wait_until_ready)). Metal has no
-    /// counterpart.
+    /// A call about another API's access of a block no other API shares: the mark of its writes
+    /// ([`Block::external_writes_done`](crate::Block::external_writes_done)) on one neither
+    /// exported nor over a dma-buf of a device's own memory, or the wait for the block's making
+    /// ([`Block::wait_until_ready`](crate::Block::wait_until_ready)) on one that is not exported.
+    /// Metal has no counterpart.
     ///
-    /// Basis: ours (only an exported block's memory is another API's to write or read).
+    /// Basis: ours (only memory another API shares is its to write or read).
     NotExported {
         /// The block named.
         block: BlockId,
@@ -323,7 +343,11 @@ pub enum Refusal {
     /// [`CommandBuffer::wait_until_scheduled`](crate::CommandBuffer::wait_until_scheduled) for one
     /// whose scheduled handlers have not run, and
     /// [`CommandQueue::command_buffer`](crate::CommandQueue::command_buffer) where the queue's
-    /// maximum count are made and not yet completed. In any handler or listener, also
+    /// maximum count are made and not yet completed. In a submitted handler
+    /// ([`CommandBuffer::add_submitted_handler`](crate::CommandBuffer::add_submitted_handler)),
+    /// which the submit thread runs, any call of the device's that would wait, for any queue: those
+    /// three, a wait for an event's value, a readback, a new texture in place over an import whose
+    /// bytes it keeps, an upload with no room left for it. In any handler or listener, also
     /// [`Device::wait_idle`](crate::Device::wait_idle) and
     /// [`Device::settle_managed_copies`](crate::Device::settle_managed_copies), which wait for
     /// every queue. A wait already met answers at once there, and one for what another queue does
@@ -480,9 +504,11 @@ pub enum Refusal {
     /// a buffer holds must be a multiple of 4 bytes).
     CommandRange,
     /// A render command, or a render encoder's execution, of an indirect command buffer of
-    /// dispatches; a compute command, or a compute encoder's execution, of one of draws; a copy
-    /// between one of each; or commands copied out that are read as the other kind
-    /// ([`CommandRecords`](crate::CommandRecords)).
+    /// dispatches; a compute command, or a compute encoder's execution, of one of draws; a mesh
+    /// draw, or an object or mesh function's buffer or threadgroup memory, of a command of one of
+    /// other draws, and another draw, or a vertex function's buffer, of one of mesh draws; a copy
+    /// between two of different kinds; or commands copied out that are read as another kind
+    /// ([`CommandRecords`](crate::CommandRecords), which reads no mesh draw).
     ///
     /// Basis: metal-documented (a buffer holds the command types its descriptor names, and each
     /// kind has the encoder that executes it).
@@ -490,14 +516,15 @@ pub enum Refusal {
     /// A copy between two indirect command buffers
     /// ([`BlitCommandEncoder::copy_indirect_command_buffer`](crate::BlitCommandEncoder::copy_indirect_command_buffer))
     /// whose commands hold different numbers of buffer slots (`maxVertexBufferBindCount`,
-    /// `maxFragmentBufferBindCount` or `maxKernelBufferBindCount`), or, of draws, of which
+    /// `maxFragmentBufferBindCount`, `maxKernelBufferBindCount`, `maxObjectBufferBindCount` or
+    /// `maxMeshBufferBindCount`), or, of draws, of which
     /// one's alone hold a stride for each (`supportDynamicAttributeStride`).
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: a copy between buffers of different
     /// descriptors writes garbled commands, and Metal's validation does not stop it).
     CommandSlots {
-        /// The source's vertex and fragment buffer slots a command, or its kernel buffer slots and
-        /// 0.
+        /// The source's vertex and fragment buffer slots a command, its kernel buffer slots and
+        /// 0, or its object and mesh buffer slots together and its fragment buffer slots.
         source: [u32; 2],
         /// The destination's.
         destination: [u32; 2],
@@ -532,13 +559,14 @@ pub enum Refusal {
     /// pipeline that is not a tessellation one, its validation off; Metal's validation stops a
     /// draw of primitives with a tessellation pipeline).
     PatchDraw,
-    /// A draw of primitives or patches, or an execution of an indirect command buffer's commands,
-    /// with a mesh render pipeline state
+    /// A draw of primitives or patches, or an execution of an indirect command buffer's commands
+    /// of them or such a command's own state, with a mesh render pipeline state
     /// ([`Device::new_mesh_render_pipeline_state`](crate::Device::new_mesh_render_pipeline_state)),
     /// whose functions only a mesh draw runs: Vulkan's vertex draws take no pipeline with a task or
     /// mesh stage (`VUID-vkCmdDraw-stage-06481`); or a mesh draw
     /// ([`RenderCommandEncoder::draw_mesh_threadgroups`](crate::RenderCommandEncoder::draw_mesh_threadgroups),
-    /// [`draw_mesh_threads`](crate::RenderCommandEncoder::draw_mesh_threads)) with a state of a
+    /// [`draw_mesh_threads`](crate::RenderCommandEncoder::draw_mesh_threads)), or an execution of
+    /// an indirect command buffer's, or such a command's own state, with a state of a
     /// vertex function, which Vulkan's mesh draws take no pipeline of
     /// (`VUID-vkCmdDrawMeshTasksEXT-stage-06480`).
     ///
@@ -1797,20 +1825,21 @@ pub enum Gap {
         /// Why the variant does not run it.
         site: PartialThreadgroupsSite,
     },
-    /// A texture buffer (`MTLTextureTypeTextureBuffer`) made with a swizzle
-    /// ([`Buffer::new_texture`](crate::Buffer::new_texture)), or a view of one made with one
-    /// ([`Texture::new_texture_view_with_swizzle`](crate::Texture::new_texture_view_with_swizzle)),
-    /// that changes its format's read, which Metal applies to every read, past the texture
-    /// buffer's width included. A swizzle that leaves the read unchanged is built
-    /// (`metal::format::swizzle_reads_unchanged`).
+    /// A draw or dispatch that would read a texture buffer (`MTLTextureTypeTextureBuffer`) made with
+    /// a swizzle ([`Buffer::new_texture`](crate::Buffer::new_texture)), or a view of one made with
+    /// one ([`Texture::new_texture_view_with_swizzle`](crate::Texture::new_texture_view_with_swizzle)),
+    /// that changes its format's read (`metal::format::swizzle_reads_unchanged`), in a function the
+    /// consumer compiled without `LoweringInputs::texel_swizzles`. Metal applies it to every read,
+    /// past the texture buffer's width included.
     ///
-    /// Basis: ours (a texel buffer view has no component mapping, and a texture buffer's resource
-    /// ID carries no swizzle to the shader).
+    /// Basis: ours (a texel buffer view has no component mapping and its resource ID says nothing of
+    /// its swizzle, so the runtime lowers a function again to look it up, which it cannot do to one
+    /// the consumer compiled).
     TextureBufferSwizzle {
-        /// The texture buffer's pixel format.
-        pixel_format: PixelFormat,
-        /// The swizzle asked for: the descriptor's, or the view's.
-        swizzle: TextureSwizzleChannels,
+        /// The function's texture slot it is bound at; `None` where the function may read a texture
+        /// buffer through a handle (an argument buffer's texture, a resource ID) while one that
+        /// reads through a swizzle lives.
+        slot: Option<u32>,
     },
     /// A texture of a pixel format the runtime makes no image of on this device for the
     /// descriptor's usage, `cause` naming the step that answered no: the device's format query
@@ -1959,10 +1988,10 @@ pub enum Gap {
     /// (`VUID-vkBindImageMemory-memory-10926`), or, on a device with unified memory, in an imported
     /// one ([`Device::import_host_memory`](crate::Device::import_host_memory), and on Unix the
     /// dma-buf imports), a Shared block whose texture on a device without it is an image of its
-    /// own; or one whose image the device requires an allocation of its own for, or that does not
-    /// take the memory type of its heap's class (`VkMemoryRequirements::memoryTypeBits`): the
-    /// block's where it is placed, the Private type at the size query and at a Shared heap's
-    /// placement on a device without unified memory, whose texture is an image of its own
+    /// own, as a `Stencil8` one is in every block; or one whose image the device requires an
+    /// allocation of its own for, or that does not take the memory type of its heap's class
+    /// (`VkMemoryRequirements::memoryTypeBits`): the block's where it is placed, the Private type
+    /// at the size query and at the placement of a texture that is an image of its own
     /// ([`Device::has_unified_memory`](crate::Device::has_unified_memory)).
     ///
     /// Basis: ours (heap textures are built for Private and Shared heaps of placeable images).
@@ -2291,18 +2320,23 @@ pub enum IndirectCommandsKind {
     /// without `multiDrawIndirect` or `drawIndirectCount`, by which the commands run as multi-draws
     /// over their records.
     Extension,
-    /// Command types other than draws (`MTLIndirectCommandTypeDraw`,
-    /// `MTLIndirectCommandTypeDrawIndexed`, `MTLIndirectCommandTypeDrawPatches` and
-    /// `MTLIndirectCommandTypeDrawIndexedPatches`, one or several) or dispatches
-    /// (`MTLIndirectCommandTypeConcurrentDispatch`,
-    /// `MTLIndirectCommandTypeConcurrentDispatchThreads` or both), or none: mesh draws
-    /// (`MTLIndirectCommandTypeDrawMeshThreadgroups`, `MTLIndirectCommandTypeDrawMeshThreads`),
-    /// which take a command layout of their own; and draws beside dispatches, which no encoder
-    /// executes together.
+    /// No command type, a type past Metal's, or dispatches (`MTLIndirectCommandTypeConcurrentDispatch`,
+    /// `MTLIndirectCommandTypeConcurrentDispatchThreads`) beside any other type, which Metal's
+    /// header forbids (`MTLIndirectCommandBuffer.h`, `commandTypes`).
     CommandTypes {
         /// The descriptor's `commandTypes`, Metal's bits.
         types: IndirectCommandType,
     },
+    /// Draws (`MTLIndirectCommandTypeDraw`, `MTLIndirectCommandTypeDrawIndexed`,
+    /// `MTLIndirectCommandTypeDrawPatches`, `MTLIndirectCommandTypeDrawIndexedPatches`) and mesh
+    /// draws (`MTLIndirectCommandTypeDrawMeshThreadgroups`, `MTLIndirectCommandTypeDrawMeshThreads`)
+    /// in one buffer, which Metal takes. The commands of a buffer have one record layout, and the
+    /// two have each their own.
+    DrawsAndMeshDraws,
+    /// Mesh draws (`MTLIndirectCommandTypeDrawMeshThreadgroups`,
+    /// `MTLIndirectCommandTypeDrawMeshThreads`) on a device without the mesh stages
+    /// (`VK_EXT_mesh_shader`), where a mesh render pipeline state is refused too.
+    MeshStages,
     /// Patch draws (`MTLIndirectCommandTypeDrawPatches`) or indexed patch draws
     /// (`MTLIndirectCommandTypeDrawIndexedPatches`), at the buffer's making where it holds no
     /// other kind and else at an execution of them, on a device whose
@@ -2326,11 +2360,13 @@ pub enum IndirectCommandsKind {
     /// ([`Metrics::indirect_deferred_executions`](crate::Metrics::indirect_deferred_executions)).
     /// The same set again is no change, and once every such command buffer is committed the command takes any.
     StateAfterExecution,
-    /// A dispatch or a draw of a function that copies render commands
-    /// (`render_command::copy_command`) while an indirect command buffer lives on the device whose
-    /// commands set their own pipeline state (`inheritPipelineState` false), or of which one has a
-    /// barrier or was given a primitive type other than triangles: the
-    /// runtime keeps those on the CPU, and which command the function copies only the GPU reads.
+    /// An execution of render commands a function may have copied
+    /// (`render_command::copy_command`), or their copy out
+    /// ([`BlitCommandEncoder::copy_indirect_commands_to_buffer`](crate::BlitCommandEncoder::copy_indirect_commands_to_buffer)),
+    /// where the commands it may have copied, and the ones it copied over, have more than one
+    /// pipeline state between them (`inheritPipelineState` false), or one of them draws an indexed
+    /// strip: no record holds those, and which command the function copied only the GPU reads. The
+    /// commands it may copy are those of the buffers its encoder declares.
     ///
     /// An execution of dispatches a kernel may have copied
     /// (`compute_command::copy_command`), or their copy out
@@ -2338,9 +2374,13 @@ pub enum IndirectCommandsKind {
     /// where the commands it may have copied, and the one it copied over, have more than one
     /// pipeline state between them, or one of them has a kernel buffer's stride, an imageblock size
     /// or more workgroups than the device dispatches: no record holds those.
+    ///
+    /// A buffer of mesh draws declared written (`useResource:usage:`) by an encoder whose functions
+    /// copy render commands: no record holds a mesh draw's object threadgroup memory or its state.
     CommandCopies,
-    /// More than 31 vertex, fragment or kernel buffers a command binds (`maxVertexBufferBindCount`,
-    /// `maxFragmentBufferBindCount` or `maxKernelBufferBindCount`).
+    /// More than 31 vertex, fragment, kernel, object or mesh buffers a command binds
+    /// (`maxVertexBufferBindCount`, `maxFragmentBufferBindCount`, `maxKernelBufferBindCount`,
+    /// `maxObjectBufferBindCount` or `maxMeshBufferBindCount`).
     BindCount,
     /// On a device that runs generated commands, a command count past its most commands of one
     /// execution (`maxIndirectSequenceCount`).
@@ -2376,12 +2416,20 @@ pub enum IndirectCommandsKind {
     /// (`set_threadgroup_memory_length`), for a kernel that takes any, and for the commands copied
     /// out
     /// ([`BlitCommandEncoder::copy_indirect_commands_to_buffer`](crate::BlitCommandEncoder::copy_indirect_commands_to_buffer)).
+    ///
+    /// Of a mesh draw a function encodes (`render_command::draw_mesh_threadgroups`), a threadgroup
+    /// size it finds as it runs, on a device whose mesh stages run fewer threads than Metal's
+    /// largest threadgroup, and such a length of the object threadgroup memory its state takes
+    /// (`set_object_threadgroup_memory_length`).
     EncodedSizes,
-    /// A dispatch of a kernel that encodes or copies dispatches, or a dispatch or draw of a function that
-    /// encodes draws of another primitive type than triangles, by an encoder that declares no
+    /// A dispatch of a kernel that encodes or copies dispatches, or a dispatch or draw of a function
+    /// that encodes mesh draws, or draws of another primitive type than triangles, by an encoder that declares no
     /// indirect command buffer of that kind with a write (`useResource:usage:`): which buffer it
     /// writes only the GPU reads, and an execution of it would leave out a size or a type the
-    /// runtime was not told of.
+    /// runtime was not told of. And one of a function that copies render commands
+    /// (`render_command::copy_command`) by such an encoder, while an indirect command buffer lives on
+    /// the device whose commands set their own pipeline state, or of which one has a barrier or was
+    /// given another primitive type than triangles.
     UndeclaredCommands,
 }
 
@@ -2602,8 +2650,9 @@ pub enum DrawKind {
     /// a negative width or past the bounds a draw records a viewport within, or one of a depth
     /// range past `[0, 1]` where the draw's pass has a depth attachment or its fragment function
     /// may read `[[position]]`'s z or w. No twin draws it for a vertex function that writes
-    /// `[[viewport_array_index]]` while the viewports set need different maps or have different
-    /// ranges, for a vertex function the consumer compiled, for a mesh draw, or, under the `Clamp`
+    /// `[[viewport_array_index]]` where one of the viewports set has a depth range past `[0, 1]` and
+    /// another a different range, or where they need different maps (they differ in direction, or
+    /// one lies past the bounds), for a vertex function the consumer compiled, for a mesh draw, or, under the `Clamp`
     /// depth clip mode, for a depth range all of which lies past `[0, 1]` where the fragment
     /// function may read `[[position]]`'s z or w.
     Viewport,
@@ -2658,10 +2707,14 @@ pub enum DrawKind {
     /// A draw in a pass of custom sample positions
     /// ([`RenderPassDescriptor::sample_positions`](crate::RenderPassDescriptor::sample_positions))
     /// whose fragment function interpolates a varying at a sample (`interpolate_at_sample`, or a
-    /// sample-qualified varying read in the loop over its covered samples): its module uses
-    /// `InterpolateAtSample`, which Vulkan forbids in a pipeline drawn at custom sample locations
-    /// (`VUID-VkGraphicsPipelineCreateInfo-sampleLocationsEnable-01524`). Metal interpolates such a
-    /// varying at the sample's own position.
+    /// sample-qualified varying read in the loop over its covered samples), of a mesh render
+    /// pipeline state, of a fragment function the consumer compiled
+    /// ([`StageSource::Compiled`]) without `LoweringInputs::placed_samples`, or of a state a
+    /// command of an indirect command buffer sets: its module uses `InterpolateAtSample`, which
+    /// Vulkan forbids in a pipeline drawn at custom sample locations
+    /// (`VUID-VkGraphicsPipelineCreateInfo-sampleLocationsEnable-01524`), and the runtime lowers
+    /// none of these again for the pass. Every other state's draw reads at the sample's position in
+    /// the pass, as Metal does.
     SamplePositions,
     /// A draw through a pipeline state whose vertex function the consumer compiled
     /// ([`StageSource::Compiled`]), whose vertex descriptor has a
@@ -2707,12 +2760,16 @@ pub enum AttachmentReadCause {
     /// (a plane whose format the device's `LINEAR` tiling renders only beside other such planes, in
     /// a pass that sets another attachment beside it or resolves into it), so the plane holds what
     /// the pass rendered only after its end. A draw reads what the plane held before the pass, and
-    /// is refused after a memory barrier that follows a draw of the pass, which orders the read
-    /// after what that draw rendered. A read of another plane of the surface is not refused. Metal's counterpart is a texture over an `IOSurface` plane that the pass renders.
+    /// is refused after a memory barrier over render targets that follows a draw of the pass
+    /// ([`memory_barrier_with_scope`](crate::RenderCommandEncoder::memory_barrier_with_scope)),
+    /// which orders the read after what that draw rendered. A read of another plane of the surface
+    /// is not refused. Metal's counterpart is a texture over an `IOSurface` plane that the pass
+    /// renders.
     StandIn,
     /// A plane of a two-plane RGB or converted YCbCr texture that the pass renders through its
     /// image of floats: the pass's end stores that image into the planes. Refused as
-    /// [`StandIn`](Self::StandIn)'s is, after a memory barrier that follows a draw of the pass.
+    /// [`StandIn`](Self::StandIn)'s is, after a memory barrier over render targets that follows a
+    /// draw of the pass.
     /// Metal's counterpart is a texture of the two-plane format that the pass renders.
     StoredPlane,
     /// The depth or the stencil of the pass's attachment, read by a draw whose own depth and
@@ -2835,15 +2892,18 @@ pub enum RenderPassKind {
     ResolveUsage,
     /// A depth or stencil resolve the device's resolve modes do not offer
     /// (`VkPhysicalDeviceDepthStencilResolveProperties`): a depth attachment's `Min` or `Max`
-    /// filter where `supportedDepthResolveModes` lacks its mode; the stencil filter
-    /// `DepthResolvedSample`, the stencil of the sample the depth resolve keeps, which no Vulkan
-    /// resolve mode is; or the two aspects of one depth-stencil attachment resolving where the
-    /// device pairs no such resolves (`independentResolveNone` for one aspect alone,
+    /// filter where `supportedDepthResolveModes` lacks its mode; or the two aspects of one
+    /// depth-stencil attachment resolving where the device pairs no such resolves (`independentResolveNone` for one aspect alone,
     /// `independentResolve` for two modes; VUID-VkRenderingInfo-pDepthAttachment-06104 and
     /// -06105). Without the attachment feedback loop, whose passes are render pass objects, one
     /// aspect alone is such a pair too where the pass attaches no other
     /// (VUID-VkSubpassDescriptionDepthStencilResolve-pDepthStencilResolveAttachment-03185).
     ResolveFilter,
+    /// The stencil filter `DepthResolvedSample`, the stencil of the sample the depth resolve keeps,
+    /// beside a depth that resolves by `Min` or `Max`, or does not resolve. No Vulkan resolve mode
+    /// is it, and no query says which sample a depth resolve kept. Beside a depth that resolves by
+    /// `Sample0` it is sample 0's stencil, which every device resolves.
+    DepthResolvedSample,
     /// A store action an encoder sets that does not resolve (`setColorStoreAction:atIndex:` and
     /// its depth and stencil siblings), for an attachment whose pass left its store action
     /// `Unknown` with a resolve texture: the rendering began resolving into the texture, as Vulkan
@@ -3354,15 +3414,19 @@ pub enum Limit {
     /// writes or reads at a level other than the constant 0 (MSL `write(color, coord, lod)` at a
     /// level the function computes), or a texture written through its storage alias (the crate's
     /// README, known gaps of textures) to a slot its function writes or reads through
-    /// `access::read_write`, where no run of set 1's level elements holds the texture's levels:
-    /// each such texture holds one run of 16, a single-level storage view of each of its levels,
-    /// from its first such bind until it is released and its work retired, and every run is held;
-    /// or the texture has more than 15 levels, past the 16,384 texels a side every device answers
-    /// (`MetalDeviceProperties::max_texture_dimension_2d`). Nothing is recorded.
+    /// `access::read_write`; or a dispatch or a draw of a function that writes or reads textures at
+    /// such a level through a handle (an argument buffer's texture, a resource ID), whose encoder
+    /// declares (`useResource:usage:`) or binds a texture of more than one level made for shader
+    /// writes: where no free run of set 1's level elements holds the texture's
+    /// levels: each such texture holds the shortest run of 1, 2, 4, 8 or 16 elements that holds a
+    /// single-level storage view of each of its levels, from its first such bind until it is
+    /// released and its work retired, so 4,096 textures of 9 to 15 levels fill them, and 32,760 of
+    /// two; or the texture has more than 15 levels, past the 16,384 texels a side every device
+    /// answers (`MetalDeviceProperties::max_texture_dimension_2d`). Nothing is recorded.
     ///
-    /// Basis: ours (the runtime's 65,536 level elements, 4,096 runs of 16).
+    /// Basis: ours (the runtime's 65,536 level elements).
     LevelElements {
-        /// The most textures that hold runs at once.
+        /// The level elements of the device, which every such texture's levels share.
         max: u32,
     },
     /// A copy between two buffers over the same memory whose ranges meet
@@ -3891,6 +3955,11 @@ impl fmt::Display for Refusal {
                 f,
                 "a heap buffer of {length} bytes at offset {offset} leaves its heap of {heap_len} bytes"
             ),
+            Refusal::BuffersOnlyBlock { block } => write!(
+                f,
+                "block {} was taken for buffers alone, and takes no heap",
+                block.get()
+            ),
             Refusal::ManagedBlockPrivate { block } => write!(
                 f,
                 "a Managed buffer's bytes are in block {}, which is Private",
@@ -4053,8 +4122,8 @@ impl fmt::Display for Refusal {
             ),
             Refusal::CommandKind => f.write_str(
                 "a render command or encoder is given an indirect command buffer of dispatches, a \
-                 compute one a buffer of draws, a copy one of each, or commands copied out are read as \
-                 the other kind",
+                 compute one a buffer of draws, a command another kind of draw than its buffer's, a \
+                 copy two of different kinds, or commands copied out are read as another kind",
             ),
             Refusal::CommandSlots {
                 source: [vertex, fragment],
@@ -4082,8 +4151,8 @@ impl fmt::Display for Refusal {
                  only with one",
             ),
             Refusal::MeshDraw => f.write_str(
-                "a mesh render pipeline state draws only mesh draws, not primitives, patches or \
-                 an indirect command buffer's commands",
+                "a mesh render pipeline state draws only mesh draws, and a mesh draw takes only \
+                 such a state",
             ),
             Refusal::NoTessellationFactorBuffer => {
                 f.write_str("a draw of patches needs a tessellation factor buffer")
@@ -4487,7 +4556,7 @@ impl fmt::Display for Refusal {
             } => {
                 let why = match kind {
                     SamplePositionsKind::Unsupported => {
-                        "the device has no programmable sample positions"
+                        "the device answers programmableSamplePositionsSupported no"
                     }
                     SamplePositionsKind::Count => "more positions than samples",
                     SamplePositionsKind::Coordinate => "a coordinate outside [0, 1)",
@@ -4567,7 +4636,9 @@ impl fmt::Display for Gap {
             // The command types stay out of the text, which the conformance ledger's rows record.
             Gap::IndirectCommandBuffers {
                 kind: IndirectCommandsKind::CommandTypes { .. },
-            } => f.write_str("indirect command buffers of CommandTypes are not built"),
+            } => f.write_str(
+                "indirect command buffers of CommandTypes are not built: no type, or dispatches beside another, which Metal forbids",
+            ),
             Gap::IndirectCommandBuffers { kind } => {
                 write!(f, "indirect command buffers of {kind:?} are not built")
             }
@@ -4593,16 +4664,14 @@ impl fmt::Display for Gap {
                 f,
                 "a grid of {threads_per_grid:?} threads in threadgroups of {threads_per_threadgroup:?} ends in partial threadgroups, which this kernel's variant does not run"
             ),
-            Gap::TextureBufferSwizzle {
-                pixel_format,
-                swizzle,
-            } => {
-                let [r, g, b, a] = [swizzle.red, swizzle.green, swizzle.blue, swizzle.alpha];
-                write!(
-                    f,
-                    "a texture buffer of {pixel_format:?} read through the swizzle ({r:?}, {g:?}, {b:?}, {a:?}), which changes its read, is not built"
-                )
-            }
+            Gap::TextureBufferSwizzle { slot: Some(slot) } => write!(
+                f,
+                "the function the consumer compiled reads the swizzled texture buffer at texture slot {slot} and applies no swizzle"
+            ),
+            Gap::TextureBufferSwizzle { slot: None } => write!(
+                f,
+                "the function the consumer compiled may read a texture buffer through a handle while a swizzled one lives, and applies no swizzle"
+            ),
             // The cause stays out of the text, which the conformance ledger's rows record.
             Gap::TextureFormat { pixel_format, .. } => write!(
                 f,
@@ -4804,7 +4873,7 @@ impl fmt::Display for Limit {
             ),
             Limit::LevelElements { max } => write!(
                 f,
-                "none of the {max} runs of 16 level elements holds the texture's levels"
+                "no free run of the {max} level elements holds the texture's levels"
             ),
             Limit::OverlappingCopy { size, shift, max } => write!(
                 f,

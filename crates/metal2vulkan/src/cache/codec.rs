@@ -891,6 +891,8 @@ codec_enum! {
         TextureSize(f0),
         CommandStrides,
         CommandHeader,
+        TexelSwizzles,
+        HandleLevels,
     }
     Symbol { Binding(f0), DescriptorSet(f0), Location(f0), Component(f0), SpecId(f0) }
 }
@@ -977,8 +979,9 @@ codec_enum! {
         SignedZeroInfNanPreserve,
     }
     VkProperty {
-        SubgroupStage(f0), SubgroupOperation(f0), SubgroupQuadOperationsInAllStages,
-        RequiredSubgroupSizeStage(f0), FloatControl(f0, f1), DenormIndependence32BitOnly,
+        SubgroupStage(f0), SubgroupEvaluationStage, SubgroupOperation(f0),
+        SubgroupQuadOperationsInAllStages, RequiredSubgroupSizeStage(f0),
+        RequiredSubgroupSizeEvaluationStage, FloatControl(f0, f1), DenormIndependence32BitOnly,
         DenormIndependenceAll, RoundingIndependence32BitOnly, RoundingIndependenceAll,
         FramebufferColorSampleCount(f0), FramebufferIntegerColorSampleCount(f0),
         FramebufferDepthSampleCount(f0), FramebufferStencilSampleCount(f0),
@@ -1039,7 +1042,7 @@ codec_struct! {
         stage, slots, push, descriptors, spec, io, tessellation, writes_memory, payload, reaches_command_buffers, writes_textures,
         reads_unbound_resources, writes_unbound_resources, unbound_storage_textures,
         reaches_unbound_handles, numbered_samplers, own_pixel_textures,
-        private_bytes, handle_float_images, handle_float_writes, in_place_colors,
+        private_bytes, handle_float_images, handle_float_writes, handle_texel_reads, in_place_colors,
         in_place_textures, mesh_outputs,
     }
     MeshOutputShape { vertices, primitives, vertex_builtins, primitive_builtins }
@@ -1161,6 +1164,8 @@ codec_enum! {
         EncodedThreadgroupMemory { index, length },
         EncodedBarrier,
         EncodedDraw { primitive_type, indexed },
+        EncodedMeshThreadgroup { stage, size },
+        EncodedObjectMemory { index, length },
     }
 }
 
@@ -1218,7 +1223,7 @@ codec_struct! {
         reads_unbound_resources, unbound_reading_stages, writes_unbound_resources,
         unbound_storage_textures,
         reaches_unbound_handles, writes_memory, numbered_samplers, stage_in, handle_float_images,
-        handle_float_writes,
+        handle_float_writes, handle_texel_reads,
     }
     PipelineLayout { sets, push_constants }
     DescriptorSetLayout { set, bindings, flags }

@@ -47,7 +47,9 @@
 //!
 //! Afterwards unreachable blocks are deleted, branches on constants become unconditional, PHIs
 //! keep one entry per remaining edge, and instructions with a constant value are replaced by it.
-//! A reachable branch on a literal `undef`/`poison` is refused (`CanonError::UndefCondition`).
+//! A reachable branch on a literal `undef`/`poison` is refused (`CanonError::UndefCondition`), and
+//! so is one whose constant condition goes to a block that narrowing found dead
+//! ([`super::live::lone`]); one on what only the run knows does not go there.
 //!
 //! A PHI's value is met incrementally: each PHI keeps the meet of its entries' values over the
 //! executable edges so far, and an entry's value is met into it once when its edge becomes
@@ -76,6 +78,7 @@ use crate::ir::{
 };
 
 use super::fold::{FloatClass, Folder, Parts};
+use super::live::lone;
 use super::rewrite::{apply, filled, hold, invariant, scoped, BodyEdit};
 
 /// What an undefined value is undefined by: the unsupplied function constant of this index, or
@@ -421,10 +424,10 @@ pub(super) struct Returns {
 const CALLS: usize = 8;
 
 impl<'b> Demand<'b> {
-    /// Over `body`, whose arguments hold `args` (those past its end vary), one of the module's
-    /// functions `funcs`, with its [`undefined_constants`].
+    /// Over `body` of a function typed `of`, whose arguments hold `args` (those past its end vary),
+    /// one of the module's functions `funcs`, with its [`undefined_constants`].
     pub(super) fn new(
-        (body, args): (&'b Body, &'b [Lat]),
+        (of, body, args): (TypeId, &'b Body, &'b [Lat]),
         funcs: &'b Arena<FuncId, Function>,
         taint: &'b [Option<Undefined>],
         returns: &'b mut Returns,
@@ -433,6 +436,7 @@ impl<'b> Demand<'b> {
     ) -> Result<Demand<'b>, Error> {
         let solver = Solver {
             body,
+            of: Some(of),
             block_of: Vec::new(),
             users: Users::default(),
             args,
@@ -593,15 +597,16 @@ impl<'b> Demand<'b> {
     }
 
     /// The function of one block `call` calls and what it returns, where its result is looked for.
-    fn one_block(&self, call: &Call) -> Option<(FuncId, &'b Body, Value)> {
+    fn one_block(&self, call: &Call) -> Option<(FuncId, &'b Function, &'b Body, Value)> {
         let Callee::Direct(f) = call.callee else {
             return None;
         };
-        let body = self.funcs.get(f)?.body.as_ref()?;
+        let func = self.funcs.get(f)?;
+        let body = func.body.as_ref()?;
         let last = body.insts.ids().last()?;
         match body.insts.get(last).map(|i| &i.kind) {
             Some(InstKind::Ret(Some(v))) if body.blocks.len() == 1 && self.depth < CALLS => {
-                Some((f, body, *v))
+                Some((f, func, body, *v))
             }
             _ => None,
         }
@@ -609,7 +614,7 @@ impl<'b> Demand<'b> {
 
     /// What `call` of a one-block function returns, its arguments' values computed.
     fn returned(&mut self, call: &Call, cx: &mut Context<'_>, m: &mut Meter) -> Result<Lat, Error> {
-        let Some((f, body, v)) = self.one_block(call) else {
+        let Some((f, func, body, v)) = self.one_block(call) else {
             return Ok(Lat::Bottom);
         };
         let args = call.args.iter().map(|&v| outside(self.solver.lat(v)));
@@ -619,7 +624,8 @@ impl<'b> Demand<'b> {
         }
         let lat = scoped(m, |m, held| {
             let (funcs, taint) = (self.funcs, &*self.solver.taint);
-            let mut inner = Demand::new((body, &key.1), funcs, taint, self.returns, m, held)?;
+            let ours = (func.ty, body, &*key.1);
+            let mut inner = Demand::new(ours, funcs, taint, self.returns, m, held)?;
             inner.depth = self.depth + 1;
             inner.value(v, cx, no_phi, m, held)
         })?;
@@ -849,6 +855,19 @@ fn dest(kind: &InstKind, x: u64) -> Option<BlockId> {
         InstKind::Switch { default, cases, .. } => Some(switch_dest(*default, cases, x)),
         _ => None,
     }
+}
+
+/// Which blocks of `body` its terminator `kind` may go to: those that run ([`lone`]), or every one
+/// where none does, or where `kind` has no condition.
+fn ways<'k>(
+    body: &'k Body,
+    kind: &'k InstKind,
+    consts: &'k ConstTable,
+) -> impl Fn(BlockId) -> bool + 'k {
+    let runs = move |b| !lone(body, b, consts);
+    let chooses = matches!(kind, InstKind::CondBr { .. } | InstKind::Switch { .. });
+    let any = chooses && kind.successors().any(runs);
+    move |b| !any || runs(b)
 }
 
 /// The lattice value of `v` given the instructions' values `val` and the constants' `taint`.
@@ -1210,6 +1229,8 @@ fn entering(
 
 struct Solver<'b> {
     body: &'b Body,
+    /// The type of the function the body is of, where `args` says what its arguments hold.
+    of: Option<TypeId>,
     block_of: Vec<BlockId>,
     users: Users,
     /// What the first arguments hold; every other one varies.
@@ -1283,6 +1304,7 @@ impl<'b> Solver<'b> {
         let edges = Edges::new(body, m, held)?;
         Ok(Solver {
             body,
+            of: None,
             block_of,
             users,
             args: &[],
@@ -1404,7 +1426,8 @@ impl<'b> Solver<'b> {
             InstKind::CondBr { c: v, .. } | InstKind::Switch { v, .. } => self.decide(*v, cx),
             _ => Decision::All,
         };
-        let mut out = self.edges.of(b, kind);
+        let runs = ways(self.body, kind, cx.folder.consts);
+        let mut out = self.edges.of(b, kind).filter(|&(_, to)| runs(to));
         match way {
             Decision::Taken(x) => {
                 let dest = dest(kind, x);
@@ -1419,6 +1442,48 @@ impl<'b> Solver<'b> {
             Decision::Wait | Decision::Undef => {}
         }
         Ok(())
+    }
+
+    /// Terminator `kind` without the ways to blocks that never run; `None` where it has none.
+    fn narrowed(&self, kind: &InstKind, consts: &ConstTable) -> Option<InstKind> {
+        let runs = ways(self.body, kind, consts);
+        if kind.successors().all(&runs) {
+            return None;
+        }
+        match kind {
+            &InstKind::CondBr { t, f, hints, .. } => {
+                let dest = if runs(t) { t } else { f };
+                Some(InstKind::Br { dest, hints })
+            }
+            InstKind::Switch {
+                v,
+                default,
+                cases,
+                hints,
+            } => {
+                let mut cases: Vec<(u64, BlockId)> = (cases.iter().copied())
+                    .filter(|&(_, to)| runs(to))
+                    .collect();
+                // Where the default never runs, a case's block takes its place, and its edge.
+                let default = match runs(*default) {
+                    true => *default,
+                    false => cases.pop()?.1,
+                };
+                Some(match cases.is_empty() {
+                    true => InstKind::Br {
+                        dest: default,
+                        hints: *hints,
+                    },
+                    false => InstKind::Switch {
+                        v: *v,
+                        default,
+                        cases: cases.into(),
+                        hints: *hints,
+                    },
+                })
+            }
+            _ => None,
+        }
     }
 
     /// Lower instruction `i`'s value to its meet with `new`; when that changes it, its users are
@@ -1565,9 +1630,13 @@ impl<'b> Solver<'b> {
         }
     }
 
-    /// The type of `v`, an instruction's value or a constant.
+    /// The type of `v`, an instruction's value, a constant or an argument `args` holds.
     fn value_ty(&self, v: Value, cx: &Context<'_>) -> Result<TypeId, Error> {
-        let ty = self.body.value_ty(cx.folder.consts, &[], v);
+        let params = match self.of.and_then(|ty| cx.folder.types.get(ty)) {
+            Some(Type::Function { params, .. }) => &**params,
+            _ => &[],
+        };
+        let ty = self.body.value_ty(cx.folder.consts, params, v);
         ty.ok_or_else(|| invariant("an undefined value without a type"))
     }
 
@@ -1785,7 +1854,7 @@ impl<'b> Solver<'b> {
 
     /// After the fixpoint: a reachable `air.is_function_constant_defined` of anything but a
     /// declared constant is refused (`BadValue`), and so is a reachable branch on a literal
-    /// `undef`/`poison`.
+    /// `undef`/`poison`, or one decided for a block that never runs ([`ways`]).
     fn check(&self, cx: &Context<'_>) -> Result<(), Error> {
         let at = |b: BlockId, i: InstId| {
             Location::function(cx.name.clone(), Some(b.raw()), Some(i.raw()))
@@ -1813,7 +1882,13 @@ impl<'b> Solver<'b> {
                     _ => None,
                 };
                 if let Some(c) = cond {
-                    if self.decide(c, cx) == Decision::Undef {
+                    let refused = match self.decide(c, cx) {
+                        Decision::Undef => true,
+                        Decision::Taken(x) => dest(&inst.kind, x)
+                            .is_some_and(|to| !ways(self.body, &inst.kind, cx.folder.consts)(to)),
+                        Decision::Wait | Decision::All => false,
+                    };
+                    if refused {
                         return Err(Error::InvalidInput(InputError::new(
                             InputErrorKind::Canon(CanonError::UndefCondition),
                             at(b, i),
@@ -1983,13 +2058,18 @@ impl<'b> Solver<'b> {
                         | InstKind::Switch { v, hints, .. }),
                         _,
                     ) => {
-                        if let Decision::Taken(x) = self.decide(*v, cx) {
+                        let decision = self.decide(*v, cx);
+                        if let Decision::Taken(x) = decision {
                             let dest = dest(kind, x).filter(|&to| self.only_edge(b, kind, to));
                             let Some(dest) = dest else {
                                 continue;
                             };
                             let hints = *hints;
                             edit.rewrite.insert(i, InstKind::Br { dest, hints });
+                        } else if decision == Decision::All {
+                            if let Some(kind) = self.narrowed(kind, cx.folder.consts) {
+                                edit.rewrite.insert(i, kind);
+                            }
                         }
                     }
                     (InstKind::Call(call), _) => {

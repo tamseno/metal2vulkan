@@ -684,15 +684,26 @@ impl Device {
         d: &MeshPipelineDescriptor,
         b: &Budget,
     ) -> Result<RenderPipeline, Error> {
-        guarded(|| self.mesh_pipeline(d, &VariantKey::new(), &mut Meter::new(b))).map_err(|e| {
+        self.compile_mesh_pipeline_variant(d, &VariantKey::new(), b)
+    }
+
+    /// [`Device::compile_mesh_pipeline`] of `d` under the variant `v`, each stage given as a
+    /// `Function` compiled under it (`VariantKey::lowering_inputs`): of the key's fields those that
+    /// name a mesh pipeline's functions, as `VariantKey::texel_swizzles` does.
+    pub fn compile_mesh_pipeline_variant(
+        &self,
+        d: &MeshPipelineDescriptor,
+        v: &VariantKey,
+        b: &Budget,
+    ) -> Result<RenderPipeline, Error> {
+        guarded(|| self.mesh_pipeline(d, v, &mut Meter::new(b))).map_err(|e| {
             e.naming_attachment_format(|a| {
                 attachment_format(&d.color_attachments, d.depth_format, d.stencil_format, a)
             })
         })
     }
 
-    /// [`Device::compile_mesh_pipeline`] of `d` under the variant `v` (`VariantKey::new()` there),
-    /// with the caller's meter.
+    /// [`Device::compile_mesh_pipeline_variant`] with the caller's meter.
     pub(crate) fn mesh_pipeline(
         &self,
         d: &MeshPipelineDescriptor,
@@ -708,6 +719,7 @@ impl Device {
             Some(o) => {
                 let mut inputs = v.lowering_inputs(Stage::Object);
                 inputs.object_payload = payload_length;
+                inputs.mesh_records = d.support_indirect_command_buffers;
                 Some(self.stage(o, InputsFrom::Given(&inputs), m)?)
             }
             None => None,
@@ -719,6 +731,7 @@ impl Device {
             Some(o) => o.artifact().interface.payload,
             None => payload_length,
         };
+        mesh_inputs.mesh_records = d.support_indirect_command_buffers;
         // It writes a primitive ID only for a fragment function that reads it: the fragment
         // entry specialized for that is the one its compile reads.
         let entries = StageEntries::new();

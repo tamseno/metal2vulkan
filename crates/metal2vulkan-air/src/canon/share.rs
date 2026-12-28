@@ -17,16 +17,20 @@
 //!
 //! The machine is a loop entered at many places, where threads that belong together no longer meet. So
 //! only a kernel shares, whose texture reads take no level from their neighbours, and only one
-//! without a [meeting](meets) in it: one with a barrier keeps every copy.
+//! without a [meeting](meets) in it: one with a barrier keeps every copy. A function an
+//! intrinsic's immediates come to as parameters ([`Node::binds`]), as Metal's compiler leaves
+//! `atomic_fetch_add_explicit` with its memory order where it does not optimize, is copied for
+//! each call, as each copy's are the constants of its call.
 //!
 //! [`Recursion`]: super::recursion::Recursion
 
 use crate::budget::Meter;
 use crate::error::{Error, Limit};
-use crate::intrinsics::{AirIntrinsic, LlvmIntrinsic, Sync};
-use crate::ir::{Arena, Callee, FuncId, Function, Idx, InstKind, TypeTable, Value};
+use crate::intrinsics::{AirIntrinsic, LlvmIntrinsic, Sync, Template};
+use crate::ir::{Arena, ArgIdx, Callee, FuncId, Function, Idx, Inst, InstKind, TypeTable, Value};
 
 use super::inline::{inlined_callee, takes};
+use super::merge::{BODY, KEEP};
 use super::rewrite::{filled, hold, invariant};
 
 /// The largest inlined body a kernel is made with whole.
@@ -35,6 +39,41 @@ pub(super) const WHOLE: u64 = 1 << 17;
 /// The instructions a call of a shared function counts as: what it keeps in its frame and takes back,
 /// and the switches it enters and returns through.
 pub(super) const CALL: u64 = 64;
+
+/// The bounds that say which kernels share or merge their calls: the constants of this module and
+/// [`super::merge`], or in a test those it set (`LOWERED`), so that small kernels go that way.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Bounds {
+    pub whole: u64,
+    pub call: u64,
+    pub body: u64,
+    pub keep: u64,
+}
+
+impl Bounds {
+    const MADE: Bounds = Bounds {
+        whole: WHOLE,
+        call: CALL,
+        body: BODY,
+        keep: KEEP,
+    };
+
+    #[cfg(not(test))]
+    pub fn now() -> Bounds {
+        Bounds::MADE
+    }
+
+    #[cfg(test)]
+    pub fn now() -> Bounds {
+        LOWERED.get().unwrap_or(Bounds::MADE)
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The bounds of the kernels this thread makes, where a test lowered them.
+    pub(super) static LOWERED: std::cell::Cell<Option<Bounds>> = const { std::cell::Cell::new(None) };
+}
 
 /// One function of the call graph.
 pub(super) struct Node {
@@ -45,6 +84,9 @@ pub(super) struct Node {
     pub calls: Vec<(usize, u64)>,
     /// An operation among threads is in its body ([`meets`]).
     pub meets: bool,
+    /// The parameters an intrinsic's immediates come from ([`Callee::Unbound`]), in its body or
+    /// in one it calls: each call gives them as constants, which only a copy of its own can read.
+    pub binds: Vec<ArgIdx>,
     /// The inliner and the machine can take it: every call of it, and its thread memory.
     shares: bool,
 }
@@ -63,14 +105,18 @@ fn fixed_memory(f: &Function) -> bool {
 }
 
 /// Whether `kind` is an operation among threads, or may become one: a barrier, a simdgroup's or
-/// quad's operation, a work-group copy, a derivative, a call through a pointer, or a call whose immediates inlining
-/// binds, as OpenCL C's `barrier(flags)` is.
+/// quad's operation, a work-group copy, a derivative, or a call through a pointer. One whose
+/// immediates inlining binds, as OpenCL C's `barrier(flags)` is, is one before too.
 fn meets(kind: &InstKind) -> bool {
     let InstKind::Call(call) = kind else {
         return false;
     };
     match &call.callee {
-        Callee::Air { op, .. } => matches!(
+        Callee::Air { op, .. }
+        | Callee::Unbound {
+            template: Template::Air(op),
+            ..
+        } => matches!(
             op,
             AirIntrinsic::Sync(Sync::Barrier { .. })
                 | AirIntrinsic::Group(_)
@@ -80,9 +126,55 @@ fn meets(kind: &InstKind) -> bool {
                 | AirIntrinsic::GroupCopy(_)
                 | AirIntrinsic::Derivative(_)
         ),
-        Callee::Llvm { op, .. } => matches!(op, LlvmIntrinsic::Agx(_)),
-        Callee::Indirect { .. } | Callee::Unbound { .. } => true,
+        Callee::Llvm { op, .. }
+        | Callee::Unbound {
+            template: Template::Llvm(op),
+            ..
+        } => matches!(op, LlvmIntrinsic::Agx(_)),
+        Callee::Indirect { .. } => true,
         Callee::Direct(_) | Callee::UnknownIntrinsic(_) => false,
+    }
+}
+
+/// How the operands `positions` of a call with `args` come to constants.
+enum Constants {
+    /// They are, but for those that are parameters of the function that makes the call: these.
+    Given(Vec<ArgIdx>),
+    /// Another is a value the function makes, which specialization may yet work out.
+    Made,
+}
+
+impl Constants {
+    fn of(args: &[Value], positions: impl Iterator<Item = usize>) -> Constants {
+        let mut given = Vec::new();
+        for value in positions.filter_map(|p| args.get(p)) {
+            match value {
+                Value::Const(_) => {}
+                Value::Arg(a) => given.push(*a),
+                Value::Inst(_) => return Constants::Made,
+            }
+        }
+        Constants::Given(given)
+    }
+}
+
+impl Node {
+    /// Take in that a call in the body reads immediates as `read` tells. Where one is made in the
+    /// function, nothing tells what a copy would have it be, so the kernel keeps every copy, as
+    /// where threads meet.
+    fn reads(&mut self, read: Constants, m: &mut Meter, held: &mut usize) -> Result<(), Error> {
+        match read {
+            Constants::Made => self.meets = true,
+            Constants::Given(given) => {
+                for a in given {
+                    if !self.binds.contains(&a) {
+                        hold(m, held, std::mem::size_of::<ArgIdx>() * 2)?;
+                        self.binds.push(a);
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 }
 
@@ -139,17 +231,28 @@ impl Graph {
                 own: body.insts.len() as u64,
                 calls: Vec::new(),
                 meets: false,
+                binds: Vec::new(),
                 shares: fixed_memory(function),
             };
             for inst in body.insts.values() {
                 m.tick(1)?;
                 node.meets |= meets(&inst.kind);
+                if let InstKind::Call(call) = &inst.kind {
+                    if let Callee::Unbound { template, .. } = &call.callee {
+                        let read = Constants::of(&call.args, template.immediates());
+                        node.reads(read, m, held)?;
+                    }
+                }
                 let Some(g) = inlined_callee(funcs, &inst.kind) else {
                     continue;
                 };
                 let at = (state.get(g.index()).copied())
                     .and_then(|s| s.checked_sub(2))
                     .ok_or_else(|| invariant("a callee listed after its caller"))?;
+                if let (InstKind::Call(call), Some(callee)) = (&inst.kind, nodes.get(at)) {
+                    let read = callee.binds.iter().map(|a| a.index());
+                    node.reads(Constants::of(&call.args, read), m, held)?;
+                }
                 match node.calls.iter_mut().find(|(n, _)| *n == at) {
                     Some((_, count)) => *count += 1,
                     None => {
@@ -161,6 +264,7 @@ impl Graph {
             if let Some(seen) = state.get_mut(f.index()) {
                 *seen = nodes.len() + 2;
             }
+            node.shares &= node.binds.is_empty();
             hold(m, held, std::mem::size_of::<Node>() * 2)?;
             nodes.push(node);
         }
@@ -197,7 +301,7 @@ impl Graph {
             .map(|(n, (&whole, &copies))| match kept(n) {
                 true => 0,
                 false => (copies.saturating_sub(1).saturating_mul(whole))
-                    .saturating_sub(copies.saturating_mul(CALL)),
+                    .saturating_sub(copies.saturating_mul(Bounds::now().call)),
             })
             .collect();
         Ok((total, saves))
@@ -211,7 +315,7 @@ impl Graph {
         let (mut total, mut saves) = self.sizes(&shared, m)?;
         // The entry's own body becomes a part of the machine.
         let shares = nodes.last().is_some_and(|entry| entry.shares);
-        if total <= WHOLE || !shares || nodes.iter().any(|node| node.meets) {
+        if total <= Bounds::now().whole || !shares || nodes.iter().any(|node| node.meets) {
             return Ok((shared, total));
         }
         loop {
@@ -226,6 +330,38 @@ impl Graph {
             (total, saves) = self.sizes(&shared, m)?;
         }
     }
+}
+
+/// Whether `entry`'s inlined body passes [`WHOLE`] instructions and an intrinsic in its own body
+/// takes an immediate from a value the body makes: the memory order Metal's compiler keeps in the
+/// thread's memory where it does not optimize, which reading that memory as values makes the
+/// constant it is.
+pub(super) fn reads_immediates(
+    funcs: &Arena<FuncId, Function>,
+    types: &TypeTable,
+    entry: FuncId,
+    m: &mut Meter,
+    held: &mut usize,
+) -> Result<bool, Error> {
+    let body = funcs.get(entry).and_then(|f| f.body.as_deref());
+    let made = |inst: &Inst| match &inst.kind {
+        InstKind::Call(call) => match &call.callee {
+            Callee::Unbound { template, .. } => matches!(
+                Constants::of(&call.args, template.immediates()),
+                Constants::Made
+            ),
+            _ => false,
+        },
+        _ => false,
+    };
+    if !body.is_some_and(|body| body.insts.values().any(made)) {
+        return Ok(false);
+    }
+    let Some(graph) = Graph::of(funcs, types, entry, m, held)? else {
+        return Ok(false);
+    };
+    let none = filled(m, held, graph.0.len(), false)?;
+    Ok(graph.sizes(&none, m)?.0 > Bounds::now().whole)
 }
 
 /// The functions `entry` shares, in ascending order, and the activations the longest chain of

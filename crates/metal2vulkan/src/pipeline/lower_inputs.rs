@@ -271,6 +271,16 @@ pub struct LoweringInputs {
     /// dispatch's.
     #[cfg_attr(feature = "serde", serde(default))]
     pub indirect_records: bool,
+    /// The object, mesh or fragment function of a mesh render pipeline made for indirect command
+    /// buffers reads what its command states from the command's own record
+    /// (`IndirectMeshLayout`), pushed at `PushField::IndirectRecords` with
+    /// `PushField::IndirectLayout`: a buffer slot the command binds itself is at the record's word,
+    /// any other at its pushed one, and an object or mesh function's region is the record's, with
+    /// no `PushField::DispatchRegion`. A direct draw is pushed a record of its own and a layout
+    /// word of 0. `Device::compile_mesh_pipeline` sets it for each `Function` stage of a
+    /// descriptor with `support_indirect_command_buffers`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub mesh_records: bool,
     /// How each color attachment of the fragment function's render pipeline holds what the function
     /// writes there, by color index ([`HeldColor`]): an attachment the function writes as its
     /// output is, with no rule, has no entry. So pipelines that differ only in what changes no word
@@ -358,6 +368,18 @@ pub struct LoweringInputs {
         serde(default, with = "crate::pipeline::serde_pairs")
     )]
     pub storage_swizzles: BTreeMap<SlotRef, metal::TextureSwizzleChannels>,
+    /// Whether a texture buffer the function reads, at a texture slot or through a handle, may read
+    /// through a swizzle (one made with it, or a view's). A texel-buffer view has no component
+    /// mapping and a texture buffer's resource ID says nothing of its swizzle, so each read of an
+    /// `access::read` texture buffer takes its channels as the texture buffer's entry of a table
+    /// names them, the texel past its width and a border texel among them: one `u32` an index of
+    /// a texture's resource ID, [`TexelSwizzle`](crate::metal::resource_word::TexelSwizzle), at
+    /// the device address the consumer pushes (`PushField::TexelSwizzles`). A consumer sets it for
+    /// a function that reads a texture buffer bound with one, or that may reach one through a
+    /// handle (`StageInterface::handle_texel_reads`) while one lives. A function that reads no
+    /// texture buffer so compiles as without it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub texel_swizzles: bool,
     /// Colors the fragment function's render pipeline has no attachment for, by color index:
     /// plain Metal discards what the function writes there. The function keeps no output variable
     /// at each it writes, its writes stored nowhere, so the pipeline writes no location without a
@@ -788,6 +810,17 @@ pub struct LoweringInputs {
     /// input; a function with no such access compiles as without it.
     #[cfg_attr(feature = "serde", serde(default))]
     pub texture_rows: bool,
+    /// The function draws in a pass whose samples lie where the pass puts them
+    /// (`setSamplePositions:count:`), which the consumer pushes (`PushField::SamplePositions`): a
+    /// fragment function that interpolates at a sample (`interpolate_at_sample`, or a
+    /// sample-qualified varying read in the loop over its covered samples) then reads at the
+    /// sample's pushed position through `InterpolateAtOffset`, where without this it names the
+    /// sample through `InterpolateAtSample`, which Vulkan forbids in a pipeline drawn at custom
+    /// sample locations (`VUID-VkGraphicsPipelineCreateInfo-sampleLocationsEnable-01524`,
+    /// [`GraphicsState::interpolates_at_sample`](crate::pipeline::GraphicsState::interpolates_at_sample)).
+    /// Any other function compiles as without it.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub placed_samples: bool,
 }
 
 /// How a render pipeline's color attachment holds what its fragment function writes there

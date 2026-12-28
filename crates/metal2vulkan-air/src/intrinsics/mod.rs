@@ -453,7 +453,8 @@ pub fn is_undecoded(name: &str) -> bool {
 /// has one; `RayTracing` for an undecoded name of the ray tracing families (an
 /// intersector name the grammar rejects, or an `intersection_query` operation); `Tensors` for one
 /// of a tensor's operations outside `matmul2d`'s (`air.<op>_tensor[.<form>]*`: an element's
-/// address, a stride, a bound tensor's extent). `name` is a declaration's symbol bytes.
+/// address, a stride, a bound tensor's extent); `CubeAtomics` for an atomic of a cube texture
+/// (`air.atomic_<op>_texture_cube*`). `name` is a declaration's symbol bytes.
 pub fn undecoded_feature(name: &[u8]) -> Option<Feature> {
     UNDECODED
         .iter()
@@ -461,6 +462,13 @@ pub fn undecoded_feature(name: &[u8]) -> Option<Feature> {
         .find_map(|(_, _, feature)| feature.clone())
         .or_else(|| undecoded_ray_tracing(name).then_some(Feature::RayTracing))
         .or_else(|| undecoded_tensor(name).then_some(Feature::Tensors))
+        .or_else(|| cube_atomic(name).then_some(Feature::CubeAtomics))
+}
+
+/// Whether `name` is an atomic of a `texturecube` or a `texturecube_array`, by its stable AIR name.
+fn cube_atomic(name: &[u8]) -> bool {
+    (name.strip_prefix(b"air.atomic_"))
+        .is_some_and(|rest| rest.windows(13).any(|part| part == b"_texture_cube"))
 }
 
 /// Whether `name` is a ray tracing intrinsic that does not decode, by the first component of its
@@ -608,6 +616,18 @@ pub enum Template {
 }
 
 impl Template {
+    /// The positions of a call's operands that [`bind`](Self::bind) reads as constants.
+    pub(crate) fn immediates(self) -> impl Iterator<Item = usize> {
+        let signature = match self {
+            Template::Air(op) => Some(op.signature()),
+            Template::Llvm(op) => op.signature(),
+        };
+        let operand = move |i: usize| signature.and_then(|s| s.param(i));
+        (0..)
+            .map_while(move |i| operand(i).map(|o| (i, o)))
+            .filter_map(|(i, o)| matches!(o, Operand::Imm(_)).then_some(i))
+    }
+
     /// Bind one call with `args` to an intrinsic of this template, as [`bind`] binds a call to
     /// its declaration's class.
     pub fn bind(self, args: &[Value], consts: &ConstTable) -> Result<Bound, IntrinsicError> {

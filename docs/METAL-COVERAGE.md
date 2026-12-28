@@ -10,12 +10,12 @@ Every public item of the macOS 27.3 SDK (Xcode 27.3, 27C47)'s Metal headers, by 
 
 | Status | Items | Of which deprecated |
 |---|---|---|
-| implemented | 762 | 30 |
-| missing | 943 | 33 |
+| implemented | 773 | 30 |
+| missing | 932 | 33 |
 | out of scope | 430 | 5 |
 | all | 2135 | 68 |
 
-Implemented by the runtime: 391; by the translator's values: 371. Missing by size: S 172, M 182, L 213, XL 376.
+Implemented by the runtime: 402; by the translator's values: 371. Missing by size: S 172, M 179, L 205, XL 376.
 
 ## Missing, in build order
 
@@ -47,11 +47,11 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | a texture's minimum LOD (macOS 27) | M | 2 | `MTLTextureViewDescriptor.minLOD`, `MTLTexture.minLOD` |
 | pipeline specialization (macOS 26) | M | 1 | `MTLRenderPipelineState.newRenderPipelineDescriptorForSpecialization` |
 | placement sparse buffers | M | 1 | `MTLDevice.newBufferWithLength:options:placementSparsePageSize:` |
-| texture and event handles shared across processes | M | 8 | `MTLDevice.newSharedTextureWithDescriptor:`, `MTLDevice.newSharedTextureWithHandle:`, `MTLDevice.newSharedEventWithHandle:`, ... |
+| texture handles shared across processes | M | 5 | `MTLDevice.newSharedTextureWithDescriptor:`, `MTLDevice.newSharedTextureWithHandle:`, `MTLSharedTextureHandle`, ... |
 | a function's options (`MTLFunctionOptions`) | S | 2 | `MTLFunctionDescriptor.options`, `MTLFunction.options` |
 | argument encoders | M | 24 | `MTLArgumentEncoder`, `MTLArgumentEncoder.device`, `MTLArgumentEncoder.encodedLength`, ... |
 | the resource state encoder | M | 8 | `MTLCommandBuffer.resourceStateCommandEncoder`, `MTLResourceStateCommandEncoder`, `MTLResourceStateCommandEncoder.updateTextureMappings:mode:regions:mipLevels:slices:numRegions:`, ... |
-| indirect command buffers | L | 24 | `MTLArgumentEncoder.setIndirectCommandBuffer:atIndex:`, `MTLArgumentEncoder.setIndirectCommandBuffers:withRange:`, `MTLIndirectCommandBufferDescriptor.inheritDepthStencilState`, ... |
+| indirect command buffers | L | 16 | `MTLArgumentEncoder.setIndirectCommandBuffer:atIndex:`, `MTLArgumentEncoder.setIndirectCommandBuffers:withRange:`, `MTLIndirectCommandBufferDescriptor.inheritDepthStencilState`, ... |
 | tile functions' function tables, binary functions and dynamic libraries | L | 6 | `MTLComputePipelineState.functionHandleWithBinaryFunction:`, `MTLComputePipelineState.newComputePipelineStateWithBinaryFunctions:error:`, `MTLRenderCommandEncoder.setTileVisibleFunctionTable:atBufferIndex:`, ... |
 | render passes through a rasterization rate map | L | 1 | `MTLDevice.supportsRasterizationRateMapWithLayerCount:` |
 | tile render pipelines and their encoder calls | L | 20 | `MTLDevice.newRenderPipelineStateWithTileDescriptor:options:reflection:error:`, `MTLDevice.newRenderPipelineStateWithTileDescriptor:options:completionHandler:`, `MTLRenderCommandEncoder.tileWidth`, ... |
@@ -1001,8 +1001,8 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLArgumentEncoder.setRenderPipelineStates:withRange:` | method | missing | M: argument encoders |
 | `MTLArgumentEncoder.setComputePipelineState:atIndex:` | method | missing | M: argument encoders |
 | `MTLArgumentEncoder.setComputePipelineStates:withRange:` | method | missing | M: argument encoders |
-| `MTLArgumentEncoder.setIndirectCommandBuffer:atIndex:` | method | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLArgumentEncoder.setIndirectCommandBuffers:withRange:` | method | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
+| `MTLArgumentEncoder.setIndirectCommandBuffer:atIndex:` | method | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
+| `MTLArgumentEncoder.setIndirectCommandBuffers:withRange:` | method | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
 | `MTLArgumentEncoder.setAccelerationStructure:atIndex:` | method | out of scope | ray tracing |
 | `MTLArgumentEncoder.newArgumentEncoderForBufferAtIndex:` | method | missing | M: argument encoders |
 | `MTLArgumentEncoder.setVisibleFunctionTable:atIndex:` | method | missing | M: argument encoders |
@@ -1417,8 +1417,8 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLDevice.newDepthStencilStateWithDescriptor:` | method | implemented | `Device::new_depth_stencil_state` (runtime) |
 | `MTLDevice.newTextureWithDescriptor:` | method | implemented | `Device::new_texture` (runtime) |
 | `MTLDevice.newTextureWithDescriptor:iosurface:plane:` | method | out of scope | IOSurface is the consumer's; the runtime offers the plane over a no-copy buffer |
-| `MTLDevice.newSharedTextureWithDescriptor:` | method | missing | M: texture and event handles shared across processes |
-| `MTLDevice.newSharedTextureWithHandle:` | method | missing | M: texture and event handles shared across processes |
+| `MTLDevice.newSharedTextureWithDescriptor:` | method | missing | M: texture handles shared across processes |
+| `MTLDevice.newSharedTextureWithHandle:` | method | missing | M: texture handles shared across processes |
 | `MTLDevice.newSamplerStateWithDescriptor:` | method | implemented | `Device::new_sampler_state` (runtime) |
 | `MTLDevice.newDefaultLibrary` | method | out of scope | an app bundle's `default.metallib`: bundles are macOS's; read the metallib and call `Library::from_metallib` |
 | `MTLDevice.newDefaultLibraryWithBundle:error:` | method | out of scope | an `NSBundle`'s `default.metallib`: bundles are macOS's |
@@ -1459,7 +1459,7 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLDevice.newIndirectCommandBufferWithDescriptor:maxCommandCount:options:` | method | implemented | `Device::new_indirect_command_buffer` (runtime): plain or indexed triangle or patch draws (one kind a buffer) with an inherited pipeline state |
 | `MTLDevice.newEvent` | method | implemented | `Device::new_event` (runtime) |
 | `MTLDevice.newSharedEvent` | method | implemented | `Device::new_shared_event` (runtime) |
-| `MTLDevice.newSharedEventWithHandle:` | method | missing | M: texture and event handles shared across processes |
+| `MTLDevice.newSharedEventWithHandle:` | method | implemented | `Device::new_shared_event_with_handle` (runtime) |
 | `MTLDevice.peerGroupID` (deprecated) | property | missing | S: deprecated multi-GPU query; Apple silicon answers 0 |
 | `MTLDevice.peerIndex` (deprecated) | property | missing | S: deprecated multi-GPU query; Apple silicon answers 0 |
 | `MTLDevice.peerCount` (deprecated) | property | missing | S: deprecated multi-GPU query; Apple silicon answers 1 |
@@ -1568,10 +1568,10 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLSharedEventListener.sharedListener` | class method | missing | S: a process-wide listener |
 | `MTLSharedEvent` | protocol | implemented | `SharedEvent` (runtime) |
 | `MTLSharedEvent.notifyListener:atValue:block:` | method | implemented | `SharedEvent::notify_listener` (runtime) |
-| `MTLSharedEvent.newSharedEventHandle` | method | missing | M: texture and event handles shared across processes |
+| `MTLSharedEvent.newSharedEventHandle` | method | implemented | `SharedEvent::new_shared_event_handle` (runtime) |
 | `MTLSharedEvent.waitUntilSignaledValue:timeoutMS:` | method | implemented | `SharedEvent::wait_until_signaled_value` (runtime) |
 | `MTLSharedEvent.signaledValue` | property | implemented | `SharedEvent::signaled_value` (runtime) |
-| `MTLSharedEventHandle` | class | missing | M: texture and event handles shared across processes |
+| `MTLSharedEventHandle` | class | implemented | `SharedEventHandle` (runtime) |
 | `MTLSharedEventHandle.label` | property | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements) |
 
 ### MTLFence.h
@@ -1755,29 +1755,29 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLIndirectCommandBufferDescriptor.commandTypes` | property | implemented | `IndirectCommandBufferDescriptor.command_types` (runtime) |
 | `MTLIndirectCommandBufferDescriptor.inheritPipelineState` | property | implemented | `IndirectCommandBufferDescriptor.inherit_pipeline_state` (runtime) |
 | `MTLIndirectCommandBufferDescriptor.inheritBuffers` | property | implemented | `IndirectCommandBufferDescriptor.inherit_buffers` (runtime) |
-| `MTLIndirectCommandBufferDescriptor.inheritDepthStencilState` | property | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectCommandBufferDescriptor.inheritDepthBias` | property | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectCommandBufferDescriptor.inheritDepthClipMode` | property | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectCommandBufferDescriptor.inheritCullMode` | property | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectCommandBufferDescriptor.inheritFrontFacingWinding` | property | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectCommandBufferDescriptor.inheritTriangleFillMode` | property | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectCommandBufferDescriptor.inheritDepthStencilState` | property | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectCommandBufferDescriptor.inheritDepthBias` | property | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectCommandBufferDescriptor.inheritDepthClipMode` | property | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectCommandBufferDescriptor.inheritCullMode` | property | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectCommandBufferDescriptor.inheritFrontFacingWinding` | property | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectCommandBufferDescriptor.inheritTriangleFillMode` | property | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
 | `MTLIndirectCommandBufferDescriptor.maxVertexBufferBindCount` | property | implemented | `IndirectCommandBufferDescriptor.max_vertex_buffer_bind_count` (runtime) |
 | `MTLIndirectCommandBufferDescriptor.maxFragmentBufferBindCount` | property | implemented | `IndirectCommandBufferDescriptor.max_fragment_buffer_bind_count` (runtime) |
 | `MTLIndirectCommandBufferDescriptor.maxKernelBufferBindCount` | property | implemented | `IndirectCommandBufferDescriptor.max_kernel_buffer_bind_count` (runtime): read by no render command |
 | `MTLIndirectCommandBufferDescriptor.maxKernelThreadgroupMemoryBindCount` | property | implemented | `IndirectCommandBufferDescriptor.max_kernel_threadgroup_memory_bind_count` (runtime) |
-| `MTLIndirectCommandBufferDescriptor.maxObjectBufferBindCount` | property | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectCommandBufferDescriptor.maxMeshBufferBindCount` | property | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectCommandBufferDescriptor.maxObjectThreadgroupMemoryBindCount` | property | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectCommandBufferDescriptor.maxObjectBufferBindCount` | property | implemented | `IndirectCommandBufferDescriptor.max_object_buffer_bind_count` (runtime) |
+| `MTLIndirectCommandBufferDescriptor.maxMeshBufferBindCount` | property | implemented | `IndirectCommandBufferDescriptor.max_mesh_buffer_bind_count` (runtime) |
+| `MTLIndirectCommandBufferDescriptor.maxObjectThreadgroupMemoryBindCount` | property | implemented | `IndirectCommandBufferDescriptor.max_object_threadgroup_memory_bind_count` (runtime) |
 | `MTLIndirectCommandBufferDescriptor.supportRayTracing` | property | out of scope | ray tracing |
 | `MTLIndirectCommandBufferDescriptor.supportDynamicAttributeStride` | property | implemented | `IndirectCommandBufferDescriptor.support_dynamic_attribute_stride` (runtime) |
-| `MTLIndirectCommandBufferDescriptor.supportColorAttachmentMapping` | property | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectCommandBufferDescriptor.supportColorAttachmentMapping` | property | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
 | `MTLIndirectCommandBuffer` | protocol | implemented | `IndirectCommandBuffer` (runtime) |
 | `MTLIndirectCommandBuffer.size` | property | implemented | `IndirectCommandBuffer::size` (runtime) |
 | `MTLIndirectCommandBuffer.gpuResourceID` | property | implemented | `IndirectCommandBuffer::gpu_resource_id` (runtime): the records' device address |
 | `MTLIndirectCommandBuffer.resetWithRange:` | method | implemented | `IndirectCommandBuffer::reset` (runtime) |
 | `MTLIndirectCommandBuffer.indirectRenderCommandAtIndex:` | method | implemented | `IndirectCommandBuffer::indirect_render_command` (runtime) |
 | `MTLIndirectCommandBuffer.indirectComputeCommandAtIndex:` | method | implemented | `IndirectCommandBuffer::indirect_compute_command` (runtime) |
-| `MTLIndirectCommandBufferExecutionRangeMake` | function | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectCommandBufferExecutionRangeMake` | function | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
 
 ### MTLIndirectCommandEncoder.h
 
@@ -1792,19 +1792,19 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLIndirectRenderCommand.drawIndexedPatches:patchStart:patchCount:patchIndexBuffer:patchIndexBufferOffset:controlPointIndexBuffer:controlPointIndexBufferOffset:instanceCount:baseInstance:tessellationFactorBuffer:tessellationFactorBufferOffset:tessellationFactorBufferInstanceStride:` | method | implemented | `IndirectRenderCommand::draw_indexed_patches` (runtime) |
 | `MTLIndirectRenderCommand.drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:` | method | implemented | `IndirectRenderCommand::draw_primitives` (runtime) |
 | `MTLIndirectRenderCommand.drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:` | method | implemented | `IndirectRenderCommand::draw_indexed_primitives` (runtime) |
-| `MTLIndirectRenderCommand.setObjectThreadgroupMemoryLength:atIndex:` | method | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectRenderCommand.setObjectBuffer:offset:atIndex:` | method | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectRenderCommand.setMeshBuffer:offset:atIndex:` | method | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectRenderCommand.drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:` | method | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectRenderCommand.drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:` | method | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectRenderCommand.setObjectThreadgroupMemoryLength:atIndex:` | method | implemented | `IndirectRenderCommand::set_object_threadgroup_memory_length` (runtime) |
+| `MTLIndirectRenderCommand.setObjectBuffer:offset:atIndex:` | method | implemented | `IndirectRenderCommand::set_object_buffer` (runtime) |
+| `MTLIndirectRenderCommand.setMeshBuffer:offset:atIndex:` | method | implemented | `IndirectRenderCommand::set_mesh_buffer` (runtime) |
+| `MTLIndirectRenderCommand.drawMeshThreadgroups:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:` | method | implemented | `IndirectRenderCommand::draw_mesh_threadgroups` (runtime) |
+| `MTLIndirectRenderCommand.drawMeshThreads:threadsPerObjectThreadgroup:threadsPerMeshThreadgroup:` | method | implemented | `IndirectRenderCommand::draw_mesh_threads` (runtime) |
 | `MTLIndirectRenderCommand.setBarrier` | method | implemented | `IndirectRenderCommand::set_barrier` (runtime) |
 | `MTLIndirectRenderCommand.clearBarrier` | method | implemented | `IndirectRenderCommand::clear_barrier` (runtime) |
-| `MTLIndirectRenderCommand.setDepthStencilState:` | method | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectRenderCommand.setDepthBias:slopeScale:clamp:` | method | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectRenderCommand.setDepthClipMode:` | method | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectRenderCommand.setCullMode:` | method | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectRenderCommand.setFrontFacingWinding:` | method | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
-| `MTLIndirectRenderCommand.setTriangleFillMode:` | method | missing | L: indirect command buffers past plain, indexed and patch draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectRenderCommand.setDepthStencilState:` | method | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectRenderCommand.setDepthBias:slopeScale:clamp:` | method | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectRenderCommand.setDepthClipMode:` | method | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectRenderCommand.setCullMode:` | method | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectRenderCommand.setFrontFacingWinding:` | method | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
+| `MTLIndirectRenderCommand.setTriangleFillMode:` | method | missing | L: indirect command buffers past plain, indexed, patch and mesh draws (`Gap::IndirectCommandBuffers`) |
 | `MTLIndirectRenderCommand.reset` | method | implemented | `IndirectRenderCommand::reset` (runtime) |
 | `MTLIndirectComputeCommand` | protocol | implemented | `IndirectComputeCommand` (runtime) |
 | `MTLIndirectComputeCommand.setComputePipelineState:` | method | implemented | `IndirectComputeCommand::set_compute_pipeline_state` (runtime) |
@@ -2091,7 +2091,7 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLRenderCommandEncoder.drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:` | method | implemented | `RenderCommandEncoder::draw_indexed_primitives` (runtime) |
 | `MTLRenderCommandEncoder.drawPrimitives:indirectBuffer:indirectBufferOffset:` | method | implemented | `RenderCommandEncoder::draw_primitives_indirect` (runtime) |
 | `MTLRenderCommandEncoder.drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:` | method | implemented | `RenderCommandEncoder::draw_indexed_primitives_indirect` (runtime) |
-| `MTLRenderCommandEncoder.textureBarrier` (deprecated) | method | missing | S: deprecated; Metal states it as `memoryBarrierWithScope:` of textures from fragment to fragment, which the runtime has |
+| `MTLRenderCommandEncoder.textureBarrier` (deprecated) | method | missing | S: deprecated; its header names `memoryBarrierWithScope:` of `MTLBarrierScopeRenderTargets` in its place, which the runtime has |
 | `MTLRenderCommandEncoder.updateFence:afterStages:` | method | implemented | `RenderCommandEncoder::update_fence` (runtime) |
 | `MTLRenderCommandEncoder.waitForFence:beforeStages:` | method | implemented | `RenderCommandEncoder::wait_for_fence` (runtime) |
 | `MTLRenderCommandEncoder.setTessellationFactorBuffer:offset:instanceStride:` | method | implemented | `RenderCommandEncoder::set_tessellation_factor_buffer` (runtime) |
@@ -2129,8 +2129,8 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLRenderCommandEncoder.useHeaps:count:stages:` | method | implemented | `RenderCommandEncoder::use_heap` (runtime): a loop of it |
 | `MTLRenderCommandEncoder.executeCommandsInBuffer:withRange:` | method | implemented | `RenderCommandEncoder::execute_commands_in_buffer` (runtime) |
 | `MTLRenderCommandEncoder.executeCommandsInBuffer:indirectBuffer:indirectBufferOffset:` | method | implemented | `RenderCommandEncoder::execute_commands_in_buffer_with_range` (runtime) |
-| `MTLRenderCommandEncoder.memoryBarrierWithScope:afterStages:beforeStages:` | method | implemented | `RenderCommandEncoder::memory_barrier` (runtime): one global memory barrier |
-| `MTLRenderCommandEncoder.memoryBarrierWithResources:count:afterStages:beforeStages:` | method | implemented | `RenderCommandEncoder::memory_barrier` (runtime): one global memory barrier |
+| `MTLRenderCommandEncoder.memoryBarrierWithScope:afterStages:beforeStages:` | method | implemented | `RenderCommandEncoder::memory_barrier_with_scope` (runtime): one global memory barrier |
+| `MTLRenderCommandEncoder.memoryBarrierWithResources:count:afterStages:beforeStages:` | method | implemented | `RenderCommandEncoder::memory_barrier_with_resources` (runtime): one global memory barrier |
 | `MTLRenderCommandEncoder.sampleCountersInBuffer:atSampleIndex:withBarrier:` | method | missing | M: counter sample buffers |
 | `MTLRenderCommandEncoder.setColorAttachmentMap:` | method | out of scope | the consumer's (metal2vulkan-runtime's README, What the consumer implements): a map changes nothing for a pipeline a device makes (an Apple M3 Max, macOS 27.0.1) |
 
@@ -2532,8 +2532,8 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 
 | Item | Kind | Status | Counterpart or note |
 |---|---|---|---|
-| `MTLSharedTextureHandle` | class | missing | M: texture and event handles shared across processes |
-| `MTLSharedTextureHandle.device` | property | missing | M: texture and event handles shared across processes |
+| `MTLSharedTextureHandle` | class | missing | M: texture handles shared across processes |
+| `MTLSharedTextureHandle.device` | property | missing | M: texture handles shared across processes |
 | `MTLSharedTextureHandle.label` | property | missing | S: labels of samplers, depth/stencil states, functions, libraries and texture handles |
 | `MTLTextureDescriptor` | class | implemented | `TextureDescriptor` (runtime) |
 | `MTLTextureDescriptor.texture2DDescriptorWithPixelFormat:width:height:mipmapped:` | class method | missing | S: a query or call metal2vulkan-runtime does not answer |
@@ -2596,7 +2596,7 @@ Cheap items a plain app calls first, then medium pieces by how often a plain app
 | `MTLTexture.replaceRegion:mipmapLevel:withBytes:bytesPerRow:` | method | implemented | `Texture::replace_region` (runtime) |
 | `MTLTexture.newTextureViewWithPixelFormat:` | method | implemented | `Texture::new_texture_view` (runtime) |
 | `MTLTexture.newTextureViewWithPixelFormat:textureType:levels:slices:` | method | implemented | `Texture::new_texture_view` (runtime) |
-| `MTLTexture.newSharedTextureHandle` | method | missing | M: texture and event handles shared across processes |
+| `MTLTexture.newSharedTextureHandle` | method | missing | M: texture handles shared across processes |
 | `MTLTexture.newTextureViewWithDescriptor:` | method | implemented | `Texture::new_texture_view_with_swizzle` (runtime): the descriptor's fields are its arguments |
 | `MTLTexture.remoteStorageTexture` (deprecated) | property | out of scope | peer-group views of another GPU's texture: multi-GPU Macs only |
 | `MTLTexture.newRemoteTextureViewForDevice:` (deprecated) | method | out of scope | peer-group views of another GPU's texture: multi-GPU Macs only |

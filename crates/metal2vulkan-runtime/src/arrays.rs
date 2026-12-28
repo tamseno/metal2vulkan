@@ -23,8 +23,9 @@
 //! The sampled-texture array's second elements are written with the texture's own where the
 //! attachment feedback loop reads them (`crate::render_encoder`), or at the first draw that reads
 //! through the texture's shadow (`crate::shadow`). The storage-texture array's level elements are
-//! `floor::LEVEL_ELEMENTS`, in runs of `floor::LEVEL_RUN`, which `PushField::TextureLevelBase`
-//! names ([`Arrays::place_levels`]).
+//! `floor::LEVEL_ELEMENTS`, in runs of 1 to `floor::LEVEL_RUN` elements, a power of two
+//! ([`LevelRuns`]), which `PushField::TextureLevelBase` names ([`Arrays::place_levels`]), and for a
+//! texture reached through a handle its entry of the level table ([`Arrays::name_levels`]).
 //!
 //! Set 2 is the second-plane array (`pipeline::SECOND_PLANE_SET`), its last `floor::PLANE_FETCHES`
 //! elements each the alpha plane, in the attachment feedback layout, of a texture over a surface's
@@ -49,10 +50,13 @@ use crate::floor::{
     BelowFloor, Missing, LEVEL_ELEMENTS, LEVEL_RUN, PLANE_ELEMENTS, SAMPLERS, SAMPLER_ARRAYS,
     SAMPLER_ELEMENTS, SAMPLER_VARIANTS, TEXTURES,
 };
+use crate::index_tables::{IndexTable, IndexTables};
 use crate::Device;
 use ash::vk;
 use metal2vulkan::device::KERNEL_BUFFER_BINDINGS;
+use metal2vulkan::metal::resource_word::{HandleLevels, TexelSwizzle};
 use metal2vulkan::pipeline::{INPUT_ATTACHMENT_SET, IN_PLACE_COLORS, SECOND_PLANE_SET};
+use std::collections::BTreeSet;
 use std::ops::Range;
 use std::sync::Mutex;
 
@@ -77,9 +81,10 @@ pub(crate) const SAMPLED_ELEMENTS: u32 = 2 * TEXTURES;
 /// The element of each image array where [`Arrays::update`] writes its nulls, one no object is
 /// placed at and no shader reads. Of the sampled-texture array it is the second element of index 0:
 /// a nil texture is no attachment, so no draw pushes it, and a resource ID's index stays below
-/// [`TEXTURES`]. Of the storage-texture array it is the last level element: a texture has at most
-/// 15 of its run's 16 (`Texture::hold_levels`), and an access past its levels reaches none. Of the
-/// second-plane array it is index 0's: a nil texture has no second plane.
+/// [`TEXTURES`]. Of the storage-texture array it is the last level element: only a run of 16 holds
+/// it ([`LevelRuns`]), of which a texture has at most 15 (`Texture::hold_levels`), and an access
+/// past its levels reaches none. Of the second-plane array it is index 0's: a nil texture has no
+/// second plane.
 pub(crate) const SAMPLED_NULL: u32 = TEXTURES;
 pub(crate) const STORAGE_NULL: u32 = TEXTURES + LEVEL_ELEMENTS - 1;
 pub(crate) const PLANE_NULL: u32 = 0;
@@ -219,6 +224,60 @@ pub(crate) struct Placed {
     pub(crate) displaced: bool,
 }
 
+/// The storage-texture array's level elements no texture holds, in runs of 1, 2, 4, 8 and 16
+/// ([`LEVEL_RUN`]) elements, each at a multiple of its length past [`TEXTURES`]. A texture's run is
+/// the shortest that holds its levels; where none of that length is free, the lowest free longer
+/// one is halved, and a run given back joins the other half of the one it was cut from where that
+/// is free, so no order of takes and gives leaves the elements in pieces once they are free. The
+/// last 16 are never halved: their last element is [`STORAGE_NULL`], which no texture writes.
+pub(crate) struct LevelRuns {
+    /// The first elements of the free runs of `1 << i` elements, at `i`.
+    free: [BTreeSet<u32>; LEVEL_RUN.trailing_zeros() as usize + 1],
+}
+
+impl LevelRuns {
+    /// The first element of the run that holds [`STORAGE_NULL`].
+    const LAST: u32 = STORAGE_NULL + 1 - LEVEL_RUN;
+
+    pub(crate) fn new() -> LevelRuns {
+        let mut free: [BTreeSet<u32>; LEVEL_RUN.trailing_zeros() as usize + 1] = Default::default();
+        free[LEVEL_RUN.trailing_zeros() as usize] = (TEXTURES..TEXTURES + LEVEL_ELEMENTS)
+            .step_by(LEVEL_RUN as usize)
+            .collect();
+        LevelRuns { free }
+    }
+
+    /// Where the runs that hold `levels` levels are in [`free`](Self::free).
+    fn class(levels: u32) -> usize {
+        levels.next_power_of_two().trailing_zeros() as usize
+    }
+
+    /// Takes a run for `levels` levels, 1 to 15: its first element, `None` where no free run
+    /// holds them.
+    pub(crate) fn take(&mut self, levels: u32) -> Option<u32> {
+        let class = Self::class(levels);
+        let (from, first) = (class..self.free.len()).find_map(|at| {
+            let first = *self.free[at].first()?;
+            (at == class || first != Self::LAST).then_some((at, first))
+        })?;
+        self.free[from].remove(&first);
+        for (at, free) in self.free.iter_mut().enumerate().take(from).skip(class) {
+            free.insert(first + (1 << at));
+        }
+        Some(first)
+    }
+
+    /// Gives back the run at `first` taken for `levels` levels.
+    pub(crate) fn give(&mut self, first: u32, levels: u32) {
+        let (mut at, mut first) = (Self::class(levels), first);
+        while at + 1 < self.free.len() && self.free[at].remove(&(first ^ (1 << at))) {
+            first &= !(1 << at);
+            at += 1;
+        }
+        self.free[at].insert(first);
+    }
+}
+
 /// The indices granted, one bit per index of each class's array, and of those the indices an
 /// object holds, each with its one owner: the object placed there last.
 pub(crate) struct Grants {
@@ -229,9 +288,8 @@ pub(crate) struct Grants {
     last: u64,
     /// The variant elements no variant holds, the lowest last.
     variants: Vec<u32>,
-    /// The first elements of the storage-texture array's runs of level elements no texture holds,
-    /// the lowest last.
-    runs: Vec<u32>,
+    /// The storage-texture array's level elements no texture holds.
+    runs: LevelRuns,
     /// Free fetch-tail elements past `2 * TEXTURES` for unswizzled attachment fetches.
     fetches: Vec<u32>,
     /// The elements of set 2 past its textures no texture holds, the lowest last
@@ -249,10 +307,7 @@ impl Grants {
             ],
             last: 0,
             variants: (SAMPLERS..SAMPLER_ELEMENTS).rev().collect(),
-            runs: (TEXTURES..TEXTURES + LEVEL_ELEMENTS)
-                .step_by(LEVEL_RUN as usize)
-                .rev()
-                .collect(),
+            runs: LevelRuns::new(),
             fetches: Vec::new(),
             plane_fetches: (TEXTURES..PLANE_ELEMENTS).rev().collect(),
         }
@@ -398,6 +453,9 @@ pub(crate) struct Arrays {
     /// Optional fetch-tail elements past [`SAMPLED_ELEMENTS`] in set 1's sampled-texture array.
     pub(crate) fetch_elements: u32,
     pub(crate) grants: Mutex<Grants>,
+    /// The tables by the index of a texture's resource ID, whose entries are written under the
+    /// grants' lock.
+    pub(crate) tables: IndexTables,
     /// The sampler each sampler array's element at each index holds, plain, comparison and
     /// integer texture, as last written: a default, or a sampler the index's owner holds, so a
     /// handle here is never one destroyed. Written under the grants' lock.
@@ -571,6 +629,9 @@ impl Arrays {
                 (None, _) if displaced => self.plane_set().map(|set| (set, NULL_SAMPLED)),
                 _ => None,
             };
+            if displaced {
+                (self.tables).write(IndexTable::HandleLevels, index, 0);
+            }
             elements.texels = texels.or(displaced.then_some([vk::BufferView::null(); 2]));
             // SAFETY: the caller's contract; the texture owns the index, and the lock is held.
             unsafe { self.write(device, index, &elements) };
@@ -583,8 +644,8 @@ impl Arrays {
     /// the storage one's with `views[1]`, a null descriptor where a view is null. Where it
     /// displaced, it writes the index's texture elements null too (the sampled, the storage, the
     /// second and set 2's), which a texture there may have held. The
-    /// descriptor-slot gauge rises where no object held the index. Its owner word, which
-    /// [`Arrays::vacate_texels`] takes.
+    /// descriptor-slot gauge rises where no object held the index. The index's entry of the swizzle
+    /// table is `swizzle` from here. Its owner word, which [`Arrays::vacate_texels`] takes.
     ///
     /// Err: [`Refusal::IndicesNotGranted`].
     ///
@@ -597,8 +658,8 @@ impl Arrays {
         &self,
         device: &ash::Device,
         counters: &Counters,
-        index: u32,
-        views: [vk::BufferView; 2],
+        (index, views): (u32, [vk::BufferView; 2]),
+        swizzle: TexelSwizzle,
     ) -> Result<Owner, Error> {
         let mut grants = lock(&self.grants);
         let Placed { owner, displaced } = grants.place(IndexClass::Texture, index)?;
@@ -610,15 +671,18 @@ impl Arrays {
             let null = vk::ImageView::null();
             elements = Elements::texture(None, Some(null), Some(NULL_SAMPLED));
             elements.plane = self.plane_set().map(|set| (set, NULL_SAMPLED));
+            (self.tables).write(IndexTable::HandleLevels, index, 0);
         }
         elements.texels = Some(views);
+        (self.tables).write(IndexTable::TexelSwizzles, index, swizzle.0);
         // SAFETY: the caller's contract; the texture buffer owns the index, and the lock is held.
         unsafe { self.write(device, index, &elements) };
         Ok(owner)
     }
 
     /// The texture buffer of `owner` goes from `index`: where it still owns the index, the index
-    /// is free and its texel-buffer elements are null again, and the descriptor-slot gauge falls.
+    /// is free, its texel-buffer elements are null again and its entry of the swizzle table is each
+    /// channel's own, and the descriptor-slot gauge falls.
     /// A displaced texture buffer's going touches nothing.
     ///
     /// # Safety
@@ -632,6 +696,7 @@ impl Arrays {
     ) {
         let mut grants = lock(&self.grants);
         if grants.vacate(IndexClass::Texture, index, owner) {
+            (self.tables).write(IndexTable::TexelSwizzles, index, 0);
             let elements = Elements {
                 texels: Some([vk::BufferView::null(); 2]),
                 ..Elements::default()
@@ -699,6 +764,7 @@ impl Arrays {
             let mut elements = Elements::texture(None, Some(null), second.then_some(NULL_SAMPLED));
             elements.plane = self.plane_set().map(|set| (set, NULL_SAMPLED));
             elements.texels = texels.then_some([vk::BufferView::null(); 2]);
+            (self.tables).write(IndexTable::HandleLevels, index, 0);
             // SAFETY: the caller's contract; the lock is held, so no object is placed there
             // before its elements are null.
             unsafe { self.write(device, index, &elements) };
@@ -1033,26 +1099,28 @@ impl Arrays {
         grants.variants.push(index);
     }
 
-    /// Places a texture's levels at a run of the storage-texture array's level elements no texture
-    /// holds ([`LEVEL_RUN`] elements past [`TEXTURES`]) and writes `views`, each a single-level
-    /// storage view of its level, at the run's elements in order; the run's other elements stay
-    /// null. The level-elements gauge rises. The run's first element, which no grant reaches.
+    /// Places the `levels` levels of a texture at a run of the storage-texture array's level
+    /// elements no texture holds ([`LevelRuns`]) and writes `views`, each a single-level storage
+    /// view of its level, at the run's elements in order; the run's other elements stay null. The
+    /// level-elements gauge rises. The run's first element, which no grant reaches.
     ///
-    /// Err: [`Limit::LevelElements`] where every run is held.
+    /// Err: [`Limit::LevelElements`] where no free run holds as many levels.
     ///
     /// # Safety
     ///
-    /// `views` are fewer than [`LEVEL_RUN`], each live and of the device, of an image in the general
-    /// layout whenever work uses it, until the run is vacated ([`Arrays::vacate_levels`]).
+    /// `levels` is 1 to 15, and `views` are as many or none, each live and of the device, of an
+    /// image in the general layout whenever work uses it, until the run is vacated
+    /// ([`Arrays::vacate_levels`]).
     pub(crate) unsafe fn place_levels(
         &self,
         device: &ash::Device,
         counters: &Counters,
+        levels: u32,
         views: &[vk::ImageView],
     ) -> Result<u32, Error> {
         let mut grants = lock(&self.grants);
-        let first = (grants.runs.pop()).ok_or(Error::Limit(Limit::LevelElements {
-            max: LEVEL_ELEMENTS / LEVEL_RUN,
+        let first = (grants.runs.take(levels)).ok_or(Error::Limit(Limit::LevelElements {
+            max: LEVEL_ELEMENTS,
         }))?;
         counters.rise(Gauge::LevelElements);
         // SAFETY: the caller's contract; no texture held the run, so no work uses it, and the
@@ -1082,25 +1150,39 @@ impl Arrays {
         }
     }
 
-    /// The texture of the run at `first` goes: each of the run's elements is null again, the run
-    /// is free, and the level-elements gauge falls.
+    /// Names the run of level elements of the texture of `owner` at `index` in the textures' level
+    /// table, as `entry`, where the texture still owns the index. The entry goes as the texture
+    /// vacates the index, or as another object displaces it there.
+    ///
+    /// The run stays the texture's until then, and no pending work reads the entry but by a level
+    /// of a texture no program declared: the texture takes its entry at the first launch that may
+    /// read it.
+    pub(crate) fn name_levels(&self, (index, owner): (u32, Owner), entry: HandleLevels) {
+        let grants = lock(&self.grants);
+        if grants.owns(IndexClass::Texture, index, owner) {
+            (self.tables).write(IndexTable::HandleLevels, index, entry.0);
+        }
+    }
+
+    /// The texture of `levels` levels whose run is at `first` goes: each of its elements is null
+    /// again, the run is free, and the level-elements gauge falls.
     ///
     /// # Safety
     ///
-    /// `first` is the first element of a run a texture held, and no work in flight reads its
-    /// elements.
+    /// `first` is the first element of the run a texture of `levels` levels held, and no work in
+    /// flight reads its elements.
     pub(crate) unsafe fn vacate_levels(
         &self,
         device: &ash::Device,
         counters: &Counters,
-        first: u32,
+        (first, levels): (u32, u32),
     ) {
         let mut grants = lock(&self.grants);
-        let null = [vk::ImageView::null(); LEVEL_RUN as usize];
+        let null = vec![vk::ImageView::null(); levels as usize];
         // SAFETY: the caller's contract; the lock is held, so no texture is placed at the run
         // before its elements are null.
         unsafe { self.write_storage(device, first, &null) };
-        grants.runs.push(first);
+        grants.runs.give(first, levels);
         counters.fall(Gauge::LevelElements);
     }
 
@@ -1475,6 +1557,7 @@ impl Made {
             compare,
             fetch_elements,
             grants: Mutex::new(grants),
+            tables: IndexTables::default(),
             samplers: Mutex::new(
                 vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
             ),

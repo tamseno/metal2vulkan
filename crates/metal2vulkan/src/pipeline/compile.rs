@@ -169,6 +169,9 @@ pub struct FragmentPass<'a> {
     /// a render descriptor, set by the compile layer from the vertex function it compiled; past
     /// the object and mesh functions' windows for a mesh pipeline's.
     pub(crate) push_base: u32,
+    /// A mesh render pipeline made for indirect command buffers
+    /// (`LoweringInputs::mesh_records`).
+    pub(crate) mesh_records: bool,
 }
 
 impl<'a> From<&'a RenderPipelineDescriptor> for FragmentPass<'a> {
@@ -188,6 +191,7 @@ impl<'a> From<&'a RenderPipelineDescriptor> for FragmentPass<'a> {
                 .flatten(),
             depth_compare_clamp_mask: d.private.fragment_depth_compare_clamp_mask,
             push_base: 0,
+            mesh_records: false,
         }
     }
 }
@@ -206,6 +210,7 @@ impl<'a> From<&'a MeshPipelineDescriptor> for FragmentPass<'a> {
             alpha_test: None,
             depth_compare_clamp_mask: 0,
             push_base: crate::lower::push::MESH_END,
+            mesh_records: d.support_indirect_command_buffers,
         }
     }
 }
@@ -2618,6 +2623,7 @@ pub(crate) fn fragment_inputs(
     let mut out = v.lowering_inputs(crate::pipeline::sym::Stage::Fragment);
     out.multisampled = d.raster_sample_count > 1 && d.rasterization_enabled;
     out.max_call_stack_depth = call_stack_input(d.max_call_stack_depth);
+    out.mesh_records = d.mesh_records;
     // Where the function writes color 0's alpha as one, it goes by the attachments that gives.
     let opaque = (d.alpha_to_one)
         .then(|| {
@@ -3662,6 +3668,7 @@ fn stage_interface(
         private_bytes: plan.private_bytes,
         handle_float_images: plan.families.access.heap_extended,
         handle_float_writes: plan.families.texture.handle_float_writes,
+        handle_texel_reads: plan.families.texture.handle_texel_reads,
     }
 }
 

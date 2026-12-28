@@ -1,19 +1,24 @@
 //! Render passes and draws that one Vulkan pass or pipeline does not hold as Metal states them.
 //!
 //! Vulkan's rendering draws a viewport's depth range within `[0, 1]`, forbids an interpolation at a
-//! sample under custom sample locations, and orders no read of an attachment's texel against its
-//! draws but in the layouts and shapes it names. Metal states none of these limits. Each case asks
-//! one of them and reads what is left.
+//! sample by its number under custom sample locations, and orders no read of an attachment's texel
+//! against its draws but in the layouts and shapes it names. Metal states none of these limits.
+//! Each case asks one of them and reads what is left.
 //!
 //! - `depth-at-custom-positions`: tested where the pass places its samples, in one pass and loaded
 //!   by a second.
+//! - `depth-resolved-at-custom-positions`: the depths of such a pass resolved by each filter, where a
+//!   box covers the first sample alone of a column of pixels, at the pass's positions and not at the
+//!   device's own.
 //! - `depth-ranges-past-the-viewport`: under the clamp mode, and two ranges or two directions of
 //!   viewports that a vertex function chooses from.
 //! - `color-fetched-from-a-level-slice-or-plane`: `[[color(0)]]` of an attachment past its
 //!   texture's first level, slice or plane.
 //! - `color-fetched-from-a-cubes-face`: the same of a cube's first and last face, and of a face of its
 //!   second level.
-//! - `interpolated-at-samples-of-custom-positions`.
+//! - `interpolated-at-samples-of-custom-positions`: at the first two samples, a quarter and three
+//!   quarters across the pixel, and past its last sixteenth and between two sixteenths; and at the
+//!   first two behind a mesh function.
 //! - `eight-colors-one-of-two-planes`: a pass of Metal's eight colours, the first of them of the
 //!   two-plane extended-range format, whose alpha lies in a plane of its own.
 //! - `attachments-read-beside-their-draws`: a draw that reads, through a texture, texels of its own
@@ -51,7 +56,7 @@ use crate::render::{
 use crate::scene::{draw, Bench, Scene};
 use crate::texture::{Over, TextureRequest};
 use crate::transcript::{Element, Value};
-use crate::values::{LoadAction, SamplePosition, StoreAction};
+use crate::values::{LoadAction, MultisampleDepthResolveFilter, SamplePosition, StoreAction};
 use metal2vulkan::metal::format::{YCbCrMatrix, YCbCrRange};
 use metal2vulkan::metal::{
     CompareFunction, DepthClipMode, PixelFormat, PrimitiveTopologyClass, PrimitiveType,
@@ -62,12 +67,14 @@ use metal2vulkan::metal::{
 pub fn all() -> Vec<Scene> {
     vec![
         Scene::new("depth-at-custom-positions", depth_at_positions),
+        Scene::new("depth-resolved-at-custom-positions", depth_resolved),
         Scene::new("depth-ranges-past-the-viewport", ranges),
         Scene::new("color-fetched-from-a-level-slice-or-plane", fetched)
             .announcing(&[Degradation::UnorderedFetchWithinDraw]),
         Scene::new("color-fetched-from-a-cubes-face", fetched_face)
             .announcing(&[Degradation::UnorderedFetchWithinDraw]),
-        Scene::new("interpolated-at-samples-of-custom-positions", at_samples),
+        Scene::new("interpolated-at-samples-of-custom-positions", at_samples)
+            .announcing(&[Degradation::DeviceInterpolation]),
         Scene::new("eight-colors-one-of-two-planes", eight_colors),
         Scene::new("attachments-read-beside-their-draws", read_beside),
         Scene::new("target-read-through-a-texture-buffer", read_as_rows),
@@ -199,6 +206,39 @@ fn depth_at_positions(b: &mut Bench<'_>) {
             };
             b.render(&work)?;
             b.shows_texels("covered", into, SIZE, Element::F16, 4)
+        });
+    }
+}
+
+fn depth_resolved(b: &mut Bench<'_>) {
+    // A box whose right edge lies a quarter across pixel 5: past its first sample at the pass's
+    // positions, and left of the first of the device's own.
+    const EDGE: f32 = 5.25 / 8.0 - 1.0;
+    for (name, filter) in [
+        ("sample-0", MultisampleDepthResolveFilter::Sample0),
+        ("least", MultisampleDepthResolveFilter::Min),
+        ("greatest", MultisampleDepthResolveFilter::Max),
+    ] {
+        b.row(name, |b| {
+            let samples = b.target(&TargetSpec::plain(COLOR, SIZE).multisampled(4))?;
+            let depths = b.target(&TargetSpec::plain(DEPTH, SIZE).multisampled(4))?;
+            let into = b.target(&TargetSpec::read(COLOR, SIZE))?;
+            let deep = b.target(&TargetSpec::read(DEPTH, SIZE))?;
+            let writes = depth_state(b, CompareFunction::Always, true)?;
+            let mut steps = vec![
+                RenderStep::Pipeline(plain(b, Some(DEPTH), 4)?),
+                RenderStep::DepthStencilState(writes),
+            ];
+            steps.extend(boxed(b, [-1.0, -1.0, EDGE, 1.0], 0.25, RED)?);
+            let color = PassColor::cleared(samples, NOTHING).resolving(into);
+            b.render(&[whole(
+                RenderPass::clearing(vec![color])
+                    .with_depth(PassDepth::cleared(depths, 1.0).resolving(deep, filter))
+                    .at(apart())
+                    .drawing(steps),
+            )])?;
+            b.shows_texels("covered", into, SIZE, Element::F16, 4)?;
+            b.shows_texels("depth", deep, SIZE, Element::F32, 1)
         });
     }
 }
@@ -375,18 +415,51 @@ fn fetched_row(b: &mut Bench<'_>, row: &FetchedRow) {
 }
 
 fn at_samples(b: &mut Bench<'_>) {
-    // The first two samples lie a quarter and three quarters across their pixel, or the other way.
-    for (name, first, second) in [("near-first", 0.25, 0.75), ("far-first", 0.75, 0.25)] {
+    // The first two samples lie a quarter and three quarters across their pixel, or the other way,
+    // and the first of the two behind a mesh function.
+    for (name, first, second, meshed) in [
+        ("near-first", 0.25, 0.75, false),
+        ("far-first", 0.75, 0.25, false),
+        ("a-mesh", 0.25, 0.75, true),
+    ] {
         b.row(name, |b| {
             let samples = b.target(&TargetSpec::plain(COLOR, SIZE).multisampled(4))?;
             let into = b.target(&TargetSpec::read(COLOR, SIZE))?;
-            let colors = [Some(ColorState::new(COLOR))];
-            let spec = RenderPipelineSpec::new("at_box", "at_samples", &colors).multisampled(4);
-            let steps = vec![
-                RenderStep::Pipeline(b.pipeline(FIXTURE, &spec)?),
-                RenderStep::vertex_buffer(place(b, WHOLE, [0.5; 2])?, 0),
-                draw(STRIP, 4),
-            ];
+            let place = place(b, WHOLE, [0.5; 2])?;
+            let steps = if meshed {
+                let of = StageFunction::named;
+                let colors = [ColorState::new(COLOR)];
+                let spec = MeshPipelineSpec::new(of("at_mesh"), of("at_samples"), &colors)
+                    .over(4, None, None);
+                // The colour the mesh function reads, which the fragment function takes no part of.
+                let read = b.target(&TargetSpec::read(COLOR, SIZE))?;
+                let cleared = PassColor::cleared(read, NOTHING);
+                b.render(&[whole(RenderPass::clearing(vec![cleared]))])?;
+                vec![
+                    RenderStep::Pipeline(b.mesh_pipeline_of(FIXTURE, &spec)?),
+                    RenderStep::MeshTexture {
+                        texture: read,
+                        index: 0,
+                    },
+                    RenderStep::MeshBuffer {
+                        buffer: place,
+                        offset: 0,
+                        index: 0,
+                    },
+                    RenderStep::DrawMeshThreadgroups {
+                        groups: [1; 3],
+                        mesh: [4, 1, 1],
+                    },
+                ]
+            } else {
+                let colors = [Some(ColorState::new(COLOR))];
+                let spec = RenderPipelineSpec::new("at_box", "at_samples", &colors).multisampled(4);
+                vec![
+                    RenderStep::Pipeline(b.pipeline(FIXTURE, &spec)?),
+                    RenderStep::vertex_buffer(place, 0),
+                    draw(STRIP, 4),
+                ]
+            };
             let positions = [first, second, 0.25, 0.75].map(|x| SamplePosition { x, y: 0.5 });
             let color = PassColor::cleared(samples, NOTHING).resolving(into);
             b.render(&[whole(

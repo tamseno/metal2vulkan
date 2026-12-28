@@ -440,6 +440,8 @@ pub(crate) struct Building {
     /// dynamic strides undefined (Vulkan's dynamic state). Vulkan keeps a binding across
     /// renderings and pipeline binds of one command buffer.
     vertex: Vec<(u32, vk::Buffer, u64, Option<u64>)>,
+    /// A binding of `vertex` may hold a stride.
+    strided: bool,
     /// How often `vertex` changed: while it stands, the bindings an encoder's last draw bound are
     /// the ones held ([`LastDraw::vertex`]).
     vertex_changes: u64,
@@ -578,17 +580,21 @@ impl Pushed {
             self.write_prefix(push);
             return Some(0..push.len());
         }
-        // The sixteens that are alike at each end: most draws that fill their push bytes again
-        // change few words of them, or none.
-        let alike = |at: usize| self.bytes[at..].first_chunk::<16>() == push[at..].first_chunk();
-        let (mut first, mut end) = (0, push.len());
-        while end - first >= 16 && alike(first) {
-            first += 16;
-        }
-        while end - first >= 16 && alike(end - 16) {
-            end -= 16;
-        }
-        self.draw_range_in(push, first..end)
+        // The sixteens that are alike at each end, and what follows the last whole one: most draws
+        // that fill their push bytes again change few words of them, or none.
+        let (held, held_rest) = self.bytes[..push.len()].as_chunks::<16>();
+        let (new, new_rest) = push.as_chunks::<16>();
+        let mut sixteens = held.iter().zip(new);
+        let first = sixteens.position(|(held, new)| held != new);
+        let first = first.unwrap_or(new.len());
+        // Of the ones after the first that differs.
+        let last = sixteens.rposition(|(held, new)| held != new);
+        let end = match (held_rest == new_rest, last) {
+            (false, _) => push.len(),
+            (true, Some(last)) => (first + last + 2) * 16,
+            (true, None) => (first + 1).min(new.len()) * 16,
+        };
+        self.draw_range_in(push, first * 16..end)
     }
 
     /// [`draw_range`](Self::draw_range) of a `push` as long as the last one that differs from the
@@ -1121,6 +1127,7 @@ impl CommandBuffer {
                         pushed: Pushed::default(),
                         host_written: false,
                         vertex: Vec::new(),
+                        strided: false,
                         vertex_changes: 0,
                         last_draw: LastDraw::default(),
                         index: None,
@@ -1438,11 +1445,11 @@ impl CommandBuffer {
     /// `vkQueueSubmit2`. In the handler the command buffer's status is
     /// [`CommandBufferStatus::Scheduled`] and its kernel times are set, and it runs before the
     /// command buffer's completed handlers. It holds no submission back, so the command buffer's
-    /// work may already run on the GPU, as on Metal. A queue's handlers, of every kind, run one at a
+    /// work may already run on the GPU, as on Metal. A queue's scheduled and completed handlers run one at a
     /// time, in the order their command buffers are scheduled and complete, and one that does not
     /// return holds back its own queue's alone.
     ///
-    /// A handler, of any kind, may make every call a program makes elsewhere, a commit and an
+    /// It may make every call a program makes elsewhere, as a completed one may, a commit and an
     /// upload among them, as on Metal. It may wait for what another queue does. What it cannot wait
     /// for is what its own queue does only once it returned, a completion of its queue's or a later
     /// handler: Metal's wait never returns, the runtime's own is [`Refusal::WaitOnOwnThread`], and
@@ -1466,19 +1473,28 @@ impl CommandBuffer {
         Ok(())
     }
 
-    /// Runs after the last segment has passed `vkQueueSubmit2`.
+    /// Runs on the submit thread, as soon as the last segment has passed `vkQueueSubmit2`.
     /// A consumer can then commit a read on another queue, in the handler or elsewhere. All queues
     /// submit to the device's one Vulkan queue and each segment ends with a global barrier.
     /// A scheduled buffer can still be held for room. This hook has no Metal counterpart.
     ///
-    /// Handlers run in registration order, after the scheduled handlers and before completion
-    /// handlers, with no runtime lock held. A buffer with no GPU work runs them at scheduling.
+    /// Handlers run in registration order, before the command buffer's completed handlers, with no
+    /// runtime lock held, and behind no other handler: one of the queue's that stays holds back none
+    /// of them. So the command buffer's own scheduled handlers may run before them, beside them or
+    /// after them, and its status may still read [`CommandBufferStatus::Committed`]. A buffer with
+    /// no GPU work runs them as the submit thread reaches it, or as the group its queue holds goes.
     /// A buffer that ends before submission, including one abandoned partway through, drops
     /// them uncalled before the completed handlers run. Submission does not imply completion
     /// or success.
     ///
-    /// What a handler may wait for is as for
-    /// [`add_scheduled_handler`](Self::add_scheduled_handler).
+    /// Nothing of any queue of the device is submitted before the handler returns, so it does
+    /// little: it signals, it wakes a thread, it commits. It may commit to any queue. It waits for
+    /// nothing: a call of the device's that would wait, here for another queue's work too, is
+    /// [`Refusal::WaitOnOwnThread`], and one that has nothing to wait for answers as elsewhere. An
+    /// upload, or a commit that takes one, waits only where the uploads not yet submitted are full.
+    /// A wait outside the runtime for what a submission brings never returns.
+    /// [`Device::quiesce`](crate::Device::quiesce) answers false in it, and a device whose last
+    /// handle drops in it ends once the handler returns.
     ///
     /// Err: [`Refusal::Committed`].
     pub fn add_submitted_handler(
@@ -1492,7 +1508,7 @@ impl CommandBuffer {
 
     /// `addCompletedHandler:`: runs once the command buffer has
     /// completed or ended, after its scheduled and any submitted handlers, one at a time with every
-    /// handler of its queue, in the queue's order. A wait of the runtime's in one for what has not
+    /// scheduled and completed handler of its queue, in the queue's order. A wait of the runtime's in one for what has not
     /// yet completed is [`Refusal::WaitOnOwnThread`], whichever queue's it is, and one already met
     /// answers at once. The runtime cannot see a lock or a semaphore of the program's own: a handler
     /// that waits there for a later handler of its own queue, or for the completion of a command
@@ -1795,6 +1811,7 @@ impl CommandBuffer {
         // it keeps (`crate::reaching`).
         core.pool
             .committed(seq, gpu.unbound, state.times.kernel_start);
+        core.submit_calls.committed(gpu.recorder.is_some());
         let pending = Pending {
             seq,
             next: 0,
@@ -1859,11 +1876,12 @@ impl CommandBuffer {
     /// scheduled handlers, before this returns. It sends nothing: a command buffer held in a group
     /// or for room is scheduled already, and one that presents a drawable
     /// ([`present_drawable`](Self::present_drawable)) is scheduled once its submission has passed
-    /// `vkQueueSubmit2`. In a handler of another queue, or a listener, it waits as elsewhere.
+    /// `vkQueueSubmit2`. In a scheduled or a completed handler of another queue, or a listener, it
+    /// waits as elsewhere.
     ///
     /// Err: [`Refusal::WaitOnOwnThread`] in a handler of its own queue where its scheduled handlers
     /// have not run, its own among them: they run once that handler returned, and Metal's call
-    /// never returns.
+    /// never returns; and there in any submitted handler of the device's.
     pub fn wait_until_scheduled(&self) -> Result<(), Error> {
         let ran = |state: &CbState| {
             let status = state.status;
@@ -1876,7 +1894,7 @@ impl CommandBuffer {
         if ran(&self.state()) {
             return Ok(());
         }
-        if complete::inside_one_of(&self.inner.queue) {
+        if complete::inside_one_of(&self.inner.queue) || self.on_submit_thread() {
             return Err(Error::Refused(Refusal::WaitOnOwnThread));
         }
         complete::waits_inside();
@@ -1898,7 +1916,8 @@ impl CommandBuffer {
     /// [`CommandQueue::send_now`](crate::CommandQueue::send_now) sends it. In a handler of its own
     /// queue: at once for one completed or ended, its own handler's command buffer among them,
     /// where Metal's call never returns (Metal's wait is for the command buffer's completion
-    /// handlers too, the one it is called from among them). Elsewhere, a handler of another queue
+    /// handlers too, the one it is called from among them); so in a submitted handler of any queue
+    /// of the device's. Elsewhere, a scheduled or a completed handler of another queue
     /// and a listener included, it waits for the command buffer's completed handlers to return, as
     /// Metal's does: on an Apple M3 Max (macOS 27.0.1), a thread that held a lock across the commit
     /// and `waitUntilCompleted`, with the command buffer's completed handler taking that lock, did
@@ -1906,10 +1925,10 @@ impl CommandBuffer {
     /// ms. A handler of its queue that runs before them and waits for a lock this call's thread
     /// holds never lets the call return.
     ///
-    /// Err: [`Refusal::WaitOnOwnThread`] in a handler of its own queue for one not yet completed or
-    /// ended, which it is once that handler returned.
+    /// Err: [`Refusal::WaitOnOwnThread`] in a handler of its own queue, or a submitted handler of
+    /// the device's, for one not yet completed or ended, which it is once that handler returned.
     pub fn wait_until_completed(&self) -> Result<(), Error> {
-        if complete::inside_one_of(&self.inner.queue) {
+        if complete::inside_one_of(&self.inner.queue) || self.on_submit_thread() {
             return match self.status() {
                 CommandBufferStatus::Completed | CommandBufferStatus::Error => Ok(()),
                 _ => Err(Error::Refused(Refusal::WaitOnOwnThread)),
@@ -1931,6 +1950,11 @@ impl CommandBuffer {
             state.completion_waiters -= 1;
         }
         Ok(())
+    }
+
+    /// Whether this thread is its device's submit thread, in a submitted handler.
+    fn on_submit_thread(&self) -> bool {
+        (self.inner.queue.core()).is_some_and(|core| crate::device::on_submit_thread(&core))
     }
 
     /// Before a host wait for it: where the command buffer is committed and not yet submitted,
@@ -2531,7 +2555,11 @@ impl Building {
         }
         let recorder = match self.gpu.recorder.take() {
             Some(recorder) => recorder,
-            None => core.recorders.take(core)?,
+            None => {
+                let recorder = core.recorders.take(core)?;
+                core.submit_calls.records();
+                recorder
+            }
         };
         self.gpu.recorder.insert(recorder).next(core)
     }
@@ -2600,6 +2628,7 @@ impl Building {
         self.planes = [false; 2];
         self.pushes_lost();
         self.vertex.clear();
+        self.strided = false;
         self.vertex_changes += 1;
         self.index = None;
         self.restarting = None;
@@ -3613,6 +3642,20 @@ impl Building {
         self.host_written = true;
     }
 
+    /// For the device tests: whether [`wrote_host`](Self::wrote_host) was called since the last
+    /// barrier that reaches the host.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn wrote_host_for_test(&self) -> bool {
+        self.host_written
+    }
+
+    /// For the device tests: whether a command recorded so far counts block `id` as written
+    /// ([`CommandBuffer::wrote_block`]).
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn wrote_block_for_test(&self, id: BlockId) -> bool {
+        self.gpu.kept.wrote_blocks.contains(id.0)
+    }
+
     /// What it holds of Shared memory, where the device's Shared type is not host-coherent: a
     /// range its commands may write, named there, is settled before the host sees its progress,
     /// widened to the atom it holds (`crate::coherence`). `None` where the type is host-coherent,
@@ -3893,8 +3936,13 @@ impl Building {
         self.gpu.dynamic.forget();
     }
 
-    /// Every vertex binding the command buffer holds, as bound with no dynamic stride.
+    /// Every vertex binding the command buffer holds, as bound with no dynamic stride: nothing
+    /// changes where none has one, as in a program whose vertex descriptors hold their strides.
     fn forget_strides(&mut self) {
+        if !self.strided {
+            return;
+        }
+        self.strided = false;
         for (.., stride) in &mut self.vertex {
             *stride = None;
         }
@@ -3926,6 +3974,7 @@ impl Building {
                 true
             }
         };
+        self.strided |= stride.is_some();
         self.vertex_changes += u64::from(needed);
         needed
     }
@@ -4048,6 +4097,13 @@ impl Building {
     /// Counts `n` more of `metric`, added to the device's counters once the command buffer commits.
     pub(crate) fn count_by(&mut self, metric: Metric, n: u64) {
         self.tally.count_by(metric, n);
+    }
+
+    /// For the device tests: how many of `metric` its commands so far counted.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn counted_for_test(&self, metric: Metric) -> u64 {
+        let counts = self.tally.counts();
+        (counts.iter().find(|(at, _)| *at == metric as usize)).map_or(0, |(_, count)| *count)
     }
 
     /// An encoder of `before`'s command buffer goes on in this one
@@ -4631,6 +4687,23 @@ impl Building {
         self.last().overs.before(reached, outside)
     }
 
+    /// Whether a command that reaches `reached`, and memory outside its resources as `outside`
+    /// says, owes none of the copies [`overs_owed`](Self::overs_owed) answers ([`Overs::stands`]).
+    pub(crate) fn overs_stand<'a>(
+        &self,
+        reached: impl Iterator<Item = (Reached<'a>, Access)>,
+        outside: Outside,
+    ) -> bool {
+        (self.gpu.segments.last()).is_some_and(|segment| segment.overs.stands(reached, outside))
+    }
+
+    /// While it is the same, a command that owed no copy of textures over buffers owes none: the
+    /// current segment, and what its commands did to them ([`Overs::changes`]).
+    pub(crate) fn overs_turn(&self) -> Option<(usize, u64)> {
+        let segments = &self.gpu.segments;
+        (segments.last()).map(|segment| (segments.len(), segment.overs.changes()))
+    }
+
     /// Whether a texture over a buffer in an image of its own that the current segment used has
     /// its image ahead of its buffer ([`Overs::ahead`]): while none has, a command's reads of
     /// buffers owe no copy.
@@ -5090,11 +5163,11 @@ impl CbInner {
 }
 
 thread_local! {
-    /// Whether this thread runs scheduled or submitted handlers ([`run_submit_handlers`]).
+    /// Whether this thread runs scheduled handlers ([`run_scheduled`]).
     static IN_SCHEDULED_HANDLER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether this thread is inside a scheduled or submitted handler.
+/// Whether this thread is inside a scheduled handler.
 pub(crate) fn in_scheduled_handler() -> bool {
     IN_SCHEDULED_HANDLER.get()
 }
@@ -5105,7 +5178,9 @@ pub(crate) fn in_scheduled_handler() -> bool {
 /// behind that ([`Returned::release`]).
 pub(crate) fn run_scheduled(inner: Arc<CbInner>, handlers: Vec<Handler>) -> Returned {
     lock(&inner.state).status = CommandBufferStatus::Scheduled;
-    run_submit_handlers(Arc::clone(&inner), handlers);
+    let before = IN_SCHEDULED_HANDLER.replace(true);
+    run_handlers(Arc::clone(&inner), handlers);
+    IN_SCHEDULED_HANDLER.set(before);
     Returned::Scheduled(inner)
 }
 
@@ -5141,17 +5216,13 @@ impl Returned {
     }
 }
 
-/// Runs scheduled or submitted handlers, as [`run_scheduled`].
-pub(crate) fn run_submit_handlers(
-    inner: Arc<CbInner>,
-    handlers: impl IntoIterator<Item = Handler>,
-) {
-    let before = IN_SCHEDULED_HANDLER.replace(true);
+/// Runs `handlers` of a command buffer, in their order: its scheduled ones ([`run_scheduled`]), or
+/// its submitted ones, on the submit thread, once its last segment has passed `vkQueueSubmit2`.
+pub(crate) fn run_handlers(inner: Arc<CbInner>, handlers: impl IntoIterator<Item = Handler>) {
     let handle = CommandBuffer { inner };
     for handler in handlers {
         run_handler(|| handler(&handle));
     }
-    IN_SCHEDULED_HANDLER.set(before);
 }
 
 /// Runs a handler or a listener of the consumer's. A panic of it ends here, its message written by
@@ -5368,6 +5439,9 @@ impl Drop for CbInner {
             }
             let core = device.core();
             core.counters.add(&mut tally);
+            if gpu.recorder.is_some() && core.submit_calls.dropped() {
+                core.pool.nudge();
+            }
             gpu.clear().give_back(core);
             if let Some(pair) = stamps {
                 core.stamps.give_back(pair);

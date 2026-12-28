@@ -54,6 +54,7 @@ use crate::error::{
 };
 use crate::memory::abi_index::AbiIndex;
 use crate::memory::alloca::{self, Strides};
+use crate::memory::handles::HANDLE_BYTES;
 use crate::memory::union_find::UnionFind;
 
 mod cells;
@@ -1040,6 +1041,165 @@ pub(crate) fn low_zeros(e: &Entry, v: Value, depth: u32, cap: u8) -> u8 {
     }
 }
 
+/// The base-2 logarithm of the largest stride [`index_stride`] reads from an index's low bits.
+const STRIDE_LOG_CAP: u8 = 16;
+
+/// The most values [`few`] lists.
+const FEW: usize = 8;
+
+/// Every value integer `v` may have, zero-extended from its type, where its definition, read up to
+/// `depth` instructions deep, leaves at most [`FEW`]: a constant's own, an `i1`'s two, the bits an
+/// `and` with a constant may keep, a `select`'s or `phi`'s sides', and what a sum, product, `or`,
+/// shift left by a constant or an extension makes of those. `None` for any other.
+fn few(e: &Entry, v: Value, depth: u32) -> Option<Vec<u64>> {
+    use crate::air::ir::BinOp as IntOp;
+    if let Some(k) = e.module.int(v) {
+        return Some(vec![k]);
+    }
+    let bits = |v: Value| {
+        let ty = e.module.value_ty(e.func, v)?;
+        e.module.types().int_bits(ty).map(u32::from)
+    };
+    let width = bits(v).filter(|w| (1..=64).contains(w))?;
+    let all = u64::MAX >> (64 - width);
+    if width == 1 {
+        return Some(vec![0, 1]);
+    }
+    let Value::Inst(id) = v else { return None };
+    let depth = depth.checked_sub(1)?;
+    let body = e.module.func(e.func).and_then(|f| f.body.as_ref())?;
+    let mut found: Vec<u64> = match &body.insts.get(id)?.kind {
+        InstKind::BinOp { op, a, b, .. } => {
+            let (x, k) = match (e.module.int(*a), e.module.int(*b)) {
+                (_, Some(k)) => (*a, k),
+                (Some(k), _) if matches!(op, IntOp::Add | IntOp::Mul | IntOp::And | IntOp::Or) => {
+                    (*b, k)
+                }
+                _ => return None,
+            };
+            let each = |f: &dyn Fn(u64) -> u64| {
+                let of = few(e, x, depth)?;
+                Some(of.into_iter().map(f).collect())
+            };
+            match op {
+                IntOp::Add => each(&|x| x.wrapping_add(k))?,
+                IntOp::Mul => each(&|x| x.wrapping_mul(k))?,
+                IntOp::Or => each(&|x| x | k)?,
+                IntOp::Shl if k < u64::from(width) => each(&|x| x << k)?,
+                // The subsets of the mask's bits.
+                IntOp::And if 1 << k.count_ones().min(63) <= FEW as u64 => {
+                    let mut at = k;
+                    let mut found = vec![k];
+                    while at != 0 {
+                        at = (at - 1) & k;
+                        found.push(at);
+                    }
+                    found
+                }
+                _ => return None,
+            }
+        }
+        InstKind::Select { t, f, .. } => {
+            let mut found = few(e, *t, depth)?;
+            found.extend(few(e, *f, depth)?);
+            found
+        }
+        InstKind::Phi { incoming, .. } if incoming.len() <= FEW => {
+            let ways = incoming.iter().map(|(v, _)| few(e, *v, depth));
+            ways.collect::<Option<Vec<_>>>()?.concat()
+        }
+        InstKind::Cast {
+            op: CastOp::ZExt,
+            v,
+        } => few(e, *v, depth)?,
+        InstKind::Cast {
+            op: CastOp::SExt,
+            v,
+        } => {
+            let up = 64 - bits(*v)?;
+            let of = few(e, *v, depth)?;
+            of.into_iter()
+                .map(|x| (((x << up) as i64) >> up) as u64)
+                .collect()
+        }
+        _ => return None,
+    };
+    found.iter_mut().for_each(|x| *x &= all);
+    found.sort_unstable();
+    found.dedup();
+    (found.len() <= FEW).then_some(found)
+}
+
+/// Each value run-time index `v` may have, where its definition leaves few.
+pub(crate) fn index_values(e: &Entry, v: Value) -> Option<Vec<i64>> {
+    let found = few(e, v, 2 * KNOWN_TWOS_DEPTH)?;
+    let bits = e.module.types().int_bits(e.module.value_ty(e.func, v)?)?;
+    let up = 64 - u32::from(bits).clamp(1, 64);
+    let signed = |x: u64| ((x << up) as i64) >> up;
+    Some(found.into_iter().map(signed).collect())
+}
+
+/// Run-time index `v` as a constant and the stride of the multiples past it. The compiler scales the
+/// index of `array[k + 1]` so, and steps over bytes.
+pub(crate) fn index_stride(e: &Entry, v: Value) -> (i64, u64) {
+    use crate::air::ir::{BinOp as IntOp, IntFlags};
+    let depth = 2 * KNOWN_TWOS_DEPTH;
+    let body = e.module.func(e.func).and_then(|f| f.body.as_ref());
+    let def = |v: Value| match v {
+        Value::Inst(id) => body.and_then(|b| b.insts.get(id)).map(|i| &i.kind),
+        _ => None,
+    };
+    // The extension `v` is, and the flag that lets its operand's sum be taken apart.
+    let (mut at, exact) = match def(v) {
+        Some(InstKind::Cast {
+            op: CastOp::ZExt,
+            v,
+        }) => (*v, IntFlags::NUW),
+        Some(InstKind::Cast {
+            op: CastOp::SExt,
+            v,
+        }) => (*v, IntFlags::NSW),
+        _ => (v, IntFlags::NONE),
+    };
+    let konst = |v: Value| match exact {
+        IntFlags::NUW => e.module.int(v).and_then(|k| i64::try_from(k).ok()),
+        _ => e.module.signed_int(v),
+    };
+    let mut past = 0;
+    if let Some(InstKind::BinOp {
+        op, a, b, flags, ..
+    }) = def(at)
+    {
+        let exact = flags.contains(exact);
+        let apart = match (op, konst(*a), konst(*b)) {
+            (IntOp::Add, _, Some(k)) if exact => Some((*a, k)),
+            (IntOp::Sub, _, Some(k)) if exact => k.checked_neg().map(|k| (*a, k)),
+            // The multiples go down from the constant.
+            (IntOp::Sub, Some(k), _) if exact => Some((*b, k)),
+            // The constant's bits are ones the other operand has none of.
+            (IntOp::Or, _, Some(k)) => {
+                let free = low_zeros(e, *a, depth, STRIDE_LOG_CAP);
+                (0..1 << free).contains(&k).then_some((*a, k))
+            }
+            _ => None,
+        };
+        if let Some((other, k)) = apart {
+            (at, past) = (other, k);
+        }
+    }
+    let stride = match def(at) {
+        Some(InstKind::BinOp {
+            op: IntOp::Mul,
+            flags,
+            b,
+            ..
+        }) if flags.contains(exact) => e.module.int(*b).filter(|k| *k > 0),
+        _ => None,
+    };
+    let twos = || 1 << low_zeros(e, at, depth, STRIDE_LOG_CAP);
+    (past, stride.unwrap_or_else(twos))
+}
+
 /// The dense index of a pointer-typed argument or instruction.
 const NONE: u32 = u32::MAX;
 
@@ -1665,7 +1825,7 @@ impl<'a> Cx<'a> {
             }
             // A pointer loaded from a forwarding cell is one of the pointers stored at its slot.
             if let Some(me) = self.ptr_index(Value::Inst(id)) {
-                if let Some(x) = self.cell_load(me as u32, f, m)? {
+                if let Some(x) = self.cell_load(id, me as u32, f, m)? {
                     return Ok(x);
                 }
             }
@@ -1690,9 +1850,12 @@ impl<'a> Cx<'a> {
                 }
                 // A pointer word read from a forwarding cell is one of the pointers stored at
                 // its slot, as a pointer load of it is.
-                let word = matches!(v, Value::Inst(l) if self.cells.word_loads.contains_key(l));
-                if let (true, Some(me)) = (word, self.ptr_index(Value::Inst(id))) {
-                    if let Some(x) = self.cell_load(me as u32, f, m)? {
+                let word = match v {
+                    Value::Inst(l) if self.cells.word_loads.contains_key(l) => Some(*l),
+                    _ => None,
+                };
+                if let (Some(l), Some(me)) = (word, self.ptr_index(Value::Inst(id))) {
+                    if let Some(x) = self.cell_load(l, me as u32, f, m)? {
                         return Ok(x);
                     }
                 }
@@ -2104,15 +2267,12 @@ pub(crate) fn object_handle_load(
     (bytes == u64::from(member_element_size(mem))).then_some(h)
 }
 
-/// The byte size of one element of argument-buffer member `mem`, the stride between its
+/// The byte size of one element of argument-buffer member `mem`, the least stride between its
 /// elements: its own size for a member array (`array_len` elements) or a single member, and one
-/// handle's for an `array<texture…, N>` or `array<sampler, N>` member, which
-/// `air.struct_type_info` records as one member of all `N` handles whose role's location count is
-/// `N`.
+/// handle's for an `array<texture…, N>` or `array<sampler, N>` member and for an array of them
+/// (`array<texture2d<float>, 3> maps[2]`), which `air.struct_type_info` records as one member of
+/// all `N` handles whose role's location count is `N`.
 pub(crate) fn member_element_size(mem: &crate::air::abi::Member) -> u32 {
-    if mem.array_len >= 1 {
-        return mem.size;
-    }
     let count = match &mem.kind {
         MemberKind::Indirect(arg) => match &arg.role {
             ParamRole::Texture(t) => Some(t.location.count),
@@ -2122,7 +2282,9 @@ pub(crate) fn member_element_size(mem: &crate::air::abi::Member) -> u32 {
         _ => None,
     };
     match count {
-        Some(AbiInt::Const(n)) if n > 1 && mem.size.is_multiple_of(n) => mem.size / n,
+        Some(AbiInt::Const(n)) if n > 1 && mem.size == n.saturating_mul(HANDLE_BYTES) => {
+            HANDLE_BYTES
+        }
         _ => mem.size,
     }
 }
@@ -2223,7 +2385,86 @@ fn uf_len(i: usize) -> Result<u32, Error> {
 
 /// Run the provenance analysis over `e`; an argument buffer's command-buffer field holds its word,
 /// plain data (`objects`).
+///
+/// One slot group of the pointer cells ([`CellFacts::groups`]) holds its textures or samplers in one
+/// form, so where it may hold an argument buffer's handle and a load reads only slots', the analysis
+/// runs again with that load's handles `Dynamic` too ([`slot_loads`]): each then reads what the
+/// group's stores write, an argument buffer's handle or a slot's as one.
 pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Provenance, Error> {
+    let mut heap = BTreeSet::new();
+    loop {
+        let before = m.ledger();
+        let found = round(e, layouts, heap.clone(), m)?;
+        let mut more = slot_loads(e, &found, m)?;
+        more.retain(|load| !heap.contains(load));
+        if more.is_empty() {
+            return Ok(found);
+        }
+        drop(found);
+        m.release(usize::try_from(m.ledger().saturating_sub(before)).unwrap_or(usize::MAX));
+        m.charge(more.len().saturating_mul(map_entry_bytes::<InstId, ()>()))?;
+        heap.extend(more);
+    }
+}
+
+/// The loads of textures and samplers from pointer cells that read only slots' handles, in the slot
+/// groups where another load may read, or a store writes, an argument buffer's.
+fn slot_loads(e: &Entry, found: &Provenance, m: &mut Meter) -> Result<Vec<InstId>, Error> {
+    let body = (e.module.func(e.func).and_then(|f| f.body.as_ref()))
+        .ok_or_else(|| invariant("the entry function has no body"))?;
+    // Whether handle `v` may be an argument buffer's; `None` of any other pointer.
+    let dynamic = |v: Value| {
+        let v = found.values.id(v)?;
+        let i = (found.facts.binary_search_by_key(&v, |(k, _)| *k)).ok()?;
+        let class = found.classes.get(i)?;
+        let (_, f) = found.facts.get(i)?;
+        let roots = found.sets.get(f.roots);
+        matches!(
+            class,
+            Class::Handle(HandleClass::Texture | HandleClass::Sampler)
+        )
+        .then(|| roots.binary_search(&Root::Dynamic).is_ok())
+    };
+    // Each access: its group, a load, and whether its handle may be an argument buffer's.
+    let mut accesses: Vec<(InstId, Option<InstId>, bool)> = Vec::new();
+    for (&at, &group) in &found.cells.groups {
+        m.tick(1)?;
+        let (load, v) = match body.insts.get(at).map(|i| &i.kind) {
+            Some(InstKind::Load { .. }) => {
+                let read = found.cells.words.get(&at).copied().unwrap_or(at);
+                (Some(at), Value::Inst(read))
+            }
+            Some(InstKind::Store { val, .. }) => (None, found.cells.bits_of(*val).unwrap_or(*val)),
+            _ => continue,
+        };
+        if let Some(dynamic) = dynamic(v) {
+            grow(&mut accesses, 1, m)?;
+            accesses.push((group, load, dynamic));
+        }
+    }
+    accesses.sort_unstable();
+    let mut out = Vec::new();
+    for group in accesses.chunk_by(|a, b| a.0 == b.0) {
+        if group.iter().any(|(_, _, dynamic)| *dynamic) {
+            out.extend(
+                group
+                    .iter()
+                    .filter(|(_, _, d)| !d)
+                    .filter_map(|(_, load, _)| *load),
+            );
+        }
+    }
+    Ok(out)
+}
+
+/// One run of [`analyze`], the loads `heap` from pointer cells reading `Dynamic` handles beside the
+/// ones stored there.
+fn round(
+    e: &Entry,
+    layouts: &TypeLayouts,
+    heap: BTreeSet<InstId>,
+    m: &mut Meter,
+) -> Result<Provenance, Error> {
     let func = e
         .module
         .func(e.func)
@@ -2289,6 +2530,7 @@ pub fn analyze(e: &Entry, layouts: &TypeLayouts, m: &mut Meter) -> Result<Proven
         abi: AbiIndex::of(e, m)?,
         array_geps: array_geps(e, layouts, body, m)?,
     };
+    cx.cells.heap = heap;
     for &t in &param_tys {
         cx.check_ty(t)?;
     }
@@ -2520,6 +2762,7 @@ fn classify(
         uses: &mut uses,
         static_sampler: &static_sampler,
         slots: Vec::new(),
+        declared: Vec::new(),
         encoded,
         marked: HashMap::new(),
     };
@@ -2537,6 +2780,7 @@ fn classify(
     }
     // A cell slot's loads are the pointers stored there: one class.
     w.join_slot_classes(m)?;
+    w.settle_declared(m)?;
     m.release(w.marked.len().saturating_mul(MARKED_ENTRY_BYTES));
     // Merges: every root of a multi-root set is merged. Each set is walked once, however many
     // pointers name it, one work unit per pointer and per root.
@@ -2759,6 +3003,8 @@ struct Walk<'c, 'a> {
     /// The pointers stored into and loaded from each forwarding cell slot: `(cell, slot, pointer,
     /// the store or load that moves it)`.
     slots: Vec<(InstId, Slot, Value, InstId)>,
+    /// The loads of members declared a texture or a sampler, by pointer index, and which.
+    declared: Vec<(usize, HandleClass)>,
     /// The instructions whose value an encoder operation takes ([`objects::encoded`]).
     encoded: BTreeSet<InstId>,
     /// The marks each root set has been given ([`Walk::mark`]), charged per entry.
@@ -3311,7 +3557,8 @@ impl Walk<'_, '_> {
     }
 
     /// A pointer loaded from memory: a handle when the load reads an argument-buffer member
-    /// whose `air.struct_type_info` kind is a resource, an indirect-command object where an encoder
+    /// whose `air.struct_type_info` kind is a resource ([`Walk::settle_declared`] gives a texture's
+    /// and a sampler's), an indirect-command object where an encoder
     /// operation takes it.
     fn seed_loaded(&mut self, id: InstId, ptr: Value, m: &mut Meter) -> Result<(), Error> {
         let fact = self.cx.get(ptr, m)?;
@@ -3332,7 +3579,28 @@ impl Walk<'_, '_> {
             .and_then(|mem| mem.handle())
             .filter(|h| !is_object(*h) || self.encoded.contains(&id))
         {
-            self.seed(Value::Inst(id), Class::Handle(HandleClass::of_abi(h)), m)?;
+            let class = HandleClass::of_abi(h);
+            match (class, self.cx.ptr_index(Value::Inst(id))) {
+                (HandleClass::Texture | HandleClass::Sampler, Some(i)) => {
+                    grow(&mut self.declared, 1, m)?;
+                    self.declared.push((i, class));
+                }
+                _ => self.seed(Value::Inst(id), Class::Handle(class), m)?,
+            }
+        }
+        Ok(())
+    }
+
+    /// Give each load of a member declared a texture or a sampler that class where no use states
+    /// one. A texture, a sampler and an address of an argument buffer are each eight bytes, so a
+    /// program may keep any of them at a place it declares as another, and its uses say which.
+    fn settle_declared(&mut self, m: &mut Meter) -> Result<(), Error> {
+        for &(i, class) in &self.declared {
+            m.tick(1)?;
+            match self.classes.class_of(i, m)? {
+                Class::Byte | Class::Handle(HandleClass::Texture | HandleClass::Sampler) => {}
+                _ => self.classes.seed(i, Class::Handle(class), m)?,
+            }
         }
         Ok(())
     }

@@ -114,7 +114,9 @@
 //!    (`addresses`). **Interpolants chosen at run time**: in a fragment function, an interpolation
 //!    function whose interpolant is a `select` or a PHI of the entry's, or loaded from thread
 //!    memory that holds them, reads each it may be, and a `select` over which it is takes the
-//!    answer (`interpolant_choice`). **Program-scope bindings**: each load of the pointer or handle
+//!    answer (`interpolant_choice`). **Read samplers**: a PHI or `select` whose every side is
+//!    `air.get_read_sampler`'s answer is that answer (`read_sampler`). **Program-scope
+//!    bindings**: each load of the pointer or handle
 //!    the global of a bound buffer, texture, sampler or threadgroup memory holds becomes a read of
 //!    the entry's parameter of that argument, its own or one appended (`global_binding`). **Global
 //!    built-in variables**: each `air.get_*` read of a program-scope built-in becomes a read of a
@@ -154,6 +156,7 @@ mod dynamic_tests;
 mod erase;
 mod fc;
 mod fold;
+mod folded_remainders;
 mod forward;
 mod function_memory;
 pub mod function_table;
@@ -163,6 +166,8 @@ mod global_binding;
 mod global_builtin;
 mod group_copy;
 mod handle_choices;
+mod handle_fields;
+mod handle_loads;
 mod handle_words;
 mod inline;
 mod interface;
@@ -187,6 +192,7 @@ mod prune;
 mod rate_map;
 pub mod rate_map_data;
 mod reach;
+mod read_sampler;
 mod reads;
 mod recursion;
 mod renumber;
@@ -619,7 +625,12 @@ pub fn specialize_dynamic(
     // A kernel whose inlined body would be too large has the calls of its large functions merged,
     // or, where that is not enough, keeps those with many callers as one body each.
     if recursion.is_none() && matches!(ep.stage, Stage::Kernel { .. }) {
-        scoped(m, |m, held| merge::merge(&mut parts, &stubs, func, m, held))?;
+        scoped(m, |m, held| {
+            if share::reads_immediates(&parts.funcs, &parts.types, func, m, held)? {
+                read_own(&mut parts, func, &mut None, m, held)?;
+            }
+            merge::merge(&mut parts, &stubs, func, m, held)
+        })?;
         recursion = scoped(m, |m, held| {
             let shared = share::choose(&parts.funcs, &parts.types, func, m, held)?;
             shared
@@ -656,13 +667,14 @@ pub fn specialize_dynamic(
         // no root is new; then each becomes its machine.
         if let Some(rec) = recursion.as_mut() {
             let params = entry_params(&parts, func)?.to_vec();
+            body = rec.reached(body, m)?;
             while let Some(next) = rec.islands(&body, &mut parts, (&params, &emap), m)? {
                 body.release(m);
                 let round = Round {
                     passing: rec.passing(),
                     ..round
                 };
-                body = reinline(next, &mut parts, &mut stubs, &round, m)?;
+                body = rec.reached(reinline(next, &mut parts, &mut stubs, &round, m)?, m)?;
             }
             body = rec.assemble(body, &mut parts, (&stubs, &words), m)?;
         }
@@ -881,6 +893,8 @@ pub fn specialize_dynamic(
     } else {
         body
     };
+    // A choice among read samplers is the read sampler.
+    let body = read_sampler::expand(body, &parts, m)?;
     // A simdgroup reduction before a discard that Metal's compiler moves past it is placed after
     // the discard, where the fragment lowering gives Metal's lanes.
     let body = if matches!(ep.stage, Stage::Fragment { .. }) {
@@ -960,11 +974,17 @@ pub fn specialize_dynamic(
             }
         }
     }
+    // An element `k % n` whose quotient is part of another index is read at the remainder.
+    folded_remainders::expand(&mut parts, func, m)?;
+    // A load a texture operation and an access both take is one of each.
+    handle_loads::expand(&mut parts, func, m)?;
     // A texture or sampler moved as the integer of its bits is moved as the pointer it is.
     let types = entry_params(&parts, func)?;
     let bound = ep.params.iter().chain(&absent);
     let arguments = handle_words::Arguments::of(&parts, types, bound, m)?;
-    handle_words::expand(&mut parts, func, &arguments, &samplers, m)?;
+    let fields = handle_fields::Fields::of(&structs, ep.params.iter().chain(&absent), m)?;
+    handle_words::expand(&mut parts, func, (&arguments, &fields), &samplers, m)?;
+    m.release(fields.bytes());
     // A texture or sampler table copied into thread memory is copied handle by handle, so lowering
     // follows each handle it stores; a removed table's handles included.
     let tables = ep.params.iter().chain(&absent);
@@ -1250,34 +1270,46 @@ fn read_values(
         let mut layouts: Option<TypeLayouts> = None;
         for index in 0..parts.funcs.len() {
             let f = FuncId::from_index(index).ok_or_else(|| invariant("function id space"))?;
-            let taken = reached.is_none_or(|r| r.get(index).copied().unwrap_or(false));
-            let body = parts.funcs.get(f).filter(|_| taken && f != func);
-            let body = body.and_then(|f| f.body.clone());
-            let Some(body) = body.filter(|b| promote::has_memory(b)) else {
-                continue;
-            };
-            let layouts = match &mut layouts {
-                Some(layouts) => layouts,
-                none => {
-                    let all = TypeLayouts::new(&parts.data_layout, &parts.types, m)?;
-                    *held += forward::layout_bytes(parts);
-                    none.insert(all)
-                }
-            };
-            m.tick(1)?;
-            let params = parts.params(f).unwrap_or_default().to_vec();
-            let read = promote::promoted(&body, parts, (&*layouts, params.as_slice()), m)?;
-            drop(body);
-            let Some(read) = read else {
-                continue;
-            };
-            let read = one_load(read, parts, &params, m)?;
-            if let Some(function) = parts.funcs.get_mut(f) {
-                function.set_body(read, m);
+            if f != func && reached.is_none_or(|r| r.get(index).copied().unwrap_or(false)) {
+                read_own(parts, f, &mut layouts, m, held)?;
             }
         }
         Ok(())
     })
+}
+
+/// [`read_values`] of function `f`; `layouts` are those of the module's types once one is read.
+fn read_own(
+    parts: &mut ModuleParts,
+    f: FuncId,
+    layouts: &mut Option<TypeLayouts>,
+    m: &mut Meter,
+    held: &mut usize,
+) -> Result<(), Error> {
+    let body = parts.funcs.get(f).and_then(|f| f.body.clone());
+    let Some(body) = body.filter(|b| promote::has_memory(b)) else {
+        return Ok(());
+    };
+    let layouts = match layouts {
+        Some(layouts) => layouts,
+        none => {
+            let all = TypeLayouts::new(&parts.data_layout, &parts.types, m)?;
+            *held += forward::layout_bytes(parts);
+            none.insert(all)
+        }
+    };
+    m.tick(1)?;
+    let params = parts.params(f).unwrap_or_default().to_vec();
+    let read = promote::promoted(&body, parts, (&*layouts, params.as_slice()), m)?;
+    drop(body);
+    let Some(read) = read else {
+        return Ok(());
+    };
+    let read = one_load(read, parts, &params, m)?;
+    if let Some(function) = parts.funcs.get_mut(f) {
+        function.set_body(read, m);
+    }
+    Ok(())
 }
 
 /// Function `func`'s body `inlined` (its own body when `None`) with its no-op pointer casts
@@ -1576,7 +1608,7 @@ fn control_points(ep: &EntryPoint) -> Vec<(u32, FuncId)> {
         .iter()
         .filter_map(|p| match &p.role {
             ParamRole::PatchInput(PatchInput::ControlPoints { function, .. }) => {
-                Some((p.param, *function))
+                function.map(|f| (p.param, f))
             }
             _ => None,
         })
@@ -1592,13 +1624,8 @@ fn remap_control_points(ep: &mut EntryPoint, fmap: &[Option<FuncId>]) {
         let ParamRole::PatchInput(PatchInput::ControlPoints { function, .. }) = &mut p.role else {
             return true;
         };
-        match fmap.get(function.index()).copied().flatten() {
-            Some(f) => {
-                *function = f;
-                true
-            }
-            None => false,
-        }
+        *function = function.and_then(|f| fmap.get(f.index()).copied().flatten());
+        function.is_some()
     });
 }
 

@@ -3,7 +3,7 @@
 //! picks, through functions called from many places, into packed pixels, and in the forms of the
 //! older and the newest front ends; structures passed by value in a library built without
 //! optimization; the integer functions and operators where one operand is a literal; and the
-//! expressions a compiler's pattern tables look for.
+//! expressions a compiler's pattern tables look for; and 64-bit shifts of narrower words.
 
 use crate::allowance::Allowance;
 use crate::case::{StageInAttribute, StageInLayout, StageInput};
@@ -17,12 +17,12 @@ use crate::transcript::Element::{self, F32, U32, U8};
 use metal2vulkan::metal::{AttributeFormat, DataType, StepFunction};
 
 /// Every case of this module.
-pub fn all() -> [ShaderPrograms; 14] {
+pub fn all() -> [ShaderPrograms; 17] {
     CASES
 }
 
 /// The cases of this module.
-const CASES: [ShaderPrograms; 14] = [
+const CASES: [ShaderPrograms; 17] = [
     ShaderPrograms {
         name: "shader-constant-tables",
         rows: tables,
@@ -64,6 +64,16 @@ const CASES: [ShaderPrograms; 14] = [
         allowances: Vec::new,
     },
     ShaderPrograms {
+        name: "lanes-of-packed-vectors",
+        rows: || packed_lanes("shader_programs/packed_lanes"),
+        allowances: Vec::new,
+    },
+    ShaderPrograms {
+        name: "lanes-of-packed-vectors-without-optimization",
+        rows: || packed_lanes("shader_programs/packed_lanes_o0"),
+        allowances: Vec::new,
+    },
+    ShaderPrograms {
         name: "shader-imageblock-integers",
         rows: imageblocks,
         allowances: Vec::new,
@@ -93,7 +103,31 @@ const CASES: [ShaderPrograms; 14] = [
         rows: idioms,
         allowances: Vec::new,
     },
+    // Row: none, core Metal
+    ShaderPrograms {
+        name: "shifts-of-widened-words",
+        rows: widened_shifts,
+        allowances: Vec::new,
+    },
 ];
+
+/// Lanes the run picks of packed vectors of 8- and 16-bit numbers, written, changed in place and
+/// read: a record of nine words a thread or, in threadgroup memory, for four of them.
+fn packed_lanes(fixture: &'static str) -> Vec<Row> {
+    const RECORD: usize = 9;
+    let values = || given(2, (0..24).map(|n| n * 7 % 31));
+    vec![
+        Row::new("device", fixture, &["pl_device"], 16).buffers([
+            answer(0, 16 * RECORD, U32),
+            answer(1, 16, U32),
+            values(),
+        ]),
+        Row::new("threadgroup", fixture, &["pl_threadgroup"], 16)
+            .threadgroup_memory(16 * RECORD as u32)
+            .buffers([answer(0, 4 * RECORD, U32), values()]),
+        Row::new("own", fixture, &["pl_own"], 16).buffers([answer(0, 16 * RECORD, U32), values()]),
+    ]
+}
 
 /// The notice of a matrix product, whose sums a device adds in an order of its own; these are of
 /// small integers, exact in any order.
@@ -178,6 +212,24 @@ fn products() -> Vec<Row> {
                 .buffers([Buffer::of(bytes.clone()).at(0, 0), answer(1, 8 * 128, U32)])
         })
         .collect()
+}
+
+/// 64-bit shifts, a rotate and a bit field of words widened from 32 and 16 bits, and shifts of 1, by
+/// sixteen amounts: each alone, beside its top bit, beside every bit above the low six and beside
+/// the seventh. The Metal Shading Language shifts by the low six bits.
+fn widened_shifts() -> Vec<Row> {
+    const THREADS: usize = 64;
+    let low = [0, 1, 7, 16, 31, 32, 33, 34, 40, 47, 48, 50, 56, 61, 62, 63];
+    let high = [0, 0x8000_0000, 0xFFFF_FFC0, 0x40];
+    let words = [1, u32::MAX, 0x8000_0001, 0x9E37_79B9];
+    let pairs = (0..THREADS).flat_map(|i| [words[(i + i / 16) % 4], low[i % 16] | high[i / 16]]);
+    vec![Row::new(
+        "shifts",
+        "shader_programs/shifts_of_widened_words",
+        &["shifts"],
+        THREADS as u32,
+    )
+    .buffers([given(0, pairs), answer(1, THREADS * 7 * 2, U32)])]
 }
 
 /// The expressions compilers' pattern tables look for, some thousand of them, each over sixteen

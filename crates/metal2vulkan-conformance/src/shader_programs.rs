@@ -399,6 +399,8 @@ pub enum Image {
     /// 4 by 4 `RGBA8Sint` and `RGBA8Uint` of zeros, written, and compared after the pass.
     WrittenSigned,
     WrittenUnsigned,
+    /// 4 by 4 `R32Uint` of zeros, read, written and updated atomically.
+    Counted,
     /// Two slices of 4 by 4 `R32Uint`, read, written and updated atomically: slice 0 holds the
     /// texel's place, slice 1 the largest word.
     Stacked,
@@ -413,6 +415,14 @@ pub enum Image {
     StackedLevels,
     /// `R32Uint` of 8 by 8 by 8 and four levels, read and written.
     DeepLevels,
+    /// `R32Uint` of this type, its size alone asked: 16 by 8 by 4, a cube's faces 16 by 16, a
+    /// texture buffer 32 texels, of two levels, and of 3 slices or 2 cubes; half as wide where
+    /// `narrow`. Its usage is shader writes, and shader reads where `read`.
+    Sized {
+        of: TextureType,
+        read: bool,
+        narrow: bool,
+    },
 }
 
 /// The `half` bits of integer `v` of 1 to 1024.
@@ -443,11 +453,12 @@ impl Image {
             Image::Square => square(|x, y, c| 1 + c + 4 * x + 16 * y, 4, 4),
             Image::Depth => f32s([0.25, 0.5]),
             Image::Written(_) => vec![0; 4 * 4 * 16],
-            Image::WrittenSigned | Image::WrittenUnsigned => vec![0; 4 * 4 * 4],
+            Image::WrittenSigned | Image::WrittenUnsigned | Image::Counted => vec![0; 4 * 4 * 4],
             Image::Stacked => u32s((0..16).chain([u32::MAX; 16])),
             Image::StackedSigned => u32s((0..16).chain([1 << 31; 16])),
             Image::Line => u32s(100..132),
             Image::FlatLevels | Image::StackedLevels | Image::DeepLevels => Vec::new(),
+            Image::Sized { .. } => vec![0; 128],
         }
     }
 
@@ -507,6 +518,11 @@ impl Image {
                         .loaded(&whole([4, 4], 4)),
                 )
             }
+            Image::Counted => side.texture(
+                &TextureRequest::read_2d(PixelFormat::R32Uint.as_raw(), 4, 4)
+                    .used(updated)
+                    .loaded(&whole([4, 4], 4)),
+            ),
             Image::Stacked | Image::StackedSigned => {
                 let format = match self {
                     Image::Stacked => PixelFormat::R32Uint,
@@ -542,6 +558,39 @@ impl Image {
                 side.texture(&levels(TextureType::Type2DArray, [8, 8, 1], 2, 2))
             }
             Image::DeepLevels => side.texture(&levels(TextureType::Type3D, [8, 8, 8], 4, 1)),
+            Image::Sized { of, read, narrow } => {
+                let used = match read {
+                    true => TextureUsage::SHADER_READ.union(TextureUsage::SHADER_WRITE),
+                    false => TextureUsage::SHADER_WRITE,
+                };
+                let wide = if narrow { 8 } else { 16 };
+                let (size, mips, slices) = match of {
+                    TextureType::Type1D => ([wide, 1, 1], 1, 1),
+                    TextureType::Type1DArray => ([wide, 1, 1], 1, 3),
+                    TextureType::Type2DArray => ([wide, 8, 1], 2, 3),
+                    TextureType::Type3D => ([wide, 8, 4], 2, 1),
+                    TextureType::Cube => ([wide, wide, 1], 2, 1),
+                    TextureType::CubeArray => ([wide, wide, 1], 2, 2),
+                    _ => ([wide, 8, 1], 2, 1),
+                };
+                match of {
+                    TextureType::TextureBuffer => {
+                        let buffer = made(sites, &format!("{at}/buffer"), side.buffer(&bytes))?;
+                        let format = PixelFormat::R32Uint.as_raw();
+                        side.texture(
+                            &TextureRequest::texel_buffer(
+                                format,
+                                2 * wide,
+                                buffer,
+                                0,
+                                u64::from(8 * wide),
+                            )
+                            .used(used),
+                        )
+                    }
+                    _ => side.texture(&levels(of, size, mips, slices).used(used)),
+                }
+            }
         };
         made(sites, at, answered)
     }

@@ -25,7 +25,7 @@ use metal2vulkan::metal::state::DepthStencilDescriptor;
 use metal2vulkan::metal::{
     AttributeFormat, BindingAccess, CompareFunction, IndexType, IndirectCommandType, PixelFormat,
     RenderStages, SamplerAddressMode, SamplerBorderColor, SamplerMinMagFilter, SamplerMipFilter,
-    SamplerReductionMode, StepFunction, TextureSwizzleChannels,
+    StepFunction, TextureSwizzleChannels,
 };
 
 /// A shader as both sides can take it.
@@ -183,11 +183,11 @@ pub enum ArgumentSlot {
 ///
 /// The vocabulary is Metal's own enumerations as the translator's public API names them, so a value
 /// a case writes reaches `MTLSamplerMinMagFilter`, `MTLSamplerMipFilter`, `MTLSamplerAddressMode`,
-/// `MTLSamplerBorderColor`, `MTLCompareFunction` and `MTLSamplerReductionMode` by their raw
-/// ordinals and reaches the runtime's descriptor unchanged. There is no second spelling to keep in
-/// step.
+/// `MTLSamplerBorderColor` and `MTLCompareFunction` by their raw ordinals and reaches the
+/// runtime's descriptor unchanged. There is no second spelling to keep in step.
 ///
-/// Every field of the descriptor is here, and both sides set every one of them, so a field a case
+/// Every field of the descriptor a Mac with an Apple9 GPU supports is here, and both sides set
+/// every one of them, so a field a case
 /// leaves alone is Metal's own default **set by the case** rather than a field one leg never
 /// touched.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,10 +214,6 @@ pub struct SamplerSpec {
     pub max_anisotropy: u32,
     /// `compareFunction`: what a `sample_compare` compares its reference against the texel with.
     pub compare_function: CompareFunction,
-    /// `reductionMode`: how a linear footprint's texels are combined.
-    pub reduction_mode: SamplerReductionMode,
-    /// `lodBias`: what the sampler adds to a sample's level, where the GPU applies it.
-    pub lod_bias: f32,
     /// `supportArgumentBuffers`: whether the state has a GPU resource ID, which is what an
     /// argument buffer needs of it ([`ArgumentSlot::Sampler`]). Metal gives a state made without
     /// it no resource ID at all.
@@ -227,8 +223,8 @@ pub struct SamplerSpec {
 impl SamplerSpec {
     /// `MTLSamplerDescriptor`'s defaults: nearest filtering without mipmaps, clamp to edge on all
     /// three axes, transparent black borders, normalized coordinates, LOD clamps `[0, FLT_MAX]`,
-    /// no quad-averaged level, no anisotropy, no comparison, weighted-average reduction, and no
-    /// LOD bias.
+    /// no quad-averaged level, no anisotropy and no comparison. `reductionMode` and `lodBias` stay
+    /// at theirs, weighted average and 0: Metal's feature table starts both at Apple10.
     pub const fn new() -> Self {
         Self {
             min_filter: SamplerMinMagFilter::Nearest,
@@ -244,8 +240,6 @@ impl SamplerSpec {
             lod_average: false,
             max_anisotropy: 1,
             compare_function: CompareFunction::Never,
-            reduction_mode: SamplerReductionMode::WeightedAverage,
-            lod_bias: 0.0,
             support_argument_buffers: false,
         }
     }
@@ -327,13 +321,6 @@ impl SamplerSpec {
         }
         if self.compare_function != default.compare_function {
             tagged(6, self.compare_function.as_raw());
-        }
-        if self.reduction_mode != default.reduction_mode {
-            tagged(7, self.reduction_mode.as_raw());
-        }
-        // As the clamps, by its bits.
-        if self.lod_bias.to_bits() != default.lod_bias.to_bits() {
-            tagged(8, self.lod_bias.to_bits());
         }
         words.iter().flat_map(|word| word.to_le_bytes()).collect()
     }
@@ -2487,13 +2474,6 @@ side! { pub trait Side {
         after: std::time::Duration,
     ) -> Answer<crate::host_detach::DetachedInHandler> = "detachBacking";
 
-    /// What a shared event's value did, by the rising-value probe ([`crate::shared_events`]):
-    /// `newSharedEvent`, its label, the host's sets, two GPU signals, three host waits, and a
-    /// signal of `u64::MAX`.
-    ///
-    /// One call rather than a dozen, because the facts are a **sequence** — a value that did not
-    /// fall when a lower one was set — and a case cannot state that as independent calls whose
-    /// order nothing fixes.
     /// `newSharedEventHandle` of a shared event, then `newSharedEventWithHandle:` of what it
     /// answered, and what the two events then say about themselves
     /// ([`EventHandleRoundTrip`](crate::shared_events::EventHandleRoundTrip)).
@@ -2510,6 +2490,13 @@ side! { pub trait Side {
         label: &str,
     ) -> Answer<crate::shared_events::EventHandleRoundTrip>;
 
+    /// What a shared event's value did, by the rising-value probe ([`crate::shared_events`]):
+    /// `newSharedEvent`, its label, the host's sets, two GPU signals, three host waits, and a
+    /// signal of `u64::MAX`.
+    ///
+    /// One call rather than a dozen, because the facts are a **sequence** — a value that did not
+    /// fall when a lower one was set — and a case cannot state that as independent calls whose
+    /// order nothing fixes.
     fn shared_event_rises(&mut self, label: &str) -> Answer<crate::shared_events::EventRise>;
 
     /// What the cross-queue wait probe observed ([`crate::event_orders::CrossQueueWait`]): one
@@ -2553,6 +2540,12 @@ side! { pub trait Side {
         &mut self,
         states: crate::host_writes::States,
     ) -> Answer<crate::host_writes::HostWrites>;
+
+    /// What two buffers held behind a command buffer that wrote a box of a texture over each, the
+    /// host having written other rows of them while it ran ([`crate::beside_writes::BesideWrites`]).
+    ///
+    /// One call, because the fact is an order between a host write and a running command buffer.
+    fn host_writes_beside_the_gpus(&mut self) -> Answer<crate::beside_writes::BesideWrites>;
 
     /// What the wait-behind-a-running-signal probe observed
     /// ([`crate::event_orders::WaitBehindRunningSignal`]) on an `MTLSharedEvent` where `shared`,
