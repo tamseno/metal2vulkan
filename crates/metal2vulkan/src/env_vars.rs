@@ -25,7 +25,20 @@ VK_EXT_extended_dynamic_state3 dynamic color blend (falls back to static 2-part 
 \x20 METAL2VULKAN_DISABLE_GPL_POOL        set to 1/true/on/yes to disable device-wide 2-part GPL \
 library pooling (falls back to per-content libraries) [default: 0]\n\
 \x20 METAL2VULKAN_DISABLE_SPIRV_SIMPLIFY  set to 1/true/on/yes to skip SPIR-V IR simplification \
-passes (uses isolated cache keys so disk caches are never poisoned) [default: 0]\n";
+passes (uses isolated cache keys so disk caches are never poisoned) [default: 0]\n\
+\x20 METAL2VULKAN_DISABLE_NATIVE_SPIRV    set to 1/true/on/yes to emit portable SPIRV-Cross \
+OpCopyObject materialization instead of direct Vulkan SPIR-V (uses isolated cache keys) \
+[default: 0]\n\
+\x20 METAL2VULKAN_DISABLE_WARM_BACKS      set to 1/true/on/yes to disable recent-part cache \
+bootstrap/refresh and bounded async two-part Back library pre-warming [default: 0]\n\
+\x20 METAL2VULKAN_DISABLE_TRANSFER_CLEAR  set to 1/true/on/yes to disable pre-draw local and \
+transfer-clear feedback fast paths (falls back to restarting dynamic rendering around cleared \
+feedback reads) [default: 0]\n\
+\x20 METAL2VULKAN_DISABLE_COMPACT_UPLOADS set to 1/true/on/yes to disable terminal upload barrier \
+coalescing and adaptive short-queue in-flight expansion (3->6 for sub-ms runs within 2 ms) \
+[default: 0]\n\
+\x20 METAL2VULKAN_DISABLE_REBAR_BUFFERS   set to 1/true/on/yes to disable the dedicated ReBAR \
+Managed-buffer pool (falls back to Private device copies and staging-ring uploads) [default: 0]\n";
 
 /// The base directory for the binary's FALLBACK repro bundles, as set; the binary writes
 /// under `$TMPDIR/metal2vulkan-repros` where unset. It writes files, and changes no translation
@@ -60,6 +73,7 @@ pub(crate) fn parse_bool_flag(raw: Option<&OsStr>) -> bool {
 }
 
 /// Reads a `METAL2VULKAN_<SUFFIX>` boolean kill-switch once.
+#[rustfmt::skip]
 fn read_bool_flag(suffix: &str) -> bool {
     let raw =
         std::env::var_os(format!(
@@ -96,20 +110,71 @@ pub fn disable_spirv_simplify() -> bool {
     *DISABLED.get_or_init(|| read_bool_flag("DISABLE_SPIRV_SIMPLIFY"))
 }
 
+/// Runtime kill-switch `METAL2VULKAN_DISABLE_NATIVE_SPIRV`: when set to `1`/`true`/`on`/`yes`,
+/// emits portable SPIRV-Cross `OpCopyObject` materialization instead of direct native Vulkan
+/// SPIR-V and mixes a distinct tag into every compile key so toggled runs never collide with or
+/// poison native SPIR-V artifacts on disk. Cached once per process via [`OnceLock`].
+#[inline]
+pub fn disable_native_spirv() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| read_bool_flag("DISABLE_NATIVE_SPIRV"))
+}
+
+/// Runtime kill-switch `METAL2VULKAN_DISABLE_WARM_BACKS`: when set to `1`/`true`/`on`/`yes`,
+/// disables recent-part cache bootstrap/dirty-refresh and bounded async two-part Back library
+/// pre-warming on the cache thread. Cached once per process via [`OnceLock`].
+#[inline]
+pub fn disable_warm_backs() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| read_bool_flag("DISABLE_WARM_BACKS"))
+}
+
+/// Runtime kill-switch `METAL2VULKAN_DISABLE_TRANSFER_CLEAR`: when set to `1`/`true`/`on`/`yes`,
+/// disables the pre-draw local-clear and `vkCmdClearColorImage` transfer-clear feedback fast paths
+/// and falls back to restarting dynamic rendering around cleared feedback reads. Cached once per
+/// process via [`OnceLock`].
+#[inline]
+pub fn disable_transfer_clear() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| read_bool_flag("DISABLE_TRANSFER_CLEAR"))
+}
+
+/// Runtime kill-switch `METAL2VULKAN_DISABLE_COMPACT_UPLOADS`: when set to `1`/`true`/`on`/`yes`,
+/// disables terminal upload barrier coalescing and adaptive short-queue in-flight expansion (3→6
+/// for sub-millisecond runs within 2 ms). Cached once per process via [`OnceLock`].
+#[inline]
+pub fn disable_compact_uploads() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| read_bool_flag("DISABLE_COMPACT_UPLOADS"))
+}
+
+/// Runtime kill-switch `METAL2VULKAN_DISABLE_REBAR_BUFFERS`: when set to `1`/`true`/`on`/`yes`,
+/// disables the dedicated ReBAR Managed-buffer pool and falls back cleanly to Private device
+/// copies and staging-ring uploads. Cached once per process via [`OnceLock`].
+#[inline]
+pub fn disable_rebar_buffers() -> bool {
+    static DISABLED: OnceLock<bool> = OnceLock::new();
+    *DISABLED.get_or_init(|| read_bool_flag("DISABLE_REBAR_BUFFERS"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn parse_bool_flag_accepts_truthy_tokens_and_rejects_falsy_or_unset() {
-        for truthy in ["1", "true", "TRUE", "True", "on", "ON", "yes", "YES", " 1 ", "\ttrue\n"] {
+        for truthy in [
+            "1", "true", "TRUE", "True", "on", "ON", "yes", "YES", " 1 ", "\ttrue\n",
+        ] {
             assert!(
                 parse_bool_flag(Some(OsStr::new(truthy))),
                 "expected truthy for {truthy:?}"
             );
         }
         assert!(!parse_bool_flag(None));
-        for falsy in ["", " ", "0", "false", "FALSE", "off", "OFF", "no", "NO", "2", "enable"] {
+        for falsy in [
+            "", " ", "0", "false", "FALSE", "off", "OFF", "no", "NO", "2", "enable",
+        ] {
             assert!(
                 !parse_bool_flag(Some(OsStr::new(falsy))),
                 "expected falsy for {falsy:?}"
@@ -122,8 +187,18 @@ mod tests {
         assert!(!disable_eds3());
         assert!(!disable_gpl_pool());
         assert!(!disable_spirv_simplify());
+        assert!(!disable_native_spirv());
+        assert!(!disable_warm_backs());
+        assert!(!disable_transfer_clear());
+        assert!(!disable_compact_uploads());
+        assert!(!disable_rebar_buffers());
         assert!(HELP.contains("METAL2VULKAN_DISABLE_EDS3"));
         assert!(HELP.contains("METAL2VULKAN_DISABLE_GPL_POOL"));
         assert!(HELP.contains("METAL2VULKAN_DISABLE_SPIRV_SIMPLIFY"));
+        assert!(HELP.contains("METAL2VULKAN_DISABLE_NATIVE_SPIRV"));
+        assert!(HELP.contains("METAL2VULKAN_DISABLE_WARM_BACKS"));
+        assert!(HELP.contains("METAL2VULKAN_DISABLE_TRANSFER_CLEAR"));
+        assert!(HELP.contains("METAL2VULKAN_DISABLE_COMPACT_UPLOADS"));
+        assert!(HELP.contains("METAL2VULKAN_DISABLE_REBAR_BUFFERS"));
     }
 }

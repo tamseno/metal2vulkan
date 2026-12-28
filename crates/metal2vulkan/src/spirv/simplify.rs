@@ -25,6 +25,8 @@
 //! introduces `OpUndef` on reachable paths, and runs in bounded linear-time rounds metered on the
 //! per-attempt [`Meter`].
 
+mod lanes;
+
 use std::collections::{BTreeSet, HashMap};
 
 use crate::budget::Meter;
@@ -885,6 +887,24 @@ fn promote_with_dom(
             continue;
         }
 
+        // Case 2: Single defining block that strictly dominates every incoming use -> zero phis
+        // can be live, and an in-block load before the first store fails `strictly_dominates`.
+        if let &[def] = sc.def_blocks.as_slice() {
+            if dom.is_reachable(def)
+                && sc
+                    .use_before_def
+                    .iter()
+                    .all(|&b| dom.strictly_dominates(def, b))
+            {
+                let full_idx = full_vars.len();
+                if let Some(fs) = full_slot.get_mut(slot) {
+                    *fs = Some(full_idx);
+                }
+                full_vars.push((slot, vid, pointee, init));
+                continue;
+            }
+        }
+
         epoch = epoch.wrapping_add(1);
         if epoch == 0 {
             def_mark.fill(0);
@@ -1327,6 +1347,35 @@ fn always_dominates_block(m: &TypedModule, v: Value) -> bool {
     )
 }
 
+/// Replace lane instructions in place, keeping the existing value index valid.
+fn fold_lanes(m: &mut TypedModule, places: &[u32], meter: &mut Meter) -> Result<u32, Error> {
+    let mut folded = 0u32;
+    for block in 0..m.blocks.len() {
+        let Some(count) = m.blocks.get(block).map(|b| b.insts.len()) else {
+            continue;
+        };
+        tick(meter, count)?;
+        for at in 0..count {
+            let Some(node) = m.blocks.get(block).and_then(|b| b.insts.get(at)) else {
+                continue;
+            };
+            if !matches!(
+                node.inst,
+                Inst::VectorShuffle { .. } | Inst::CompositeInsert { .. }
+            ) {
+                continue;
+            }
+            if let Some(inst) = lanes::fold(m, places, node) {
+                if let Some(slot) = m.blocks.get_mut(block).and_then(|b| b.insts.get_mut(at)) {
+                    slot.inst = inst;
+                    folded = folded.saturating_add(1);
+                }
+            }
+        }
+    }
+    Ok(folded)
+}
+
 /// Run up to [`MAX_FOLD_ROUNDS`] of trivial-phi collapsing, copy propagation, and bit-exact
 /// aggregate/bitcast folding over every function of `m`, reusing `places`, `replace`, and
 /// `extract_updates` across rounds.
@@ -1340,7 +1389,13 @@ fn fold_and_propagate_all(m: &mut TypedModule, meter: &mut Meter) -> Result<(u32
         .map(|i| Value::new(u32::try_from(i).unwrap_or(NONE)))
         .collect();
     let mut extract_updates: Vec<(BlockId, usize, Value, Box<[u32]>)> = Vec::new();
-    let mut total_folded = 0u32;
+    let mut total_folded = match fold_lanes(m, &places, meter) {
+        Ok(count) => count,
+        Err(e) => {
+            meter.release(ledger);
+            return Err(e);
+        }
+    };
     let mut total_shortened = 0u32;
 
     for round in 0..MAX_FOLD_ROUNDS {
@@ -2154,6 +2209,18 @@ fn sweep_write_only_vars(
 /// `sink_block_loads` and `end_dead_carries`.
 pub fn simplify_post_roll(m: &mut TypedModule, meter: &mut Meter) -> Result<PostRollReport, Error> {
     let mut report = PostRollReport::default();
+    if m.functions.iter().any(|f| !f.vars.is_empty()) {
+        // Rebuild CFG and dominance after rolling. Use the same restrictions on loop
+        // selectors, forbidden phis, volatile accesses and unreachable definitions.
+        let mut vars = SimplifyReport::default();
+        promote_and_forward_vars(m, &mut vars, meter)?;
+        if vars.vars_eliminated > 0 || vars.loads_removed > 0 || vars.stores_removed > 0 {
+            let (folded, shortened) = fold_and_propagate_all(m, meter)?;
+            report.values_folded = folded;
+            report.extracts_shortened = shortened;
+            crate::spirv::dead::remove_dead_keeping(m, &[], meter)?;
+        }
+    }
 
     let mut const_ledger = 0usize;
     let const_lookup = build_plain_const_lookup(m, meter, &mut const_ledger)?;
@@ -3849,6 +3916,73 @@ mod tests {
         );
         let phi_count: usize = opt.blocks().iter().map(|b| b.phis.len()).sum();
         assert_eq!(phi_count, 1);
+    }
+
+    #[test]
+    fn two_source_shuffles_and_overwrites_keep_exact_lane_bits() {
+        let mut mb = ModuleBuilder::new();
+        let void = mb.ty(Type::Void).unwrap();
+        let u = mb
+            .ty(Type::Int {
+                width: 32,
+                signed: false,
+            })
+            .unwrap();
+        let vf = mb.ty(Type::Vector { elem: u, len: 4 }).unwrap();
+        let a = add_ssbo(&mut mb, 0, vf);
+        let b = add_ssbo(&mut mb, 1, vf);
+        let dst = add_ssbo(&mut mb, 2, vf);
+        let mut fb = mb.function(void).unwrap();
+        let zero = scalar_const(&mut fb, u, 0);
+        let aa = fb.access_chain(a, &[zero]).unwrap();
+        let bb = fb.access_chain(b, &[zero]).unwrap();
+        let a = fb.load(aa, MemAccess::default()).unwrap();
+        let b = fb.load(bb, MemAccess::default()).unwrap();
+        let p = fb.vector_shuffle(a, b, &[7, 2, 5, 0]).unwrap();
+        let q = fb.vector_shuffle(b, a, &[4, 2]).unwrap();
+        let pair = fb.vector_shuffle(p, q, &[4, 0, 5, 1]).unwrap();
+        let overwritten = fb.composite_insert(zero, pair, &[2]).unwrap();
+        let lane = fb.composite_extract(b, &[1]).unwrap();
+        let out = fb.composite_insert(lane, overwritten, &[2]).unwrap();
+        let ptr = fb.access_chain(dst, &[zero]).unwrap();
+        fb.store(ptr, out, MemAccess::default()).unwrap();
+        fb.ret(None).unwrap();
+        let entry = fb.finish().unwrap();
+        mb.entry(
+            ExecModel::GLCompute,
+            entry,
+            vec![ExecMode::LocalSize { x: 1, y: 1, z: 1 }],
+        )
+        .unwrap();
+        let mut m = mb.finalize().unwrap();
+        let bytes = |lanes: [u32; 4]| {
+            lanes
+                .into_iter()
+                .flat_map(u32::to_le_bytes)
+                .collect::<Vec<_>>()
+        };
+        let input = vec![
+            (0, bytes([0x8000_0000, 1, 0x7fc0_beef, 3])),
+            (1, bytes([4, 5, 6, 7])),
+            (2, vec![0; 16]),
+        ];
+        let before = run_ssbo(&m, input.clone());
+        assert_eq!(before[2], bytes([0x8000_0000, 7, 5, 0x7fc0_beef]));
+        let mut mt = meter();
+        let places = m.places();
+        assert!(fold_lanes(&mut m, &places, &mut mt).unwrap() >= 2);
+        fold_lanes(&mut m, &places, &mut mt).unwrap();
+        fold_lanes(&mut m, &places, &mut mt).unwrap();
+        crate::spirv::dead::remove_dead_keeping(&mut m, &[], &mut mt).unwrap();
+        m.rederive().unwrap();
+        assert_eq!(before, run_ssbo(&m, input));
+        assert_eq!(count_op(&m, |i| matches!(i, Inst::VectorShuffle { .. })), 1);
+        assert_eq!(
+            count_op(&m, |i| matches!(i, Inst::CompositeInsert { .. })),
+            0
+        );
+        let profiles = committed_profiles().unwrap();
+        assert_valid(m, &profiles.first().unwrap().1);
     }
 
     /// Extract-of-construct (including sub-vectors), extract-of-insert, extract-of-shuffle,

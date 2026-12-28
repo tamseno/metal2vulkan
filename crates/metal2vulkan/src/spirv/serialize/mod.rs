@@ -8,7 +8,8 @@
 //! operand: its result takes the operand's id and the instruction is left out, which SSA dominance
 //! allows (the operand dominates the copy, which dominates its uses). Every `OpUndef` of one type
 //! is one module-level `OpUndef`, written after the declarations: an undefined value may be any
-//! value, so one of them serves every use. A tangled value ([`Inst::is_tangled`]) that reaches a
+//! value, so one of them serves every use. Direct Vulkan output needs no SPIRV-Cross copies.
+//! In the portable output a tangled value ([`Inst::is_tangled`]) that reaches a
 //! lazily evaluated operand is written with its own id and an `OpCopyObject` that carries the
 //! value's id (`lazy_values`), so SPIRV-Cross evaluates it where the module does, never inside a
 //! `?:` arm or a `&&`/`||` operand. A value SPIRV-Cross would forward into its one reader without
@@ -114,9 +115,13 @@ pub fn relocate(r: &RelocatableModule, link: &impl SymbolTable) -> BResult<Vec<u
 /// control: NVIDIA's driver ran a kernel of many plain routines 8.1 times as long with it on the
 /// RTX 3090.
 pub fn serialize(m: TypedModule) -> BResult<RelocatableModule> {
+    serialize_for(m, !crate::env_vars::disable_native_spirv())
+}
+
+fn serialize_for(m: TypedModule, native: bool) -> BResult<RelocatableModule> {
     let storage = non_writable::decorated(&m)?;
     let m = non_writable::own_blocks(m, &storage.read_only)?;
-    let ids = Ids::assign(&m)?;
+    let ids = Ids::assign(&m, native)?;
     let mut w = Writer::default();
     // Header; the bound is patched below.
     w.words
@@ -625,7 +630,7 @@ struct Ids {
 }
 
 impl Ids {
-    fn assign(m: &TypedModule) -> BResult<Ids> {
+    fn assign(m: &TypedModule, native: bool) -> BResult<Ids> {
         let mut next = 1u32;
         let mut take = || -> BResult<u32> {
             let id = next;
@@ -643,8 +648,13 @@ impl Ids {
         let mut funcs = vec![0u32; m.functions.len()];
         let mut void_calls = std::collections::HashMap::new();
         let mut materialized = std::collections::HashMap::new();
-        let lazy = lazy_values(m)?;
-        let reads = reads(m)?;
+        // Both dependency walks exist to constrain the evaluation order of MSL
+        // expressions. Direct Vulkan clients execute the original SSA instructions in place.
+        let cross = if native {
+            None
+        } else {
+            Some((lazy_values(m)?, reads(m)?))
+        };
         fn set(values: &mut [u32], v: Value, id: u32) -> BResult<()> {
             *values
                 .get_mut(v.index())
@@ -718,13 +728,13 @@ impl Ids {
                     // its own id and a copy that carries the value's: a tangled value it could
                     // evaluate lazily, and a value it would forward into its one reader without
                     // the dependencies of its operands.
-                    let materialize = match n.result {
-                        Some(r) => {
+                    let materialize = match (&cross, n.result) {
+                        (Some((lazy, reads)), Some(r)) => {
                             (n.inst.is_tangled() && lazy.get(r.index()).copied().unwrap_or(false))
                                 || (reads.count(r) == 1
-                                    && forwards_without_dependencies(m, &n.inst, &reads)?)
+                                    && forwards_without_dependencies(m, &n.inst, reads)?)
                         }
-                        None => false,
+                        _ => false,
                     };
                     match (n.result, &n.inst) {
                         // A copy is its operand: the operand's definition dominates the copy, which

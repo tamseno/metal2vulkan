@@ -112,7 +112,10 @@ fn subgroup_values_reaching_lazy_operands_are_copied() {
         let r = f.select(l, six, zero).expect("select");
         store(f, r);
     });
-    let words = assert_spirv_valid(finish_compute(b, main));
+    let module = finish_compute(b, main);
+    let native = parse(&super::validate_for(module.clone(), true));
+    assert!(native.iter().all(|i| i.opcode != Op::CopyObject));
+    let words = assert_spirv_valid(module);
     let insts = parse(&words);
     let copies = copies_follow_their_tangled_operand(
         &insts,
@@ -224,7 +227,10 @@ fn derivatives_in_select_arms_are_copied() {
     f.ret(None).expect("ret");
     let main = f.finish().expect("finish");
     b.entry(ExecModel::Fragment, main, vec![]).expect("entry");
-    let words = assert_spirv_valid(b.finalize().expect("finalize"));
+    let module = b.finalize().expect("finalize");
+    let native = parse(&super::validate_for(module.clone(), true));
+    assert!(native.iter().all(|i| i.opcode != Op::CopyObject));
+    let words = assert_spirv_valid(module);
     let insts = parse(&words);
     let copies = copies_follow_their_tangled_operand(&insts, &[Op::DPdx]);
     assert_eq!(copies.len(), 1, "only the lazily used derivative");

@@ -90,21 +90,38 @@ pub struct DynamicKey<'a> {
 pub(crate) struct KeyHasher(Sha256);
 
 impl KeyHasher {
-    /// A hasher for keys of `domain`. Mixes a distinct isolation tag when
-    /// `METAL2VULKAN_DISABLE_SPIRV_SIMPLIFY` is active so unsimplified artifacts never collide
-    /// with or poison simplified SPIR-V on disk.
+    /// A hasher for keys of `domain`. Mixes distinct isolation tags when
+    /// `METAL2VULKAN_DISABLE_SPIRV_SIMPLIFY` or `METAL2VULKAN_DISABLE_NATIVE_SPIRV` is active so
+    /// toggled artifacts never collide with or poison default SPIR-V on disk.
     pub(crate) fn new(domain: &[u8]) -> KeyHasher {
-        Self::with_simplify(domain, !crate::env_vars::disable_spirv_simplify())
+        Self::with_modes(
+            domain,
+            !crate::env_vars::disable_spirv_simplify(),
+            !crate::env_vars::disable_native_spirv(),
+        )
     }
 
-    /// A hasher for keys of `domain` under explicit `simplify_enabled` mode.
+    /// A hasher for keys of `domain` under explicit `simplify_enabled` mode (native SPIR-V on).
+    #[cfg(test)]
     pub(crate) fn with_simplify(domain: &[u8], simplify_enabled: bool) -> KeyHasher {
+        Self::with_modes(domain, simplify_enabled, true)
+    }
+
+    /// A hasher for keys of `domain` under explicit `simplify_enabled` and `native_spirv` modes.
+    pub(crate) fn with_modes(
+        domain: &[u8],
+        simplify_enabled: bool,
+        native_spirv: bool,
+    ) -> KeyHasher {
         let mut h = Sha256::new();
         h.update(domain);
         h.update([0]);
         h.update(SEMANTICS_VERSION.to_le_bytes());
         if !simplify_enabled {
             h.update(b"no-spirv-simplify");
+        }
+        if !native_spirv {
+            h.update(b"portable-spirv-cross");
         }
         KeyHasher(h)
     }
@@ -541,6 +558,14 @@ mod simplify_key_tests {
         assert_ne!(
             enabled_pipe, disabled_pipe,
             "disabling SPIR-V simplify must produce a distinct pipeline cache key"
+        );
+
+        let native_fn = KeyHasher::with_modes(b"metal2vulkan.fn", true, true).finish();
+        let portable_fn = KeyHasher::with_modes(b"metal2vulkan.fn", true, false).finish();
+        assert_eq!(default_fn, native_fn);
+        assert_ne!(
+            native_fn, portable_fn,
+            "disabling native SPIR-V must produce a distinct translation cache key"
         );
     }
 }

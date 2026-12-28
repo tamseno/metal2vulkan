@@ -128,11 +128,15 @@ fn bump(n: &mut u32) -> u32 {
 /// Serialize `m`, link it with [`link_all`], and require `spirv-val` to accept it under Vulkan
 /// 1.2 and 1.3 with exactly the relaxations its requirements enable. Returns the linked words.
 pub(super) fn assert_spirv_valid(m: TypedModule) -> Vec<u32> {
+    validate_for(m, false)
+}
+
+fn validate_for(m: TypedModule, native: bool) -> Vec<u32> {
     let mut meter = crate::budget::Meter::new(&crate::budget::Budget::default());
     if let Err(e) = crate::spirv::verify::check_structure(&m, &mut meter) {
         panic!("the owned verifier rejected a builder module: {e}");
     }
-    let r = serialize(m).expect("serialize");
+    let r = super::serialize_for(m, native).expect("serialize");
     let words = relocate(&r, &link_all(&r)).expect("relocate");
     if let Err(e) = crate::spirv::requirements::tests::check_against_registry(&r.requirements) {
         panic!(
