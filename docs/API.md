@@ -72,6 +72,13 @@ driver's identity. Three ways to get one:
   device's version, to chain the create info.
 - Build one field by field.
 
+No Vulkan query states a driver's faults. One the translator can keep clear of is a field for the
+consumer that knows its driver to have it: `quantize_to_f16_unusable`, false unless set, says that
+a module holding `OpQuantizeToF16` may end the process in the driver's compiler (reported of
+NVIDIA's 528.24 and 536.25 on a Tesla P4, [issue
+154](https://github.com/steelbrain/metal2vulkan/issues/154)). A device without `shaderFloat16` then
+rounds a `half` by integer arithmetic. The runtime sets it by its driver-bug table.
+
 ```rust
 let description = DeviceDescription::from_khronos_json(&json, None)?;
 let device = Device::from_queries(description)?;
@@ -390,11 +397,13 @@ the runtime's, the command line's, the compile worker's and every validation too
   invocation's index in its Vulkan dispatch, `((wz * ny + wy) * nx + wx) * n` plus its
   `LocalInvocationIndex` (`n` the workgroup's invocations), counted in 32 bits. The consumer
   supplies `count * slot_bytes` bytes for each dispatch of `count` invocations, and keeps a
-  dispatch's invocations under `2^32`. Such a kernel's `PushField::GroupCountsAddress` is 0 for
-  a dispatch whose counts the consumer knows. For an indirect one, whose counts it does not, it
-  dispatches `D` by 1 by 1 workgroups, `D` as many as its memory holds slots for and at most
-  65,535, and pushes the address of the three counts: workgroup `w` runs the threadgroups `w`,
-  `w + D`, `w + 2D` and on. The memory needs no zeros: Metal's private memory is
+  dispatch's invocations under `2^32`. Such a kernel declares `SpecKey::CountedGroups`, default
+  false, which every dispatch whose counts the consumer knows runs under, its
+  `PushField::GroupCountsAddress` 0. For an indirect one, whose counts it does not, it makes a
+  pipeline with the constant true, dispatches `D` by 1 by 1 workgroups, `D` as many as its memory
+  holds slots for and at most 65,535, and pushes the address of the three counts: workgroup `w`
+  runs the threadgroups `w`, `w + D`, `w + 2D` and on. The two are apart so that a direct
+  dispatch's pipeline has no loop around the kernel. The memory needs no zeros: Metal's private memory is
   undefined until the thread writes it. Every precision note is
   static there: no constant or variant decides one. So far they lower a kernel that reaches memory
   through its buffer slots and the device addresses it loads (an argument buffer's pointer
@@ -410,9 +419,10 @@ the runtime's, the command line's, the compile worker's and every validation too
   constant 0 (element `first + min(l, max(n, 1) - 1)` of set 1's storage-image array where the
   level `l` is below the bound texture's level count `n`, `PushField::TextureLevels`, and
   `first` its run's first element, `PushField::TextureLevelBase`:
-  [RESOURCE-ID.md](RESOURCE-ID.md)) and its argument buffers' textures so (the same of the level count
-  and run in the texture's entry of the table at `PushField::HandleLevels`, which the consumer writes
-  before it launches the function), reads, writes and updates atomically its texture buffers, slots and
+  [RESOURCE-ID.md](RESOURCE-ID.md)) and its argument buffers' textures so (the same by the last level
+  and the run in the texture's entry of the table at `PushField::HandleLevels`, which the consumer
+  writes before it launches the function (`resource_word::HandleLevels`: the last level from bit
+  `LAST_SHIFT`), but level 0, which is the element at the handle's index), reads, writes and updates atomically its texture buffers, slots and
   argument buffers' members alike (a uniform texel buffer where it reads one, a storage texel
   buffer where it writes one, the element of set 1's texel-buffer array at its ID's index; where
   the ID's word names a format the profile holds as words for the usage its bit 11 tells,
@@ -452,14 +462,17 @@ the runtime's, the command line's, the compile worker's and every validation too
   one topology. A kernel's
   `compute_command`, its `set_kernel_buffer`, `set_threadgroup_memory_length`,
   `concurrent_dispatch_threadgroups`, `concurrent_dispatch_threads`, `set_stage_in_region`,
-  `set_barrier`, `clear_barrier`, `copy_command` and `reset` write the records
-  `pipeline::IndirectDispatchLayout` states, and what a pipeline or the command stream holds of them
+  `set_barrier`, `clear_barrier`, `set_compute_pipeline_state`, `copy_command` and `reset` write the
+  records `pipeline::IndirectDispatchLayout` states, and what a pipeline or the command stream holds of them
   the module states: each threadgroup size (`RuntimeFact::EncodedDispatch`), each threadgroup memory
   length (`RuntimeFact::EncodedThreadgroupMemory`), none where the kernel finds it as it runs, and a
-  barrier (`RuntimeFact::EncodedBarrier`). A kernel that copies dispatches states
+  barrier (`RuntimeFact::EncodedBarrier`). A command's pipeline state is the low word of the 8 bytes
+  a `compute_pipeline_state` member holds, written at `IndirectDispatchLayout::state`: a number the
+  consumer gives each state, never 0, of which it finds the pipeline. A kernel that writes one
+  states `RuntimeFact::EncodedDispatchState`. A kernel that copies dispatches states
   `RuntimeFact::DispatchCopies`: the consumer gives the copy what it keeps of the source beside its
   record. Any other
-  indirect-command operation, a compute command's pipeline state and a vertex or fragment
+  indirect-command operation, a render command's pipeline state and a vertex or fragment
   function's compute command among them, is
   `Unsupported{GpuEncodedIndirectCommands}`. A render pipeline state made with
   `support_indirect_command_buffers` compiles its vertex function under
@@ -500,7 +513,8 @@ the runtime's, the command line's, the compile worker's and every validation too
   one workgroup a command, writes each command's counts, or 0 for one outside the range, into the
   parameter block `pipeline::RangeDispatches` lays out; and where commands are of several
   threadgroup sizes, 0 too for a command whose record holds another size than the block's
-  (`RangeDispatches::SIZE_AT`).
+  (`RangeDispatches::SIZE_AT`), and where they are of several pipeline states, for one that names
+  another state than the block's (`RangeDispatches::STATE_AT`).
   A buffer of mesh draws holds the records `pipeline::IndirectMeshLayout` states, which a host
   writes, or a function of a `render_command`'s `draw_mesh_threadgroups`, `draw_mesh_threads`,
   `set_object_buffer`, `set_mesh_buffer`, `set_fragment_buffer` and `reset`: the header's mark tells
@@ -622,7 +636,8 @@ println!("  Metal properties: {:?}", device.metal_properties());
 - `metal_properties()`: the answers to the guest's device queries (thread execution width,
   threadgroup limits, argument-buffer and read-write texture tiers, ...).
 - `profile().fingerprint()`: a hash of every profile field. Every cache key
-  includes it, so an artifact never serves another device. Facts that follow the machine's memory
+  includes it, so an artifact never serves another device; `quantize_to_f16_unusable` moves it where
+  it is true. Facts that follow the machine's memory
   (`DeviceDescription::allocation`: `maxMemoryAllocationSize`, `maxBufferSize`) are not profile
   fields, so two machines that differ only there share artifacts.
 - `profile().spirv_validation()`: the `spirv-val` environments and relaxations every module for
@@ -648,7 +663,8 @@ operand `fmin`, `fmax`, `min3`, `max3`, `clamp` and `saturate` pick beside a NaN
 zeros, a `half` read from its bits, which is the device's widening on every device (a NaN's
 bits, and a denormal on a device that may flush 16-bit ones), and a `half` rounded from a value
 below the smallest normal `half` on a device without `shaderFloat16` (its `OpQuantizeToF16`'s
-zero) are the device's, each recorded as a precision note.
+zero; Metal's value where the description says that instruction is unusable) are the device's, each
+recorded as a precision note.
 
 ## 2. A library
 
@@ -1432,9 +1448,15 @@ Where Metal's rules differ from Vulkan's, the pipeline gives Metal's answer:
   (`Unsupported{Format}` at color attachment 0, naming its cause
   `FormatCause::ExtendedRangeCoverage`): the function writes raw texels or codes there, whose alpha
   the device's coverage cannot read.
+  `RGBX8Unorm`, `RGBX16Float` and `RGBX32Float` (`metal::format::x_channel_renders`) render
+  into their RGBA twins (`ColorForm::XChannel`). Stores and clears copy green to X; a mask of
+  alpha alone writes nothing. A blend reads destination alpha as one. Where it needs source
+  alpha, a second output supplies it (`dualSrcBlend` and the attachment limit); a three-component
+  source supplies one. The translator refuses an attachment read (`FormatCause::XChannelRead`),
+  an unrepresentable blend (`XChannelBlend`) or alpha to coverage over color 0 (`XChannelCoverage`).
   `alphaToOneEnabled` over a color attachment 0 whose image does not hold Metal's alpha as its own
   alpha (an extended-range format, a word attachment with an alpha field, `ARGB8Unorm`, `A8Unorm`
-  held in red) is the fragment function's: `LoweringInputs::opaque_color` makes it take color 0's
+  held in red or a renderable RGBX format) is the fragment function's: `LoweringInputs::opaque_color` makes it take color 0's
   alpha as one before it converts, rotates or blends, the attachment's blend factors are those of a
   source alpha of one, `GraphicsState::alpha_to_one` is false, and the device needs no `alphaToOne`.
   A `BGR10_XR_sRGB` attachment uses the same UNORM image as `BGR10_XR`. Clears and stores
@@ -3799,7 +3821,10 @@ Probed, the RTX 5080 Laptop GPU hung at 48 KiB and the RTX 3090 at
 - `metal2vulkan-degrade-native-half-quantize` (precision). `PrecisionNote::NativeHalfQuantize`:
   Native half rounding (a quantize): the module rounds a `half` result it computes in `float` (a
   `half` operation's, a function's, a conversion from `float`'s, a texel's) by the device's
-  `OpQuantizeToF16` alone, on every device without `shaderFloat16`, its quantize measured or not: a
+  `OpQuantizeToF16` alone, on every device without `shaderFloat16`, its quantize measured or not,
+  but one whose description says the instruction is unusable
+  (`DeviceDescription::quantize_to_f16_unusable`), which rounds by integer arithmetic to Metal's
+  value and records `native-nan-encoding` alone: a
   value below the smallest normal `half` may round to a zero where Metal answers the half denormal
   (or `2^-14`, from just below it). Where the rounding's input is a zero or too small for a normal
   `half`, the result may be either zero, so a negative zero may come out positive, as the SPIR-V
@@ -3829,7 +3854,9 @@ Probed, the RTX 5080 Laptop GPU hung at 48 KiB and the RTX 3090 at
   containment check and the choice among a pointer's candidate buffers too), on every device,
   since the encode is
   the device's narrowing (its conversion with `shaderFloat16`, `PackHalf2x16` without): a NaN's
-  bits the device's, where Metal keeps a `half` NaN's sign and payload. And wherever the entry
+  bits the device's, where Metal keeps a `half` NaN's sign and payload. And wherever a `half` is
+  rounded by integer arithmetic (`DeviceDescription::quantize_to_f16_unusable`): a NaN keeps its
+  `float` bits, where Metal widens the `half` NaN to `0x7fc00000`. And wherever the entry
   reaches a `float` constant whose bits are a signalling NaN (every exponent bit set, the quiet bit
   clear, a nonzero payload), whether the program wrote it or Metal's compiler left it deciding an
   `fadd`, `fsub`, `fmul`, `fdiv` or fused multiply-add whose other operands only the run knows:

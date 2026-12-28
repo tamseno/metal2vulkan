@@ -223,7 +223,10 @@ impl ObservedVariants {
         let Some(body) = bytes.get(..body_len) else {
             return out;
         };
-        let Some(tail) = bytes.get(body_len..).and_then(|s| <[u8; 8]>::try_from(s).ok()) else {
+        let Some(tail) = bytes
+            .get(body_len..)
+            .and_then(|s| <[u8; 8]>::try_from(s).ok())
+        else {
             return out;
         };
         if u64::from_le_bytes(tail) != checksum(body) {
@@ -2382,9 +2385,7 @@ impl Caches {
             pending: Mutex::new(Pending::new(PENDING_BYTES)),
             given_up: AtomicBool::new(false),
             stages_used: stage::Used::default(),
-            observed_variants: Mutex::new(
-                dir.map(ObservedVariants::load).unwrap_or_default(),
-            ),
+            observed_variants: Mutex::new(dir.map(ObservedVariants::load).unwrap_or_default()),
             backs: crate::render::warm::Book::default(),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             writes_stalled: AtomicBool::new(false),

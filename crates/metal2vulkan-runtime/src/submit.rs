@@ -1294,8 +1294,6 @@ pub(crate) struct Staged {
     /// The segment's copies that go ahead of `before` and `command` (`crate::joined`), with them or
     /// not at all.
     pub(crate) ahead: Option<vk::CommandBufferSubmitInfo<'static>>,
-    /// The segment copies into a texture with a depth aspect (`Segment::depth_copied`).
-    pub(crate) depth_copied: bool,
     pub(crate) signals: Vec<vk::SemaphoreSubmitInfo<'static>>,
     pub(crate) segment: Option<(u64, usize)>,
     pub(crate) counted: Vec<(Arc<EventInner>, u64)>,
@@ -1360,27 +1358,14 @@ impl Info<'_> {
 /// The submit infos of a submission's segments, in order: a segment that waits on nothing joins
 /// the info before it where that one signals nothing, so only a signal, or a wait (a sparse
 /// bind's, or an `acquire_drawable` binary semaphore wait), starts a
-/// new one, and a segment that copies into a texture with a depth aspect where a command buffer
-/// goes before it in the info. The GPU runs the command buffers of one info in order, as it runs
+/// new one. The GPU runs the command buffers of one info in order, as it runs
 /// those of consecutive infos, and a driver may pay for each info: the UHD 630's paid about 160 us
 /// apiece, measured with a probe build of the runtime.
-///
-/// NVIDIA's driver (620.85.02 on an RTX 3090, 615.71.09 on an RTX 5080 Laptop GPU) tests a draw
-/// against the coarse depth an earlier command buffer of the same info left, by a clear, a load
-/// operation's clear or a draw, where the draw's own command buffer copied over that depth first:
-/// the draw loses the pixels the copied depths pass, and the depths read back right. No barrier,
-/// layout or image flag cures it. Right are the copy in the earlier writer's command buffer, a
-/// draw in a command buffer after the copy's, so that an upload, which draws nothing, needs no
-/// info of its own, and the copy in a later info of the same call.
 pub(crate) fn infos(segments: &[Staged]) -> Vec<Info<'_>> {
     let mut infos: Vec<Info<'_>> = Vec::with_capacity(1);
     for staged in segments {
         match infos.last_mut() {
-            Some(last)
-                if staged.waits.is_empty()
-                    && last.signals.is_empty()
-                    && !(staged.depth_copied && !last.commands.is_empty()) =>
-            {
+            Some(last) if staged.waits.is_empty() && last.signals.is_empty() => {
                 last.commands.extend(staged.commands());
                 last.signals = &staged.signals;
             }
@@ -1816,9 +1801,13 @@ impl Work {
         replace: Replace,
         skip_zero: bool,
     ) -> Result<(), Error> {
-        self.record_upload(core, Some(stage), [Held::Texture(image)], skip_zero, |_, upload| {
-            upload.replace(core, replace)
-        })
+        self.record_upload(
+            core,
+            Some(stage),
+            [Held::Texture(image)],
+            skip_zero,
+            |_, upload| upload.replace(core, replace),
+        )
     }
 
     /// The work lock, once the uploads not yet submitted have room for a call: where they are full
@@ -2991,7 +2980,8 @@ impl WorkState {
                     _ => None,
                 };
                 let skip_zero = skip_seq.is_some();
-                let will_skip = skip_zero && image.is_single_subresource() && image.is_fresh_plain();
+                let will_skip =
+                    skip_zero && image.is_single_subresource() && image.is_fresh_plain();
                 // One an upload copied to or from was moved before its copy, and is held.
                 if let Some(homing) = image.homing(skip_zero) {
                     if let (true, Some(seq)) = (will_skip, skip_seq) {
@@ -4297,7 +4287,6 @@ pub(crate) fn stage(
         command: segment.command.map(info),
         before: segment.before.iter().copied().map(info).collect(),
         ahead: segment.ahead.map(info),
-        depth_copied: segment.depth_copied,
         segment: Some(at),
         ..Staged::default()
     };
@@ -4897,12 +4886,12 @@ fn submit(
             && !homes.is_empty()
             && homes.iter().all(|home| {
                 home.zero.as_ref().is_none_or(|z| {
-                    z.home
-                        .dst_stage_mask
-                        .contains(vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST)
-                        && z.home.dst_access_mask.contains(
-                            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
-                        )
+                    z.home.dst_stage_mask.contains(
+                        vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST,
+                    ) && z
+                        .home
+                        .dst_access_mask
+                        .contains(vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE)
                 })
             });
         if !pure_layout_home && !cleared_home && !host_in_replace {
@@ -5192,9 +5181,7 @@ fn submit(
                                                 Reach::Host,
                                             );
                                             core.counters.count(Metric::UploadBarriers);
-                                            upload
-                                                .ended(core)
-                                                .map(|upload| (upload, barriers + 1))
+                                            upload.ended(core).map(|upload| (upload, barriers + 1))
                                         });
                                         match recorded {
                                             Ok((mut upload, barriers)) => {
@@ -5655,12 +5642,8 @@ mod pure_layout_home_gpu_tests {
     fn pure_layout_home_skips_duplicate_trailing_submit_barrier_and_renders_exact() {
         each_device(|name, _, device| {
             let queue = device.new_command_queue(4).expect("queue");
-            let mut desc = TextureDescriptor::new(
-                TextureType::Type2D,
-                PixelFormat::RGBA8Unorm,
-                16,
-                16,
-            );
+            let mut desc =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 16, 16);
             desc.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
             let before = device.counters().metrics();
             // Fresh texture cleared whole via LoadAction::Clear -> zero skipped, upload only
@@ -5699,7 +5682,11 @@ mod pure_layout_home_gpu_tests {
                 0,
             )
             .expect("read");
-            assert_eq!(px, [0u8, 255, 0, 255].repeat(16 * 16), "{name}: clear pixels");
+            assert_eq!(
+                px,
+                [0u8, 255, 0, 255].repeat(16 * 16),
+                "{name}: clear pixels"
+            );
         });
     }
 }

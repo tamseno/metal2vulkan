@@ -3240,7 +3240,9 @@ impl Pool {
                 len,
             }));
         }
-        let base = allocation.take(want, self.unit_len(store.class())).unwrap_or(0);
+        let base = allocation
+            .take(want, self.unit_len(store.class()))
+            .unwrap_or(0);
         let memory =
             allocation
                 .carve(base)

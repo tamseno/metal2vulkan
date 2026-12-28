@@ -101,7 +101,7 @@ use metal2vulkan::pipeline::{
 };
 use metal2vulkan::Budget;
 use std::ffi::CStr;
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// The stages of the layout's one push range, which every `vkCmdPushConstants` names: a
@@ -113,8 +113,7 @@ pub(crate) const PUSH_STAGES: vk::ShaderStageFlags = vk::ShaderStageFlags::ALL;
 /// A cheap handle: clones share one state. A command buffer that dispatches with it keeps it until
 /// it retires. States of one content (the kernel, its constant values and linked functions, and
 /// the descriptor's fields that change the compile) share its translation and `VkPipeline`s;
-/// each numbers its own samplers. It answers no `gpuResourceID`, which Metal's state has
-/// (`MTLComputePipelineState.gpuResourceID`).
+/// each numbers its own samplers.
 #[derive(Clone)]
 pub struct ComputePipelineState {
     pub(crate) inner: Arc<PipelineInner>,
@@ -124,16 +123,18 @@ pub struct ComputePipelineState {
 /// consumer's pre-pass beside [`ComputePipelineState::prepare_dispatch`]
 /// ([`ComputePipelineState::dispatch_variant`]). Two keys are equal exactly when their
 /// dispatches run the same `VkPipeline`: of one compiled content, the same module, workgroup size,
-/// threadgroup memory lengths and, for a kernel that reaches an explicit imageblock, imageblock
-/// size. The states of one content share its `VkPipeline`s, so their
-/// keys compare equal; keys of different contents never do, on any device, even once one content
-/// is gone, so one memo serves every state.
+/// threadgroup memory lengths, for a kernel that reaches an explicit imageblock, imageblock size,
+/// and, for one whose private memory passes 16 KiB, both direct or both indirect. The states of one
+/// content share its `VkPipeline`s, so their keys compare equal; keys of different contents never
+/// do, on any device, even once one content is gone, so one memo serves every state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct DispatchVariant {
     content: u64,
     module: Module,
     local: [u32; 3],
     lengths: Lengths,
+    /// Its threadgroups are those a count the GPU alone reads names ([`Constant::CountedGroups`]).
+    counted: bool,
 }
 
 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -171,6 +172,7 @@ impl DispatchVariant {
             module: Module::Whole,
             local: [1, 1, 1],
             lengths: Lengths::default(),
+            counted: false,
         }
     }
 }
@@ -191,6 +193,18 @@ pub(crate) const VOTE_BYTES: u32 = 4;
 /// execution's shape (`crate::indirect`) name it by.
 pub(crate) static CONTENTS: AtomicU64 = AtomicU64::new(0);
 
+/// The word the next state made for indirect command buffers takes, which a command's record names
+/// it by (`IndirectDispatchLayout::state`): from 1, each once in the process.
+static COMMAND_WORDS: AtomicU32 = AtomicU32::new(1);
+
+/// The next of [`COMMAND_WORDS`] for a state made `for_commands`; 0 for any other.
+pub(crate) fn command_word(for_commands: bool) -> u32 {
+    match for_commands {
+        true => COMMAND_WORDS.fetch_add(1, Relaxed),
+        false => 0,
+    }
+}
+
 pub(crate) struct PipelineInner {
     /// The list that keeps it (`crate::kept`).
     kept_by: crate::kept::KeptBy,
@@ -200,8 +214,11 @@ pub(crate) struct PipelineInner {
     pub(crate) tag: AtomicU64,
     /// The samplers the state numbers and the indices the consumer gave them.
     pub(crate) numbered: Numbered,
-    /// The descriptor's `supportIndirectCommandBuffers`.
-    for_commands: bool,
+    /// The word a command's record names it by; 0 for a state made without the descriptor's
+    /// `supportIndirectCommandBuffers`.
+    command_word: u32,
+    /// The program asked for its ID ([`ComputePipelineState::gpu_resource_id`]).
+    named: OnceLock<()>,
     /// The descriptor of a state whose kernel is a function, and its content's key: what its
     /// variants are lowered from and kept under ([`PipelineInner::variant`]). `None` for a
     /// kernel the consumer compiled, which has none.
@@ -1190,6 +1207,10 @@ pub(crate) enum Constant {
     /// `LoweringInputs::texture_rows`, which runs only for a dispatch that binds a texture held as
     /// rows at a slot that may take them.
     TextureRows,
+    /// `CountedGroups`: 1 for the dispatches of a kernel with a private arena whose threadgroups
+    /// the GPU alone counts, an indirect one's or a command's of an indirect command buffer, which
+    /// run in rounds (`crate::arena`); 0 for a direct one's, whose pipeline has no loop of them.
+    CountedGroups,
 }
 
 /// Where each of `views` has its slot's bind offset among `fields` ([`Interface::view_words`]).
@@ -1568,7 +1589,8 @@ fn state_of(
             compiled,
             tag: AtomicU64::new(0),
             numbered,
-            for_commands,
+            command_word: command_word(for_commands),
+            named: OnceLock::new(),
             source,
             taken: Mutex::new(LastUsed::new(MEMO_ENTRIES)),
             commands: Made::default(),
@@ -1753,8 +1775,8 @@ impl Compiled {
             }
             let _ = compiled.lower(Module::Partial, need);
         }
-        compiled.main = compiled.main_key(descriptor);
-        compiled.ragged = compiled.ragged_key(descriptor);
+        compiled.main = compiled.main_key(descriptor, made_for.records);
+        compiled.ragged = compiled.ragged_key(descriptor, made_for.records);
         if let StageSource::Function(function) = &descriptor.kernel {
             compiled.linked = function.linked.clone();
         }
@@ -1788,30 +1810,42 @@ impl Compiled {
     /// `[[max_total_threads_per_threadgroup(n)]]`, which alone brings Metal's answer below its
     /// 1024; the device's own limit is no declared bound. Its whole grids, threadgroup
     /// dispatches and indirect dispatches of that size run the plain module's
-    /// (`encoder::decide`); none where the module takes a threadgroup memory length or an
+    /// (`encoder::decide`), but a kernel's with a private arena run its indirect ones on a variant
+    /// of their own ([`Constant::CountedGroups`]), which is the main one of a content for commands
+    /// (`records`); none where the module takes a threadgroup memory length or an
     /// imageblock size from the encoder.
-    fn main_key(&self, descriptor: &ComputePipelineDescriptor) -> Option<DispatchVariant> {
+    fn main_key(
+        &self,
+        descriptor: &ComputePipelineDescriptor,
+        records: bool,
+    ) -> Option<DispatchVariant> {
         let (module, size) = match &self.form {
             Form::Tiled => (Module::Tiles, [GRID_TILE_THREADS, 1, 1]),
             Form::Square => (Module::Whole, SQUARE),
             Form::Sized => {
                 let size = self.declared_size(descriptor)?;
-                let (_, key) = self.sized_key(Dispatch::Threadgroups([1; 3]), size)?;
+                let (_, key) = self.sized_key(Dispatch::Threadgroups([1; 3]), size, records)?;
                 return Some(key);
             }
         };
-        let lengths = Lengths::zeros(self.whole.interface.threadgroups.len());
-        Some(self.dispatch_key(module, size, lengths))
+        let interface = &self.whole.interface;
+        let lengths = Lengths::zeros(interface.threadgroups.len());
+        let counted = records && interface.private_arena.is_some();
+        Some(self.dispatch_key(module, size, lengths, counted))
     }
 
     /// The key of an observing kernel's ragged grids at the size of its main pipeline
     /// ([`Compiled::main_key`]): its partial-threadgroups variant's, where the content has it
     /// and the variant takes that size, under the main pipeline's condition; none where it would
     /// run that variant on emulated SIMD groups, which its first need makes.
-    fn ragged_key(&self, descriptor: &ComputePipelineDescriptor) -> Option<DispatchVariant> {
+    fn ragged_key(
+        &self,
+        descriptor: &ComputePipelineDescriptor,
+        records: bool,
+    ) -> Option<DispatchVariant> {
         let size = self.declared_size(descriptor)?;
         let ragged = Dispatch::Threads(size.map(|axis| axis.saturating_add(1)));
-        let (module, key) = self.sized_key(ragged, size)?;
+        let (module, key) = self.sized_key(ragged, size, records)?;
         (module == Module::Partial).then_some(key)
     }
 
@@ -1833,14 +1867,22 @@ impl Compiled {
     }
 
     /// The module `dispatch` runs at `size`, the one its kernel declares
-    /// ([`Compiled::declared_size`]), and its key, decided as the dispatch decides them.
-    fn sized_key(&self, dispatch: Dispatch, size: [u32; 3]) -> Option<(Module, DispatchVariant)> {
+    /// ([`Compiled::declared_size`]), and its key, decided as the dispatch decides them, a
+    /// command's of an indirect command buffer where `records`.
+    fn sized_key(
+        &self,
+        dispatch: Dispatch,
+        size: [u32; 3],
+        records: bool,
+    ) -> Option<(Module, DispatchVariant)> {
         let set = Sizes {
             lengths: &[],
             imageblock: [1, 1],
         };
-        let (_, module, local, lengths) = self.dispatched(dispatch, size, set, Need::Key)?;
-        Some((module, self.dispatch_key(module, local, lengths)))
+        let (kernel, module, local, lengths, counted) =
+            self.dispatched(dispatch, size, set, Need::Key)?;
+        let counted = counted || records && kernel.interface.private_arena.is_some();
+        Some((module, self.dispatch_key(module, local, lengths, counted)))
     }
 
     /// The content of `whole`, its form, notes and Metal's answers, counted live, with no variant
@@ -2457,6 +2499,7 @@ pub(crate) fn interface(
             SpecKey::TextureRows {
                 stage: Stage::Kernel,
             } => Constant::TextureRows,
+            SpecKey::CountedGroups => Constant::CountedGroups,
             _ => return Err(KernelInputKind::Specialization),
         };
         constants.push((constant.id, set));
@@ -2799,6 +2842,8 @@ impl ComputePipelineState {
     /// ([`new_compute_pipeline_state`](crate::Device::new_compute_pipeline_state)). A state with
     /// none makes nothing here. A kernel past the stage bound makes its main pipeline at the
     /// creation, so that the stage bound's refusal is the creation's, and makes nothing here.
+    /// A state made with `supportIndirectCommandBuffers` whose kernel's private memory passes
+    /// 16 KiB makes here the main pipeline of its commands too, where its descriptor holds one.
     ///
     /// It returns at once where the pipeline is made, or another thread is making it, so a
     /// second call does not make it again. A call while a texture of `BGRA10_XR` or
@@ -2825,6 +2870,13 @@ impl ComputePipelineState {
         let compiled = &self.inner.compiled;
         compiled.finish()?;
         let interface = &compiled.whole.interface;
+        // The commands of a kernel with a private arena run in rounds, on pipelines no dispatch of
+        // the encoder makes.
+        if self.support_indirect_command_buffers() && interface.private_arena.is_some() {
+            if let Some(commands) = self.inner.commands_content(false)? {
+                commands.finish()?;
+            }
+        }
         let reads = interface.extended_slots != 0 || interface.handle_float_images;
         if self.inner.extended() || !reads || !compiled.core.extended(true) {
             return Ok(());
@@ -2910,16 +2962,17 @@ impl ComputePipelineState {
             lengths: threadgroup_memory_lengths,
             imageblock: imageblock_size,
         };
-        let Some((kernel, module, local, lengths)) =
+        let Some((kernel, module, local, lengths, counted)) =
             compiled.dispatched(dispatch, size, set, Need::Prepare(self.inner.descriptor()))
         else {
             return Ok(made() > before);
         };
         let core = &compiled.core;
-        let variant = compiled.dispatch_key(module, local, lengths);
+        let variant = compiled.dispatch_key(module, local, lengths, counted);
         if matches!(compiled.first_use(variant), FirstUse::Variant) && !kernel.is_heavy() {
             if let Some(shape) = observed_shape_of(variant) {
-                core.caches.record_observed_variant(kernel.module_key, shape);
+                core.caches
+                    .record_observed_variant(kernel.module_key, shape);
             }
         }
         match kernel.make_ahead(core, variant, VariantStart::Ahead) {
@@ -2976,9 +3029,9 @@ impl ComputePipelineState {
             lengths: threadgroup_memory_lengths,
             imageblock: imageblock_size,
         };
-        let (kernel, module, local, lengths) =
+        let (kernel, module, local, lengths, counted) =
             compiled.dispatched(dispatch, size, set, Need::Key)?;
-        let variant = compiled.dispatch_key(module, local, lengths);
+        let variant = compiled.dispatch_key(module, local, lengths, counted);
         Some((variant, kernel.is_made(&variant)))
     }
 
@@ -3044,7 +3097,31 @@ impl ComputePipelineState {
     /// other, and runs the commands of an indirect command buffer
     /// ([`ComputeCommandEncoder::execute_commands_in_buffer`](crate::ComputeCommandEncoder::execute_commands_in_buffer)).
     pub fn support_indirect_command_buffers(&self) -> bool {
-        self.inner.for_commands
+        self.inner.command_word != 0
+    }
+
+    /// `gpuResourceID`: what a program writes into an argument buffer's `compute_pipeline_state`
+    /// member for a kernel to give commands of an indirect command buffer
+    /// (`compute_command::set_compute_pipeline_state`). A number that no other state made for
+    /// indirect command buffers has in the process, a [`RenderPipelineState`](crate::RenderPipelineState)
+    /// among them; 0 for a state made without `supportIndirectCommandBuffers`, which no command
+    /// takes.
+    ///
+    /// A command whose state a kernel sets runs under a state whose ID was asked for before its
+    /// execution was encoded. As with Metal, the program keeps the state until the
+    /// command buffers that run it have completed. A state made again in a later process has
+    /// another ID.
+    pub fn gpu_resource_id(&self) -> u64 {
+        let inner = &self.inner;
+        if let (true, Some(indirect)) = (inner.command_word != 0, &inner.core().indirect) {
+            inner.named.get_or_init(|| indirect.named_states.add(self));
+        }
+        u64::from(inner.command_word)
+    }
+
+    /// The word a command's record names it by (`IndirectDispatchLayout::state`).
+    pub(crate) fn command_word(&self) -> u32 {
+        self.inner.command_word
     }
 
     /// No Metal counterpart: bitmasks `(used, writable)` of buffer slots (`0..31`) that dispatches
@@ -3217,7 +3294,8 @@ impl ComputePipelineState {
                 compiled: Arc::new(compiled),
                 tag: AtomicU64::new(0),
                 numbered: Numbered::default(),
-                for_commands: false,
+                command_word: 0,
+                named: OnceLock::new(),
                 commands: Made::default(),
                 source: None,
                 taken: Mutex::new(LastUsed::new(MEMO_ENTRIES)),
@@ -3387,6 +3465,11 @@ fn module_from_u8(tag: u8) -> Option<Module> {
     }
 }
 
+// Dispatches counted by the GPU may need their own rounds. Keep that
+// specialization in the advisory key too. The low tags are unchanged,
+// and an older reader skips the unknown high tags.
+const OBSERVED_COUNTED: u8 = 0x80;
+
 /// Converts a [`DispatchVariant`] into an advisory [`ObservedShape`], or `None` if it takes more
 /// than [`MAX_OBSERVED_LENGTHS`] dynamic threadgroup-memory arguments.
 fn observed_shape_of(variant: DispatchVariant) -> Option<ObservedShape> {
@@ -3399,7 +3482,7 @@ fn observed_shape_of(variant: DispatchVariant) -> Option<ObservedShape> {
         *dst = src;
     }
     Some(ObservedShape {
-        module: module_to_u8(variant.module),
+        module: module_to_u8(variant.module) | (u8::from(variant.counted) * OBSERVED_COUNTED),
         local: variant.local,
         imageblock: variant.lengths.imageblock,
         lengths_len: slice.len() as u8,
@@ -3456,7 +3539,11 @@ impl Compiled {
         let max_shared = core.limits.max_shared_memory;
         let shapes = core.caches.observed_variants(kernel.module_key);
         for obs in shapes {
-            let Some(module) = module_from_u8(obs.module) else {
+            let counted = obs.module & OBSERVED_COUNTED != 0;
+            if counted && kernel.interface.private_arena.is_none() {
+                continue;
+            }
+            let Some(module) = module_from_u8(obs.module & !OBSERVED_COUNTED) else {
                 continue;
             };
             match expected {
@@ -3503,7 +3590,7 @@ impl Compiled {
             else {
                 continue;
             };
-            let variant = self.dispatch_key(module, obs.local, lengths);
+            let variant = self.dispatch_key(module, obs.local, lengths, counted);
             if self.main == Some(variant) || self.ragged == Some(variant) {
                 continue;
             }
@@ -3633,7 +3720,8 @@ impl Compiled {
     }
 
     /// The key of the dispatches that run `module` at workgroup size `local` with threadgroup
-    /// memory `lengths`: its [`DispatchVariant`]. An observing kernel's ragged grids have one
+    /// memory `lengths`, their threadgroups counted by the GPU alone where `counted`: its
+    /// [`DispatchVariant`]. An observing kernel's ragged grids have one
     /// module there, [`Module::Partial`], whether the size runs that variant or it on emulated
     /// SIMD groups: the size decides which, so no two pipelines share a key, and a key read before
     /// the variant is lowered, which alone says which sizes it runs, is the key read after.
@@ -3642,28 +3730,31 @@ impl Compiled {
         module: Module,
         local: [u32; 3],
         lengths: Lengths,
+        counted: bool,
     ) -> DispatchVariant {
         DispatchVariant {
             content: self.id,
             module: module.keyed(),
             local,
             lengths,
+            counted,
         }
     }
 
     /// What a dispatch of `dispatch` at threadgroup size `size`, with the encoder's threadgroup
     /// memory lengths and imageblock size `set`, runs, decided as the dispatch decides it: its
-    /// kernel, its module, its workgroup size and its kernel's threadgroup memory lengths and
-    /// imageblock size. None where the dispatch refuses its threadgroup size, its variant or its
-    /// threadgroup memory, where the encoder refuses the imageblock size of a kernel that reaches
-    /// one, or where it records nothing (a grid with no threads, a kernel that writes no memory).
+    /// kernel, its module, its workgroup size, its kernel's threadgroup memory lengths and
+    /// imageblock size, and whether it runs in rounds ([`Constant::CountedGroups`]). None where the
+    /// dispatch refuses its threadgroup size, its variant or its threadgroup memory, where the
+    /// encoder refuses the imageblock size of a kernel that reaches one, or where it records
+    /// nothing (a grid with no threads, a kernel that writes no memory).
     fn dispatched(
         &self,
         dispatch: Dispatch,
         size: [u32; 3],
         set: Sizes<'_>,
         need: Need<'_>,
-    ) -> Option<(&Kernel, Module, [u32; 3], Lengths)> {
+    ) -> Option<(&Kernel, Module, [u32; 3], Lengths, bool)> {
         let interface = &self.whole.interface;
         if size_checked(interface, size).is_err() || !interface.has_effects {
             return None;
@@ -3679,7 +3770,8 @@ impl Compiled {
         let (choice, module, kernel) = decide(self, direct, size, need).ok()?;
         let lengths =
             threadgroup_memory(kernel, set, choice.local, (self.static_length(), max)).ok()?;
-        Some((kernel, module, choice.local, lengths))
+        let counted = kernel.interface.private_arena.is_some() && direct.is_none();
+        Some((kernel, module, choice.local, lengths, counted))
     }
 }
 
@@ -3815,13 +3907,14 @@ impl Kernel {
     }
 
     /// [`pipeline`](Self::pipeline) of the variant of `content` that runs `module` at workgroup size
-    /// `local`, for a kernel that takes no threadgroup memory argument and no imageblock, whose
-    /// variants differ in nothing else: where one of its cells holds it and its threadgroup takes
-    /// at most `max` bytes of memory. `None` elsewhere: its whole key looks it up.
+    /// `local`, in rounds where `counted`, for a kernel that takes no threadgroup memory argument
+    /// and no imageblock, whose variants differ in nothing else: where one of its cells holds it
+    /// and its threadgroup takes at most `max` bytes of memory. `None` elsewhere: its whole key
+    /// looks it up.
     #[inline]
     pub(crate) fn bare_in_cells(
         &self,
-        (content, module, local): (u64, Module, [u32; 3]),
+        (content, module, local, counted): (u64, Module, [u32; 3], bool),
         max: u32,
     ) -> Option<Twins> {
         let interface = &self.interface;
@@ -3831,7 +3924,10 @@ impl Kernel {
         }
         (self.variants.cells.iter())
             .map_while(OnceLock::get)
-            .find(|(key, _)| (key.content, key.module, key.local) == (content, module, local))
+            .find(|(key, _)| {
+                (key.content, key.module, key.local, key.counted)
+                    == (content, module, local, counted)
+            })
             .map(|&(_, pipeline)| pipeline)
     }
 
@@ -3974,6 +4070,7 @@ impl Kernel {
                 Constant::MultiRegion => u32::from(variant.module == Module::Tiles),
                 Constant::TexelWords => u32::from(words),
                 Constant::TextureRows => 1,
+                Constant::CountedGroups => u32::from(variant.counted),
             })
             .flat_map(u32::to_ne_bytes)
             .collect();

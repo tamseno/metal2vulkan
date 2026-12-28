@@ -336,11 +336,20 @@ mod free_yield_tests {
         };
         let deadline = Instant::now() + Duration::from_secs(5);
         while calls.waiting() == 0 {
-            assert!(Instant::now() < deadline, "timed out waiting for free yield");
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for free yield"
+            );
             thread::sleep(Duration::from_millis(1));
         }
-        assert!(!calls.freeing(), "waiting before free must not mark freeing");
-        assert!(!ran.load(Ordering::Acquire), "free must wait for active submit");
+        assert!(
+            !calls.freeing(),
+            "waiting before free must not mark freeing"
+        );
+        assert!(
+            !ran.load(Ordering::Acquire),
+            "free must wait for active submit"
+        );
         drop(active);
         worker.join().expect("worker");
         assert!(ran.load(Ordering::Acquire));

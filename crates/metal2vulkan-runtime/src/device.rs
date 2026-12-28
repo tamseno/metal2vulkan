@@ -1070,8 +1070,8 @@ impl Device {
             independent_none: vulkan12.independent_resolve_none == vk::TRUE,
             independent: vulkan12.independent_resolve == vk::TRUE,
         };
-        let heaps = &capabilities.memory.memory_heaps
-            [..capabilities.memory.memory_heap_count as usize];
+        let heaps =
+            &capabilities.memory.memory_heaps[..capabilities.memory.memory_heap_count as usize];
         let device_local_bytes: u64 = heaps
             .iter()
             .filter(|h| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
@@ -1080,11 +1080,8 @@ impl Device {
             .iter()
             .filter(|h| !h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
             .fold(0u64, |sum, h| sum.saturating_add(h.size));
-        let estimated_host_ram = estimate_host_memory_bytes(
-            device_local_bytes,
-            non_device_local_bytes,
-            unified_memory,
-        );
+        let estimated_host_ram =
+            estimate_host_memory_bytes(device_local_bytes, non_device_local_bytes, unified_memory);
         let pool_cap = crate::render::pool_capacity_from_vram(device_local_bytes);
         let device_local =
             memory::types_where(capabilities.memory.memory_types_as_slice(), |kind| {
@@ -2236,7 +2233,8 @@ fn join(core: &Arc<Core>, threads: Threads) {
 }
 
 /// The description of `raw` the translator is made of, with what device creation enables of
-/// `capabilities`: its Vulkan queries alone, so no driver or GPU identity, and no fact measured on
+/// `capabilities`: its Vulkan queries, and of the driver-bug rows the one the translator works
+/// around ([`DriverBug::QuantizeToF16`]); no other driver or GPU identity, and no fact measured on
 /// one, applies. `Device::from_queries` makes the translator of it: a buffer argument is the
 /// guest's address of the buffer, a push field, and a texture or a sampler its resource ID.
 ///
@@ -2253,6 +2251,11 @@ unsafe fn description(
         unsafe { DeviceDescription::query(instance, raw, ApiVersion::from_packed(floor::VERSION)) };
     described
         .and_then(|description| description.with_enabled(&floor::shader_enables(capabilities)))
+        .map(|mut description| {
+            description.quantize_to_f16_unusable =
+                (capabilities.driver_bugs).contains(&DriverBug::QuantizeToF16);
+            description
+        })
         .map_err(Error::translation)
 }
 

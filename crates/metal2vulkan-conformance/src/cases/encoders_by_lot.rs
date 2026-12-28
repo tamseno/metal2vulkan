@@ -6,6 +6,18 @@
 //!   their sources in the vertex and the fragment function, store into a buffer, and take their
 //!   counts from memory a dispatch wrote. Each word written is made of the word that lay there and of
 //!   one read elsewhere, so a write that comes late, early or not at all is carried to the end.
+//! - `encoders-drawn-over-two-queues`: twelve rows of forty-eight such encoders that two queues take in
+//!   turns of up to six, ordered by one shared event alone. A queue waits for the other's last turn where
+//!   an encoder of its own meets what that one touched, often in the middle of a command buffer, and
+//!   what meets nothing runs beside it, a texture both read included. The command buffers of the two are
+//!   committed in a chance order, all before any is waited for.
+//!
+//! - `encoders-ordered-by-fences`: the rows of `encoders-drawn-by-lot` over buffers and textures of an
+//!   untracked heap, which Metal orders by nothing but the program's fences. Each encoder updates a
+//!   fence of its own behind its last stage, and a pass another behind its vertex functions. An encoder
+//!   waits for the last one that wrote what it touches, and where it writes, for those that read it
+//!   since: a pass ahead of the first stage that needs it, and for a pass that only its vertex
+//!   functions read, behind them. So the words are those of `encoders-drawn-by-lot`.
 //!
 //! No order was written for a hazard: the cases of one hazard each hold it apart, and these hold what
 //! meets by chance. Every word is a whole number, so no answer rounds.
@@ -14,27 +26,40 @@
 //!
 //! Each dispatch has at most 256 threads and each draw at most 256 pixels, of two instances at most;
 //! no function loops. Every offset lies inside its resource, an indirect count is one a kernel bounds,
-//! and nothing reads what the same pass or the same stretch of a concurrent encoder writes.
+//! and nothing reads what the same pass or the same stretch of a concurrent encoder writes. Of two
+//! queues, each signals behind every turn, waits only for the turn before, and waits for it ahead of its
+//! next signal, so the event's value rises by one a turn and no wait is for a later one.
 
 use super::by_lot::Lot;
 use crate::case::{Abort, Handle};
 use crate::compute_pass::{ComputeStep, Dispatching, PassResource};
+use crate::heap_query::HeapSpec;
 use crate::render::{
-    ColorState, PassColor, Plane, Queued, ReadAt, RenderPass, RenderPipelineSpec, RenderStep,
-    RenderWork, ScissorBox, TargetSpec,
+    BlitPass, BlitStep, BufferRows, ColorState, HeapPlace, PassColor, Plane, Queued, ReadAt,
+    RenderPass, RenderPipelineSpec, RenderStep, RenderWork, ScissorBox, TargetSpec, TexelPlace,
 };
 use crate::scene::{Bench, Scene};
+use crate::texture_query::Storage;
 use crate::transcript::Element;
-use metal2vulkan::metal::{PixelFormat, PrimitiveType};
+use crate::values::HazardTrackingMode;
+use metal2vulkan::metal::{PixelFormat, PrimitiveType, RenderStages};
 
 /// Every case of the family.
 pub fn all() -> Vec<Scene> {
-    vec![Scene::new("encoders-drawn-by-lot", orders)]
+    vec![
+        Scene::new("encoders-drawn-by-lot", orders),
+        Scene::new("encoders-drawn-over-two-queues", two_queues),
+        Scene::new(FENCED, fenced),
+    ]
 }
 
+const FENCED: &str = "encoders-ordered-by-fences";
 const FIXTURE: &str = "shader_programs/orders_by_lot";
 const ROWS: u32 = 12;
 const ENCODERS: u32 = 40;
+/// The encoders of a row of two queues, and the most of a queue's turn.
+const SHARED: u32 = 48;
+const TURN: u32 = 6;
 /// The texels along each side of a texture, and the words of a buffer: as many as it has texels.
 const SIDE: u32 = 16;
 const WORDS: u32 = SIDE * SIDE;
@@ -52,6 +77,8 @@ const TEXTURES: [(PixelFormat, bool); 4] = [
 /// dispatch's three behind them.
 const PLACES: u32 = 4;
 const PLACE: u32 = 32;
+/// The bytes from one resource of a heap to the next, more than any holds.
+const APART: u64 = 64 << 10;
 /// `MTLBarrierScopeBuffers | MTLBarrierScopeTextures`.
 const EVERYTHING: u64 = 3;
 
@@ -160,6 +187,20 @@ fn named(of: &[(String, Handle)], name: &str) -> Handle {
 impl Table {
     /// The resources, each with words of its own.
     fn new(b: &mut Bench<'_>) -> Result<Self, Abort> {
+        Self::over(b, None)
+    }
+
+    /// The same, one behind another in `heap` where one is named.
+    fn over(b: &mut Bench<'_>, heap: Option<Handle>) -> Result<Self, Abort> {
+        let mut places = (0..).step_by(APART as usize);
+        let mut place = || {
+            let offset = places.next().expect("no end of them");
+            heap.map(|heap| HeapPlace { heap, offset })
+        };
+        let private = |b: &mut Bench<'_>, place: Option<HeapPlace>, length: u32| match place {
+            Some(HeapPlace { heap, offset }) => b.heap_buffer(heap, offset, length.into()),
+            None => b.private(length as usize),
+        };
         let seed = |of: u32| -> Vec<u32> {
             (0..WORDS)
                 .map(|n| (n + 1 + of * WORDS).wrapping_mul(0x9e37_79b1))
@@ -170,9 +211,9 @@ impl Table {
         for at in 0..BUFFERS {
             let words = b.words(&seed(at as u32))?;
             buffers.push(match at % 2 {
-                0 => words,
+                0 if heap.is_none() => words,
                 _ => {
-                    let private = b.private(4 * WORDS as usize)?;
+                    let private = private(b, place(), 4 * WORDS)?;
                     first.push(copied((words, 0), (private, 0), 4 * WORDS));
                     private
                 }
@@ -182,6 +223,7 @@ impl Table {
         for (at, (format, written)) in TEXTURES.into_iter().enumerate() {
             let mut spec = TargetSpec::read(format, [SIDE; 2]);
             spec.shader_write = written;
+            spec.heap = place();
             let texture = b.target(&spec)?;
             first.push(RenderWork::WriteTexture {
                 from: b.words(&seed((BUFFERS + at) as u32))?,
@@ -192,7 +234,7 @@ impl Table {
             });
             textures.push(texture);
         }
-        let arguments = b.private((PLACES * PLACE) as usize)?;
+        let arguments = private(b, place(), PLACES * PLACE)?;
         let held: Vec<u32> = (0..PLACES)
             .flat_map(|n| [3, 1 + n % 2, 0, 0, 1 + n, 1, 1, 0])
             .collect();
@@ -433,6 +475,24 @@ impl Table {
         RenderWork::Pass(RenderPass::clearing(vec![color]).drawing(steps))
     }
 
+    /// What every resource holds, read back once all is done.
+    fn shows(&self, b: &mut Bench<'_>) -> Result<(), Abort> {
+        for (at, &buffer) in self.buffers.iter().enumerate() {
+            let read = b.zeroed(4 * WORDS as usize)?;
+            b.render(&[copied((buffer, 0), (read, 0), 4 * WORDS)])?;
+            let bytes = b.read(read, 4 * WORDS as usize)?;
+            b.shows(&format!("buffer-{at}"), bytes, Element::U32, SIDE);
+        }
+        for (at, &texture) in self.textures.iter().enumerate() {
+            let (element, lanes) = match coded(at) {
+                true => (Element::U8, 4),
+                false => (Element::U32, 1),
+            };
+            b.shows_texels(&format!("texture-{at}"), texture, [SIDE; 2], element, lanes)?;
+        }
+        Ok(())
+    }
+
     /// One encoder.
     fn encoder(&self, lot: &mut Lot) -> RenderWork {
         let buffer = lot.below(BUFFERS as u32) as usize;
@@ -484,6 +544,93 @@ impl Table {
     }
 }
 
+/// What an encoder reads and writes.
+#[derive(Default)]
+struct Touched {
+    read: Vec<Handle>,
+    written: Vec<Handle>,
+    /// Of what it reads, what the vertex functions of a pass do and the draws' counts.
+    early: Vec<Handle>,
+    /// And what anything else does.
+    late: Vec<Handle>,
+}
+
+impl Touched {
+    /// Of a piece of [`Table::encoder`]'s.
+    fn of(work: &RenderWork) -> Self {
+        let mut all = Touched::default();
+        match work {
+            RenderWork::Compute { steps, .. } => {
+                for step in steps {
+                    match *step {
+                        ComputeStep::Buffer { buffer, index, .. } => all.bound(buffer, index == 1),
+                        ComputeStep::Texture { texture, index } => all.bound(texture, index == 1),
+                        ComputeStep::DispatchThreadgroupsIndirect { buffer, .. } => {
+                            all.bound(buffer, false);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            RenderWork::Pass(pass) => {
+                (all.written).extend(pass.colors.iter().filter_map(|color| color.texture));
+                for step in &pass.steps {
+                    match *step {
+                        RenderStep::VertexBuffer { buffer, .. } => all.read_early(buffer),
+                        RenderStep::FragmentBuffer { buffer, index, .. } => {
+                            all.bound(buffer, index == 2);
+                        }
+                        RenderStep::FragmentTexture { texture, .. } => all.bound(texture, false),
+                        RenderStep::DrawIndirect { arguments, .. } => all.read_early(arguments),
+                        _ => {}
+                    }
+                }
+            }
+            RenderWork::FillBuffer { buffer, .. } => all.bound(*buffer, true),
+            RenderWork::CopyBuffer { from, into, .. }
+            | RenderWork::CopyTexture { from, into, .. }
+            | RenderWork::ReadTexture {
+                texture: from,
+                into,
+                ..
+            }
+            | RenderWork::WriteTextureAt {
+                from,
+                texture: into,
+                ..
+            } => {
+                all.bound(*from, false);
+                all.bound(*into, true);
+            }
+            _ => unreachable!("no encoder of these rows"),
+        }
+        all
+    }
+
+    fn bound(&mut self, handle: Handle, written: bool) {
+        match written {
+            true => self.written.push(handle),
+            false => {
+                self.read.push(handle);
+                self.late.push(handle);
+            }
+        }
+    }
+
+    fn read_early(&mut self, handle: Handle) {
+        self.read.push(handle);
+        self.early.push(handle);
+    }
+
+    /// Whether one writes what the other touches, so that their order shows.
+    fn meets(&self, other: &Touched) -> bool {
+        let reaches = |a: &Touched, b: &Touched| {
+            (a.written.iter()).any(|held| b.written.contains(held) || b.read.contains(held))
+        };
+        reaches(self, other) || reaches(other, self)
+    }
+}
+
 /// A copy of `length` bytes between two buffers, each from its byte on.
 fn copied(from: (Handle, u64), into: (Handle, u64), length: u32) -> RenderWork {
     RenderWork::CopyBuffer {
@@ -495,37 +642,345 @@ fn copied(from: (Handle, u64), into: (Handle, u64), length: u32) -> RenderWork {
     }
 }
 
+/// The encoders of a row, a command buffer each list.
+fn drawn(table: &Table, row: u32) -> Vec<Vec<RenderWork>> {
+    let mut lot = Lot::of_row(row);
+    let mut queued = vec![Vec::new()];
+    for at in 0..ENCODERS {
+        if at % (ENCODERS / 4) == 5 && lot.one_in(2) {
+            queued.push(Vec::new());
+        }
+        let encoder = table.encoder(&mut lot);
+        queued.last_mut().expect("one at least").push(encoder);
+    }
+    queued
+}
+
 fn orders(b: &mut Bench<'_>) {
     for row in 0..ROWS {
         b.row(&format!("order-{row}"), |b| {
             let table = Table::new(b)?;
-            let mut lot = Lot::of_row(row);
-            let mut queued = vec![Vec::new()];
-            for at in 0..ENCODERS {
-                if at % (ENCODERS / 4) == 5 && lot.one_in(2) {
-                    queued.push(Vec::new());
-                }
-                let encoder = table.encoder(&mut lot);
-                queued.last_mut().expect("one at least").push(encoder);
-            }
-            let queued: Vec<Queued> = (queued.into_iter())
+            let queued: Vec<Queued> = (drawn(&table, row).into_iter())
                 .map(|work| Queued { other: false, work })
                 .collect();
             b.render_on_queues(&queued)?;
-            for (at, &buffer) in table.buffers.iter().enumerate() {
-                let read = b.zeroed(4 * WORDS as usize)?;
-                b.render(&[copied((buffer, 0), (read, 0), 4 * WORDS)])?;
-                let bytes = b.read(read, 4 * WORDS as usize)?;
-                b.shows(&format!("buffer-{at}"), bytes, Element::U32, SIDE);
-            }
-            for (at, &texture) in table.textures.iter().enumerate() {
-                let (element, lanes) = match coded(at) {
-                    true => (Element::U8, 4),
-                    false => (Element::U32, 1),
-                };
-                b.shows_texels(&format!("texture-{at}"), texture, [SIDE; 2], element, lanes)?;
-            }
-            Ok(())
+            table.shows(b)
         });
+    }
+}
+
+/// The command buffers of a row of two queues, in the order they are committed.
+fn turns(table: &Table, lot: &mut Lot) -> Vec<Queued> {
+    let mut queues = [vec![Vec::new()], vec![Vec::new()]];
+    // What each queue touched that the other has not waited for.
+    let mut unwaited = [Vec::<Touched>::new(), Vec::new()];
+    let (mut queue, mut value, mut left) = (0, 0, SHARED);
+    while left > 0 {
+        let turn = (1 + lot.below(TURN)).min(left);
+        left -= turn;
+        let work = queues[queue].last_mut().expect("one at least");
+        let mut waits = value > 0;
+        for _ in 0..turn {
+            let encoder = table.encoder(lot);
+            let touched = Touched::of(&encoder);
+            if waits && unwaited[1 - queue].iter().any(|held| held.meets(&touched)) {
+                work.push(RenderWork::WaitForEvent(value));
+                unwaited[1 - queue].clear();
+                waits = false;
+            }
+            unwaited[queue].push(touched);
+            work.push(encoder);
+        }
+        if waits {
+            work.push(RenderWork::WaitForEvent(value));
+            unwaited[1 - queue].clear();
+        }
+        value += 1;
+        work.push(RenderWork::SignalEvent(value));
+        // Only behind a signal, so that no work of the queue's is one its next signal does not follow in
+        // the same command buffer.
+        if lot.one_in(2) {
+            queues[queue].push(Vec::new());
+        }
+        queue = 1 - queue;
+    }
+    let mut made = queues.map(|queue| queue.into_iter().filter(|work| !work.is_empty()));
+    let mut queued = Vec::new();
+    loop {
+        let queue = lot.below(2) as usize;
+        let of = |queue: usize, work| Queued {
+            other: queue == 1,
+            work,
+        };
+        match made[queue].next() {
+            Some(work) => queued.push(of(queue, work)),
+            None => {
+                queued.extend(made[1 - queue].by_ref().map(|work| of(1 - queue, work)));
+                return queued;
+            }
+        }
+    }
+}
+
+fn two_queues(b: &mut Bench<'_>) {
+    for row in 0..ROWS {
+        b.row(&format!("turns-{row}"), |b| {
+            let table = Table::new(b)?;
+            let queued = turns(&table, &mut Lot::of_row(ROWS + row));
+            b.render_on_queues(&queued)?;
+            table.shows(b)
+        });
+    }
+}
+
+/// The fences an encoder updates: behind all it does, and a pass's behind its vertex functions.
+#[derive(Clone, Copy)]
+struct Fences {
+    behind: Handle,
+    early: Option<Handle>,
+}
+
+/// The accesses of a resource that the next one may have to wait for: the last that wrote it, and
+/// those that read it since.
+#[derive(Default)]
+struct Since {
+    written: Option<Handle>,
+    read: Vec<Handle>,
+}
+
+/// What the encoders of a row did to each resource, as the fences that tell when.
+#[derive(Default)]
+struct Order(Vec<(Handle, Since)>);
+
+impl Order {
+    fn of(&mut self, resource: Handle) -> &mut Since {
+        let at = match self.0.iter().position(|(held, _)| *held == resource) {
+            Some(at) => at,
+            None => {
+                self.0.push((resource, Since::default()));
+                self.0.len() - 1
+            }
+        };
+        &mut self.0[at].1
+    }
+
+    /// The fences an encoder that does `touched` waits for, each with whether a vertex function or a
+    /// draw's count needs it; `fences` are its own from here on.
+    fn waits(&mut self, touched: &Touched, fences: Fences) -> Vec<(Handle, bool)> {
+        let mut waits: Vec<(Handle, bool)> = Vec::new();
+        let mut wait = |fence: Handle, early: bool| {
+            match waits.iter_mut().find(|(held, _)| *held == fence) {
+                Some((_, held)) => *held |= early,
+                None => waits.push((fence, early)),
+            };
+        };
+        for &resource in &touched.read {
+            if let Some(written) = self.of(resource).written {
+                wait(written, touched.early.contains(&resource));
+            }
+        }
+        for &resource in &touched.written {
+            let since = self.of(resource);
+            since
+                .written
+                .iter()
+                .chain(&since.read)
+                .for_each(|&fence| wait(fence, false));
+        }
+        for &resource in &touched.read {
+            let fence = match fences.early {
+                Some(early) if !touched.late.contains(&resource) => early,
+                _ => fences.behind,
+            };
+            self.of(resource).read.push(fence);
+        }
+        for &resource in &touched.written {
+            *self.of(resource) = Since {
+                written: Some(fences.behind),
+                read: Vec::new(),
+            };
+        }
+        waits
+    }
+}
+
+/// `work`, an encoder of [`Table::encoder`]'s, that waits for `waits` and updates `fences`.
+fn beside(work: RenderWork, waits: &[(Handle, bool)], fences: Fences) -> RenderWork {
+    let step = match work {
+        RenderWork::Compute {
+            dispatching,
+            steps: mut dispatches,
+        } => {
+            let mut steps: Vec<_> = (waits.iter())
+                .map(|&(fence, _)| ComputeStep::WaitForFence { fence })
+                .collect();
+            steps.append(&mut dispatches);
+            steps.push(ComputeStep::UpdateFence {
+                fence: fences.behind,
+            });
+            return RenderWork::Compute { dispatching, steps };
+        }
+        RenderWork::Pass(mut pass) => {
+            let stage = |early| match early {
+                true => RenderStages::VERTEX,
+                false => RenderStages::FRAGMENT,
+            };
+            let mut steps: Vec<_> = (waits.iter())
+                .map(|&(fence, early)| RenderStep::WaitForFence {
+                    fence,
+                    before: stage(early),
+                })
+                .collect();
+            steps.append(&mut pass.steps);
+            for (fence, early) in [(fences.early, true), (Some(fences.behind), false)] {
+                steps.extend(fence.map(|fence| RenderStep::UpdateFence {
+                    fence,
+                    after: stage(early),
+                }));
+            }
+            pass.steps = steps;
+            return RenderWork::Pass(pass);
+        }
+        RenderWork::CopyBuffer {
+            from,
+            from_offset,
+            into,
+            into_offset,
+            length,
+        } => BlitStep::Bytes {
+            from,
+            from_offset,
+            into,
+            into_offset,
+            length,
+        },
+        RenderWork::FillBuffer {
+            buffer,
+            offset,
+            length,
+            value,
+        } => BlitStep::Fill {
+            buffer,
+            offset,
+            length,
+            value,
+        },
+        RenderWork::ReadTexture {
+            texture,
+            into: buffer,
+            offset,
+            row_pitch,
+            size,
+            plane,
+            at,
+        } => BlitStep::Out {
+            from: texture,
+            from_place: TexelPlace { at, origin: [0; 2] },
+            size,
+            into: BufferRows {
+                buffer,
+                offset,
+                row_pitch,
+            },
+            plane,
+        },
+        RenderWork::WriteTextureAt {
+            from: buffer,
+            offset,
+            row_pitch,
+            size,
+            texture,
+            origin,
+        } => BlitStep::In {
+            from: BufferRows {
+                buffer,
+                offset,
+                row_pitch,
+            },
+            size,
+            into: texture,
+            into_place: TexelPlace {
+                at: ReadAt::BASE,
+                origin,
+            },
+            plane: Plane::Whole,
+        },
+        RenderWork::CopyTexture {
+            from,
+            from_origin,
+            size,
+            into,
+            into_origin,
+        } => {
+            let place = |origin| TexelPlace {
+                at: ReadAt::BASE,
+                origin,
+            };
+            BlitStep::Across {
+                from,
+                from_place: place(from_origin),
+                size,
+                into,
+                into_place: place(into_origin),
+            }
+        }
+        _ => unreachable!("no encoder of these rows"),
+    };
+    RenderWork::Blit(BlitPass {
+        waits: waits.iter().map(|&(fence, _)| fence).collect(),
+        steps: vec![step],
+        updates: Some(fences.behind),
+    })
+}
+
+fn fenced(b: &mut Bench<'_>) {
+    for row in 0..ROWS {
+        b.row(&format!("order-{row}"), |b| {
+            let resources = (BUFFERS + TEXTURES.len() + 1) as u64;
+            let heap = HeapSpec::placement(resources * APART, Storage::Private);
+            let heap = b.heap(&heap.tracked(HazardTrackingMode::Untracked))?;
+            let table = Table::over(b, Some(heap))?;
+            let mut order = Order::default();
+            let mut queued = Vec::new();
+            for work in drawn(&table, row) {
+                let mut waiting = Vec::new();
+                for encoder in work {
+                    let touched = Touched::of(&encoder);
+                    let fences = Fences {
+                        behind: b.fence()?,
+                        early: match encoder {
+                            RenderWork::Pass(_) => Some(b.fence()?),
+                            _ => None,
+                        },
+                    };
+                    let waits = order.waits(&touched, fences);
+                    waiting.push(beside(encoder, &waits, fences));
+                }
+                queued.push(Queued {
+                    other: false,
+                    work: waiting,
+                });
+            }
+            b.render_on_queues(&queued)?;
+            table.shows(b)
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Metal orders the encoders of an untracked heap by the program's fences as it orders tracked ones
+    /// by itself: every row ends with the same words.
+    #[test]
+    fn fences_order_the_rows_as_tracking_does() {
+        let [tracked, fenced] = ["encoders-drawn-by-lot", FENCED].map(|case| {
+            let mut rows = crate::recording::only_outcome(case).root.children;
+            rows.retain(|row| row.name.as_str().starts_with("order-"));
+            rows
+        });
+        assert_eq!(tracked.len(), ROWS as usize);
+        assert_eq!(tracked, fenced);
     }
 }

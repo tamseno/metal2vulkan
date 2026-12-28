@@ -611,10 +611,12 @@ struct Answered {
 }
 
 /// A texture's run of set 1's level elements ([`TextureInner`]'s `levels`): its first element,
-/// and the single-level storage views of the texture's levels its elements hold, from its first
-/// level; none where the texture has no storage element, whose run stays null, and none for a
-/// converted texture's store run, whose elements hold its planes' own storage views
-/// ([`Texture::ycbcr_store_run`]), which go with their images.
+/// and the single-level storage views made for its elements, one of each of the texture's levels
+/// in order, from its second level where its first element holds the texture's own storage view
+/// ([`TextureInner::storage_view`]), which goes with its image or its [`Views`]; none where the
+/// texture has no storage element, whose run stays null, and none for a converted texture's store
+/// run, whose elements hold its planes' own storage views ([`Texture::ycbcr_store_run`]), which go
+/// with their images.
 pub(crate) struct LevelRun {
     first: u32,
     /// The levels it was taken for (`Arrays::place_levels`).
@@ -9401,6 +9403,12 @@ impl TextureInner {
         self.imaged().aspects.contains(vk::ImageAspectFlags::DEPTH)
     }
 
+    /// Whether passes may render the depth aspect of its image.
+    pub(crate) fn renders_depth(&self) -> bool {
+        let attached = vk::ImageUsageFlags::DEPTH_STENCIL_ATTACHMENT;
+        self.holds_depth() && self.imaged().usage.contains(attached)
+    }
+
     /// Whether its depth may still hold its making's clear to 0
     /// ([`clears_depth_apart`](Self::clears_depth_apart)).
     pub(crate) fn depth_zeroed(&self) -> bool {
@@ -9422,12 +9430,12 @@ impl TextureInner {
             .expect("an image path reached by a texture buffer, which every such call refuses")
     }
 
-    /// A single-level storage view of each of its first `levels` levels, from its first, of its
-    /// storage element's type, format and layers ([`storage_view_type`]): the views its run of
-    /// level elements holds ([`TextureObject::hold_levels`]).
+    /// A single-level storage view of each of its `levels` levels, counted from its first, of its
+    /// storage element's type, format and layers ([`storage_view_type`]): the views made for its
+    /// run of level elements ([`TextureObject::hold_levels`]).
     ///
     /// Err: [`Error::Vulkan`] where a view cannot be made; what was made is destroyed.
-    fn level_views(&self, levels: u32) -> Result<Vec<vk::ImageView>, Error> {
+    fn level_views(&self, levels: Range<u32>) -> Result<Vec<vk::ImageView>, Error> {
         let shape = shape(&self.descriptor)?;
         let view_type = storage_view_type(shape.view_type);
         let [level, layer] = self.base();
@@ -9438,8 +9446,8 @@ impl TextureInner {
             Some(alias) => (alias.format, Some(storage)),
             None => (self.format, (self.views_usage).map(|usage| usage & storage)),
         };
-        let mut views = Vec::with_capacity(levels as usize);
-        for at in level..level + levels {
+        let mut views = Vec::with_capacity(levels.len());
+        for at in level + levels.start..level + levels.end {
             let range = vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: at,
@@ -9467,15 +9475,27 @@ impl TextureInner {
         Ok(views)
     }
 
-    /// Whether it has a storage element: a storage view of its image, or a texture buffer's view
-    /// in the storage texel-buffer array. A converted texture's luma plane's storage view is its
-    /// store's alone (`Texture::ycbcr_store_run`), no element.
-    fn stores(&self) -> bool {
+    /// The storage view its storage element names from its making, of its first level and every
+    /// layer: its image's, or its own where it is a texture view; `None` for a texture without
+    /// one, a texture buffer among them. A converted texture's luma plane's storage view is its
+    /// store's alone (`Texture::ycbcr_store_run`), no element. It lives until the texture's drop
+    /// has given its elements back.
+    fn storage_view(&self) -> Option<vk::ImageView> {
         let converted = (self.planes.as_ref()).is_some_and(|p| p.converted.is_some());
         match (&self.view, &self.body) {
-            (Some(view), _) => view.views.storage.is_some(),
-            (None, Body::Image(image)) => image.storage.is_some() && !converted,
+            (Some(view), _) => view.views.storage,
+            (None, Body::Image(image)) => image.storage.filter(|_| !converted),
+            (None, Body::Texels(_)) => None,
+        }
+    }
+
+    /// Whether it has a storage element: a storage view of its image
+    /// ([`storage_view`](Self::storage_view)), or a texture buffer's view in the storage
+    /// texel-buffer array.
+    fn stores(&self) -> bool {
+        match (&self.view, &self.body) {
             (None, Body::Texels(texels)) => texels.elements[1],
+            _ => self.storage_view().is_some(),
         }
     }
 
@@ -12521,6 +12541,16 @@ pub(crate) trait TextureObject {
         Ok((view, image))
     }
 
+    /// Level 0 of slice 0 of its image, whatever part of it the texture is, as a render pass
+    /// attachment.
+    ///
+    /// Err: as [`attachment_view`](TextureObject::attachment_view).
+    fn first_attachment(&self) -> Result<Attachment, Error> {
+        let whole = self.object();
+        let whole = whole.view.as_ref().map_or(whole, |view| &view.parent);
+        whole.attachment_view(0, 0, None, 1)
+    }
+
     /// `level` and the `layers` slices from `slice` of the texture, or a 3D texture's depth plane
     /// `plane`, as a render pass attachment, as [`attachment`] views them, whatever its usage: the
     /// caller checked that its image has the attachment usage.
@@ -13183,11 +13213,15 @@ pub(crate) trait TextureObject {
 
     /// Its run of set 1's level elements, taken where it has more than one level or is written
     /// through its storage alias ([`StorageAlias`]), shaders reach it at an index, and it holds
-    /// none yet (`Arrays::place_levels`): a single-level storage view of each of its levels at the
-    /// run's elements, where it has a storage element or an alias (the alias's views); none where
-    /// it has neither, so its run reads and writes as nil does. Made at the first dispatch or draw
-    /// that binds it to a slot written or read at a level other than the constant 0, or through
-    /// its alias, and given back as it goes; a later bind makes nothing.
+    /// none yet (`Arrays::place_levels`): a storage view of each of its levels at the run's
+    /// elements, where it has a storage element or an alias (the alias's views); none where it has
+    /// neither, so its run reads and writes as nil does. The first element holds the very view its
+    /// storage element holds ([`TextureInner::storage_view`]), as a function may reach its first
+    /// level through both, and an RTX 2080 reads through one view what a texel held before another
+    /// thread of the threadgroup wrote it through another, whatever barrier of the threadgroup
+    /// stands between (the README's Known gaps of textures). Made at the first dispatch or draw
+    /// that binds it to a slot written or read at a level other than the constant 0, or through its
+    /// alias, and given back as it goes; a later bind makes nothing.
     ///
     /// Err: [`Limit::LevelElements`] where no free run holds its levels, or it has 16, as many as
     /// the longest run, whose last element stays null (`crate::arrays::STORAGE_NULL`);
@@ -13237,7 +13271,9 @@ pub(crate) trait TextureObject {
     /// textures' level table (`crate::index_tables`), once, where it stores levels
     /// ([`stores_levels`](Self::stores_levels)): a function that reads or writes a storage texture
     /// through a handle at a level other than the constant 0 finds the run there. Any other
-    /// texture's entry is 0, its own element.
+    /// texture's entry is 0, one level. Such a function reaches level 0 through the texture's own
+    /// element, which so holds its view by then, a storage alias's too
+    /// ([`stores_by_handle`](Self::stores_by_handle)).
     ///
     /// Err: as [`hold_levels`](Self::hold_levels).
     fn name_levels(&self) -> Result<(), Error> {
@@ -13248,6 +13284,7 @@ pub(crate) trait TextureObject {
         let (Some(at), Some(run)) = (inner.index, self.level_run()?) else {
             return Ok(());
         };
+        self.stores_by_handle()?;
         run.named.ensure(|| {
             // An entry written where there is no table would be lost.
             index_tables::address(&inner.core, IndexTable::HandleLevels)?;
@@ -13275,16 +13312,23 @@ pub(crate) trait TextureObject {
                     max: crate::floor::LEVEL_ELEMENTS,
                 }));
             }
-            let views = match inner.stores() || aliased {
-                true => inner.level_views(levels)?,
+            let own = inner.storage_view();
+            // A texture with a storage alias has a view of its own only where the alias's format is
+            // its own (`Plan::padded_storage`), so a run holds views of one format.
+            debug_assert!(
+                own.is_none() || (inner.alias).is_none_or(|alias| alias.format == inner.format)
+            );
+            let views = match own.is_some() || aliased {
+                true => inner.level_views(own.map_or(0, |_| 1)..levels)?,
                 false => Vec::new(),
             };
+            let held: Vec<_> = own.into_iter().chain(views.iter().copied()).collect();
             let core = &inner.core;
             // SAFETY: each view is live, of the device and of the texture's image, which is in the
             // general layout whenever work uses its storage views, until the texture's drop gives
-            // back the run before its views.
+            // back the run before its views, its own storage view among them.
             let placed =
-                unsafe { (core.arrays).place_levels(&core.device, &core.counters, levels, &views) };
+                unsafe { (core.arrays).place_levels(&core.device, &core.counters, levels, &held) };
             match placed {
                 Ok(first) => Ok(LevelRun {
                     first,
@@ -15442,7 +15486,10 @@ mod zero_skip_gpu_tests {
             loaded
                 .get_bytes(&mut got, ROW, BYTES as u64, whole, 0, 0)
                 .expect("loaded read");
-            assert!(got.iter().all(|&b| b == 0), "{name}: LoadAction::Load zeroes");
+            assert!(
+                got.iter().all(|&b| b == 0),
+                "{name}: LoadAction::Load zeroes"
+            );
             drop(loaded);
 
             // 6. Combined `Depth32Float_Stencil8`: depth-only clear keeps zero-clear (stencil
@@ -15620,7 +15667,10 @@ mod zero_skip_gpu_tests {
                 1,
                 "{name}: immediate get_bytes must keep GPU zero-clear"
             );
-            assert!(got.iter().all(|&b| b == 0), "{name}: fresh get_bytes zeroes");
+            assert!(
+                got.iter().all(|&b| b == 0),
+                "{name}: fresh get_bytes zeroes"
+            );
             drop(fresh_read);
 
             // 9. OOM-withdrawn full-overwrite CB (`LoadAction::Clear`) MUST roll back its skipped
@@ -15684,12 +15734,8 @@ mod zero_skip_gpu_tests {
             // Multi-band `replace_region` (> 4 MiB staging band) must keep its initial GPU
             // zero-clear so any partial failure or interleaving between bands never exposes
             // uninitialized VRAM.
-            let mut big_d = TextureDescriptor::new(
-                TextureType::Type2D,
-                PixelFormat::RGBA8Unorm,
-                1024,
-                1028,
-            );
+            let mut big_d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 1024, 1028);
             big_d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
             big_d.storage_mode = StorageMode::Shared;
             let big_row = 1024u64 * 4;

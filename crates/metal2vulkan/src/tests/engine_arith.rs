@@ -4232,10 +4232,7 @@ fn half_moves_are_the_devices_bits() {
             });
             let struct_phis = m.blocks().iter().flat_map(|b| &b.phis).any(|phi| {
                 let ty = m.value(phi.result).expect("a phi's value").ty;
-                matches!(
-                    m.types().get(ty),
-                    Ok(crate::spirv::ir::Type::Struct { .. })
-                )
+                matches!(m.types().get(ty), Ok(crate::spirv::ir::Type::Struct { .. }))
             });
             let shapes: Vec<String> = m
                 .blocks()

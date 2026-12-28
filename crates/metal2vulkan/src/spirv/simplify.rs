@@ -559,16 +559,7 @@ fn promote_function(
         }
     }
     let res = promote_function_with_slots(
-        m,
-        func,
-        &blocks,
-        &var_ptrs,
-        protected,
-        var_slots,
-        keep_var,
-        report,
-        meter,
-        ledger,
+        m, func, &blocks, &var_ptrs, protected, var_slots, keep_var, report, meter, ledger,
     );
     for &(_, ptr, ..) in &var_ptrs {
         if let Some(entry) = var_slots.get_mut(ptr.index()) {
@@ -980,7 +971,10 @@ fn promote_with_dom(
                 }
                 if live_mark.get(y as usize).copied() == Some(epoch) {
                     if forbidden_phi.get(y as usize).copied().unwrap_or(true)
-                        || !all_preds_reachable.get(y as usize).copied().unwrap_or(false)
+                        || !all_preds_reachable
+                            .get(y as usize)
+                            .copied()
+                            .unwrap_or(false)
                     {
                         eligible = false;
                         break;
@@ -1074,7 +1068,11 @@ fn promote_with_dom(
     // Iterative dominator-tree DFS renaming from entry block 0.
     if nf > 0 || has_local {
         // Scratch for `local_only` vars inside one block (allocated only when `has_local`).
-        let mut local_cur: Vec<Option<Value>> = if has_local { vec![None; nv] } else { Vec::new() };
+        let mut local_cur: Vec<Option<Value>> = if has_local {
+            vec![None; nv]
+        } else {
+            Vec::new()
+        };
         let mut local_unread_store: Vec<Option<usize>> = if has_local {
             vec![None; nv]
         } else {
@@ -1118,7 +1116,9 @@ fn promote_with_dom(
                                         .get(full_idx)
                                         .and_then(|st| st.last().copied())
                                         .ok_or_else(|| {
-                                            invariant("definitely-assigned var missing reaching def")
+                                            invariant(
+                                                "definitely-assigned var missing reaching def",
+                                            )
                                         })?;
                                     if let Some(res) = node.result {
                                         if let Some(r) = replace.get_mut(res.index()) {
@@ -1211,8 +1211,8 @@ fn promote_with_dom(
                                 .get(full_idx)
                                 .and_then(|st| st.last().copied())
                                 .ok_or_else(|| {
-                                    invariant("definitely-assigned var missing phi incoming")
-                                })?;
+                                invariant("definitely-assigned var missing phi incoming")
+                            })?;
                             phi.incoming.push((reaching, bid));
                         }
                     }
@@ -1413,9 +1413,11 @@ fn fold_and_propagate_all(m: &mut TypedModule, meter: &mut Meter) -> Result<(u32
                 continue;
             };
             let blocks = f.blocks.as_slice();
-            let has_phis = blocks
-                .iter()
-                .any(|b| m.blocks.get(b.index()).is_some_and(|blk| !blk.phis.is_empty()));
+            let has_phis = blocks.iter().any(|b| {
+                m.blocks
+                    .get(b.index())
+                    .is_some_and(|blk| !blk.phis.is_empty())
+            });
 
             let mut fn_ledger = 0usize;
             let (bpos, dom_pair) = if has_phis {
@@ -1432,22 +1434,15 @@ fn fold_and_propagate_all(m: &mut TypedModule, meter: &mut Meter) -> Result<(u32
                         .map(|(_, p)| *p)
                         .ok_or_else(|| invariant("block not in function"))
                 };
-                let (succ, _) = match build_cfg_adj(
-                    m,
-                    blocks,
-                    &pos_of,
-                    false,
-                    None,
-                    meter,
-                    &mut fn_ledger,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        meter.release(fn_ledger);
-                        meter.release(ledger);
-                        return Err(e);
-                    }
-                };
+                let (succ, _) =
+                    match build_cfg_adj(m, blocks, &pos_of, false, None, meter, &mut fn_ledger) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            meter.release(fn_ledger);
+                            meter.release(ledger);
+                            return Err(e);
+                        }
+                    };
                 let g = FnGraph { succ: &succ };
                 let cfg = match Cfg::build(&g, meter) {
                     Ok(c) => c,
@@ -1734,9 +1729,10 @@ fn fold_vector_shuffle(
     let len_xb = vector_len(m, rxb)?;
 
     if len_r == len_xa
-        && components.iter().enumerate().all(|(i, &c)| {
-            xc.get((c - base_offset) as usize).copied() == u32::try_from(i).ok()
-        })
+        && components
+            .iter()
+            .enumerate()
+            .all(|(i, &c)| xc.get((c - base_offset) as usize).copied() == u32::try_from(i).ok())
         && can_replace(m, res, rxa)
     {
         return Some(rxa);
@@ -1795,7 +1791,11 @@ enum ExtractFold {
 /// Stack-backed index path for `fold_composite_extract` (zero heap allocations for all common
 /// composite extract depths `<= 4`).
 enum IdxBuf {
-    Inline { data: [u32; 4], start: usize, len: usize },
+    Inline {
+        data: [u32; 4],
+        start: usize,
+        len: usize,
+    },
     Heap(Vec<u32>),
 }
 
@@ -1868,9 +1868,7 @@ impl IdxBuf {
 
     fn into_boxed_slice(self) -> Box<[u32]> {
         match self {
-            Self::Inline { data, start, len } => {
-                data.get(start..start + len).unwrap_or(&[]).into()
-            }
+            Self::Inline { data, start, len } => data.get(start..start + len).unwrap_or(&[]).into(),
             Self::Heap(v) => v.into_boxed_slice(),
         }
     }
@@ -2012,7 +2010,12 @@ fn fold_composite_extract(
                     cur_comp = obj;
                     cur_idx.drop_prefix(ins_idx.len());
                     stepped = true;
-                } else if cur_idx.as_slice().iter().zip(ins_idx.iter()).any(|(a, b)| a != b) {
+                } else if cur_idx
+                    .as_slice()
+                    .iter()
+                    .zip(ins_idx.iter())
+                    .any(|(a, b)| a != b)
+                {
                     let rb = resolve(replace, *base);
                     if m.non_uniform.contains(&cur_comp) && !m.non_uniform.contains(&rb) {
                         break;
@@ -2480,8 +2483,7 @@ fn is_plain_const_splat_bits(
     };
     match &cdef.kind {
         ConstKind::Plain(Constant::Scalar { ty, bits }) => {
-            matches!(m.types.get(*ty), Ok(Type::Bool | Type::Int { .. }))
-                && bits.0 == expected_bits
+            matches!(m.types.get(*ty), Ok(Type::Bool | Type::Int { .. })) && bits.0 == expected_bits
         }
         ConstKind::Plain(Constant::Null { ty }) => {
             int_or_bool_shape(m, *ty).is_some() && expected_bits == 0
@@ -2789,7 +2791,10 @@ const GVN_INLINE_CAP: usize = 4;
 /// Inline-first `u32` sequence for [`GvnKey`]: zero heap allocations for lengths `<= 4`.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum SmallU32 {
-    Inline { len: u8, data: [u32; GVN_INLINE_CAP] },
+    Inline {
+        len: u8,
+        data: [u32; GVN_INLINE_CAP],
+    },
     Heap(Box<[u32]>),
 }
 
@@ -2820,7 +2825,10 @@ impl SmallU32 {
 /// Inline-first `Value` sequence for [`GvnKey`]: zero heap allocations for lengths `<= 4`.
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum SmallVal {
-    Inline { len: u8, data: [Value; GVN_INLINE_CAP] },
+    Inline {
+        len: u8,
+        data: [Value; GVN_INLINE_CAP],
+    },
     Heap(Box<[Value]>),
 }
 
@@ -3106,12 +3114,7 @@ fn gvn_key_of(
             GvnScope::Bounded,
             false,
         )),
-        Inst::Binary {
-            op,
-            a,
-            b,
-            contract,
-        } => {
+        Inst::Binary { op, a, b, contract } => {
             let (mut ra, mut rb) = (r(*a), r(*b));
             if is_bit_exact_commutative(*op) && ra > rb {
                 std::mem::swap(&mut ra, &mut rb);
@@ -3280,10 +3283,7 @@ fn gvn_function(
     meter: &mut Meter,
     ledger: &mut usize,
 ) -> Result<(u32, u32, u32), Error> {
-    let nb = m
-        .functions
-        .get(func.index())
-        .map_or(0, |f| f.blocks.len());
+    let nb = m.functions.get(func.index()).map_or(0, |f| f.blocks.len());
     if nb == 0 {
         return Ok((0, 0, 0));
     }
@@ -3297,8 +3297,7 @@ fn gvn_function(
         else {
             return Ok((0, 0, 0));
         };
-        let (g, l, a) =
-            gvn_single_block(m, bid, places, replace, const_lookup, meter, ledger)?;
+        let (g, l, a) = gvn_single_block(m, bid, places, replace, const_lookup, meter, ledger)?;
         if g > 0 || l > 0 || a > 0 {
             rewrite_func_operands(m, func, replace);
         }
@@ -3392,8 +3391,7 @@ fn gvn_single_block(
         let Some(res) = node.result else {
             continue;
         };
-        if let Some(folded) =
-            fold_bit_exact_alg(m, places, replace, const_lookup, res, &node.inst)
+        if let Some(folded) = fold_bit_exact_alg(m, places, replace, const_lookup, res, &node.inst)
         {
             if let Some(r) = replace.get_mut(res.index()) {
                 *r = folded;
@@ -3602,12 +3600,12 @@ fn gvn_with_dom(
                             algebraic_folded = algebraic_folded.saturating_add(1);
                             continue;
                         }
-                        let Some((key, scope, is_load)) =
-                            gvn_key_of(m, places, replace, node, res)
+                        let Some((key, scope, is_load)) = gvn_key_of(m, places, replace, node, res)
                         else {
                             continue;
                         };
-                        if let Some(&(existing, _def_block, def_depth, def_loop)) = table.get(&key) {
+                        if let Some(&(existing, _def_block, def_depth, def_loop)) = table.get(&key)
+                        {
                             let in_scope = match scope {
                                 GvnScope::Full => true,
                                 GvnScope::Bounded => {
@@ -3654,8 +3652,8 @@ fn gvn_with_dom(
                             }
                         } else {
                             if table.len() >= table.capacity() {
-                                let new_buckets = (table.capacity().max(4).saturating_mul(2))
-                                    .next_power_of_two();
+                                let new_buckets =
+                                    (table.capacity().max(4).saturating_mul(2)).next_power_of_two();
                                 let new_bytes = new_buckets.saturating_mul(table_slot_bytes);
                                 // Hashbrown holds both the old and new bucket buffers during
                                 // rehash; charge the full transient peak before inserting, then
@@ -3911,7 +3909,13 @@ mod tests {
         assert_eq!(rep.phis_inserted, 1);
         assert_eq!(opt.vars().len(), 0);
         assert_eq!(
-            count_op(&opt, |i| matches!(i, Inst::Unary { op: UnOp::CopyObject, .. })),
+            count_op(&opt, |i| matches!(
+                i,
+                Inst::Unary {
+                    op: UnOp::CopyObject,
+                    ..
+                }
+            )),
             0
         );
         let phi_count: usize = opt.blocks().iter().map(|b| b.phis.len()).sum();
@@ -3999,8 +4003,18 @@ mod tests {
                 signed: false,
             })
             .unwrap();
-        let v2f = mb.ty(Type::Vector { elem: f32_ty, len: 2 }).unwrap();
-        let v4f = mb.ty(Type::Vector { elem: f32_ty, len: 4 }).unwrap();
+        let v2f = mb
+            .ty(Type::Vector {
+                elem: f32_ty,
+                len: 2,
+            })
+            .unwrap();
+        let v4f = mb
+            .ty(Type::Vector {
+                elem: f32_ty,
+                len: 4,
+            })
+            .unwrap();
         let in_ptr = add_ssbo(&mut mb, 0, v4f);
         let out_ptr = add_ssbo(&mut mb, 1, f32_ty);
 
@@ -4026,7 +4040,8 @@ mod tests {
         let pair = fb.composite_construct(v2f, &[bc2, c9]).unwrap();
         let final_val = fb.composite_extract(pair, &[0]).unwrap();
         let out_field = fb.access_chain(out_ptr, &[zero]).unwrap();
-        fb.store(out_field, final_val, MemAccess::default()).unwrap();
+        fb.store(out_field, final_val, MemAccess::default())
+            .unwrap();
         fb.ret(None).unwrap();
         let entry = fb.finish().unwrap();
         mb.entry(
@@ -4067,12 +4082,24 @@ mod tests {
             after_insts < before_insts / 2,
             "expected >50% shrink: {before_insts} -> {after_insts}"
         );
-        assert_eq!(count_op(&opt, |i| matches!(i, Inst::VectorShuffle { .. })), 0);
         assert_eq!(
-            count_op(&opt, |i| matches!(i, Inst::Convert { op: ConvOp::Bitcast, .. })),
+            count_op(&opt, |i| matches!(i, Inst::VectorShuffle { .. })),
             0
         );
-        assert_eq!(count_op(&opt, |i| matches!(i, Inst::CompositeInsert { .. })), 0);
+        assert_eq!(
+            count_op(&opt, |i| matches!(
+                i,
+                Inst::Convert {
+                    op: ConvOp::Bitcast,
+                    ..
+                }
+            )),
+            0
+        );
+        assert_eq!(
+            count_op(&opt, |i| matches!(i, Inst::CompositeInsert { .. })),
+            0
+        );
         assert_eq!(
             count_op(&opt, |i| matches!(i, Inst::CompositeConstruct { .. })),
             0
@@ -4359,17 +4386,32 @@ mod tests {
         let after = run_ssbo(&opt, init);
         assert_eq!(before, after, "post-roll GVN must be bit-exact");
         assert!(rep.gvn_eliminated >= 2, "expected GVN hits, got {rep:?}");
-        assert!(rep.algebraic_folded >= 4, "expected algebraic folds, got {rep:?}");
+        assert!(
+            rep.algebraic_folded >= 4,
+            "expected algebraic folds, got {rep:?}"
+        );
         // Only one IMul remains (the commutative duplicate and `* 1` were eliminated).
         assert_eq!(
-            count_op(&opt, |i| matches!(i, Inst::Binary { op: BinOp::IMul, .. })),
+            count_op(&opt, |i| matches!(
+                i,
+                Inst::Binary {
+                    op: BinOp::IMul,
+                    ..
+                }
+            )),
             1
         );
         // Select(cond, m1, m1) collapsed to m1.
         assert_eq!(count_op(&opt, |i| matches!(i, Inst::Select { .. })), 0);
         // Both FMul instructions survive because their Contraction flags differ!
         assert_eq!(
-            count_op(&opt, |i| matches!(i, Inst::Binary { op: BinOp::FMul, .. })),
+            count_op(&opt, |i| matches!(
+                i,
+                Inst::Binary {
+                    op: BinOp::FMul,
+                    ..
+                }
+            )),
             2
         );
     }
@@ -4545,7 +4587,13 @@ mod tests {
         assert_eq!(rep.immutable_loads_cse, 1, "UBO load CSEs into loop");
         // Both outer and inner `IMul` remain (bounded ALU never crosses loop boundary!).
         assert_eq!(
-            count_op(&m, |i| matches!(i, Inst::Binary { op: BinOp::IMul, .. })),
+            count_op(&m, |i| matches!(
+                i,
+                Inst::Binary {
+                    op: BinOp::IMul,
+                    ..
+                }
+            )),
             2
         );
     }
@@ -4569,8 +4617,18 @@ mod tests {
                 signed: false,
             })
             .unwrap();
-        let v2f = mb.ty(Type::Vector { elem: f32_ty, len: 2 }).unwrap();
-        let v4f = mb.ty(Type::Vector { elem: f32_ty, len: 4 }).unwrap();
+        let v2f = mb
+            .ty(Type::Vector {
+                elem: f32_ty,
+                len: 2,
+            })
+            .unwrap();
+        let v4f = mb
+            .ty(Type::Vector {
+                elem: f32_ty,
+                len: 4,
+            })
+            .unwrap();
         let img_ty = mb
             .ty(Type::Image(ImageType {
                 sampled_type: f32_ty,

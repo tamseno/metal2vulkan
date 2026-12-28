@@ -22,6 +22,7 @@ use crate::case::{
     made, Abort, ArgumentSlot, Case, Failure, Handle, Input, Linking, MetalSource, SamplerSpec,
     Side, StageInput,
 };
+use crate::cases::textures_written_by_lot::stored;
 use crate::compute_pass::{
     ComputePass, ComputeStep, Dispatching, PassResource, USAGE_READ, USAGE_WRITE,
 };
@@ -394,6 +395,8 @@ pub enum Image {
     Square,
     /// 2 by 1 `Depth32Float`: texel `x` holds `(1 + x) / 4`.
     Depth,
+    /// 4 by 4 `R32Uint`: texel `k` of image `n` holds `(k + 11 + 64 n) · 0x165667b1`.
+    Words(u32),
     /// 4 by 4 `RGBA32Float` of zeros, written, and compared after the pass.
     Written(u32),
     /// 4 by 4 `RGBA8Sint` and `RGBA8Uint` of zeros, written, and compared after the pass.
@@ -415,6 +418,8 @@ pub enum Image {
     StackedLevels,
     /// `R32Uint` of 8 by 8 by 8 and four levels, read and written.
     DeepLevels,
+    /// A texture of `cases::textures_written_by_lot`'s table, read and written.
+    Stored(u32),
     /// `R32Uint` of this type, its size alone asked: 16 by 8 by 4, a cube's faces 16 by 16, a
     /// texture buffer 32 texels, of two levels, and of 3 slices or 2 cubes; half as wide where
     /// `narrow`. Its usage is shader writes, and shader reads where `read`.
@@ -434,7 +439,10 @@ fn half_bits(v: u32) -> u16 {
 impl Image {
     /// Whether a kernel writes it.
     fn written(self) -> bool {
-        !matches!(self, Image::Colour(_) | Image::Square | Image::Depth)
+        !matches!(
+            self,
+            Image::Colour(_) | Image::Square | Image::Depth | Image::Words(_)
+        )
     }
 
     /// The image's texels, slice after slice, as [`Image::made`] loads them.
@@ -452,12 +460,15 @@ impl Image {
                 .collect(),
             Image::Square => square(|x, y, c| 1 + c + 4 * x + 16 * y, 4, 4),
             Image::Depth => f32s([0.25, 0.5]),
+            Image::Words(n) => u32s((0..16).map(|k| (k + 11 + 64 * n).wrapping_mul(0x1656_67b1))),
             Image::Written(_) => vec![0; 4 * 4 * 16],
             Image::WrittenSigned | Image::WrittenUnsigned | Image::Counted => vec![0; 4 * 4 * 4],
             Image::Stacked => u32s((0..16).chain([u32::MAX; 16])),
             Image::StackedSigned => u32s((0..16).chain([1 << 31; 16])),
             Image::Line => u32s(100..132),
-            Image::FlatLevels | Image::StackedLevels | Image::DeepLevels => Vec::new(),
+            Image::FlatLevels | Image::StackedLevels | Image::DeepLevels | Image::Stored(_) => {
+                Vec::new()
+            }
             Image::Sized { .. } => vec![0; 128],
         }
     }
@@ -501,6 +512,10 @@ impl Image {
             Image::Depth => side.texture(
                 &TextureRequest::read_2d(PixelFormat::Depth32Float.as_raw(), 2, 1)
                     .loaded(&whole([2, 1], 4)),
+            ),
+            Image::Words(_) => side.texture(
+                &TextureRequest::read_2d(PixelFormat::R32Uint.as_raw(), 4, 4)
+                    .loaded(&whole([4, 4], 4)),
             ),
             Image::Written(_) => side.texture(
                 &TextureRequest::read_2d(PixelFormat::RGBA32Float.as_raw(), 4, 4)
@@ -557,6 +572,7 @@ impl Image {
             Image::StackedLevels => {
                 side.texture(&levels(TextureType::Type2DArray, [8, 8, 1], 2, 2))
             }
+            Image::Stored(at) => stored(side, at),
             Image::DeepLevels => side.texture(&levels(TextureType::Type3D, [8, 8, 8], 4, 1)),
             Image::Sized { of, read, narrow } => {
                 let used = match read {
@@ -659,7 +675,8 @@ impl Bench {
         row: &Row,
         entry: &'static str,
     ) -> Result<Handle, Abort> {
-        let key = format!("{entry}/{:?}", row.constants);
+        let of = (row.fixture, entry, &row.constants, &row.stage_input);
+        let key = format!("{of:?}/{:?}", (row.linked, row.also_linked, row.dynamic));
         if let Some(pipeline) = kept(&self.pipelines, &key) {
             return Ok(pipeline);
         }

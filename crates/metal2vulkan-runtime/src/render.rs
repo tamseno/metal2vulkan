@@ -76,7 +76,7 @@ use crate::last_used::LastUsed;
 use crate::made::Made;
 use crate::pass::Pass;
 use crate::pipeline::{
-    access, created_through_cache, extended_slot, kept_addresses, loaded, lower,
+    access, command_word, created_through_cache, extended_slot, kept_addresses, loaded, lower,
     made_through_cache, number_samplers, of_the_device, passes, reads_input_attachments,
     reads_second_planes, slot_usage, slot_value, texture_access, translating, writes_no_more,
     FieldValue, Numbered, WordsRun,
@@ -110,8 +110,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 /// A cheap handle: clones share one state. A command buffer that draws with it keeps it until it
 /// retires. States of one content (the functions, their constant values and linked functions, and
 /// the descriptor's fields that change the compile) share its translation and `VkPipeline`s, so a
-/// guest that makes one state many times compiles it once; each numbers its own samplers. It
-/// answers no `gpuResourceID`, which Metal's state has (`MTLRenderPipelineState.gpuResourceID`).
+/// guest that makes one state many times compiles it once; each numbers its own samplers.
 #[derive(Clone)]
 pub struct RenderPipelineState {
     pub(crate) inner: Arc<RenderInner>,
@@ -158,6 +157,9 @@ pub(crate) struct RenderInner {
     pub(crate) tag: AtomicU64,
     /// The samplers the state numbers and the indices the consumer gave them.
     pub(crate) numbered: Numbered,
+    /// The word a command's record names it by; 0 for a state made without the descriptor's
+    /// `supportIndirectCommandBuffers`.
+    command_word: u32,
     /// The descriptor the state was made of (`newRenderPipelineStateWithDescriptor:error:`'s),
     /// whose functions keep their library: the content of a pass that lacks colours past its last
     /// colour attachment, or that fetches a 2D array attachment, is made of a render pipeline
@@ -2322,13 +2324,7 @@ impl Fixed {
     /// blend values when `dynamic_blend` is true so all blend permutations share pipeline cache
     /// entries). A library names those of its subset alone so a content that differs in another
     /// subset shares pipeline cache entries.
-    fn key(
-        &self,
-        front: bool,
-        frag_shader: bool,
-        frag_output: bool,
-        dynamic_blend: bool,
-    ) -> Key {
+    fn key(&self, front: bool, frag_shader: bool, frag_output: bool, dynamic_blend: bool) -> Key {
         let Fixed {
             bindings,
             divisors,
@@ -2756,6 +2752,7 @@ fn state_of(
     Ok(RenderPipelineState {
         inner: Arc::new(RenderInner {
             kept_by: crate::kept::KeptBy::default(),
+            command_word: command_word(compiled.indirect),
             compiled,
             tag: AtomicU64::new(0),
             numbered,
@@ -3303,6 +3300,12 @@ fn table_of(stage: Stage) -> Option<usize> {
         Stage::Mesh => Some(MESH),
         _ => None,
     }
+}
+
+/// The slots of `masks`, a mask a table, of the functions that run before the fragment function (a
+/// vertex function, or a mesh state's object and mesh functions) and of the fragment function.
+fn before_the_fragments(masks: [u32; TABLES]) -> (u32, u32) {
+    (masks[VERTEX] | masks[OBJECT] | masks[MESH], masks[FRAGMENT])
 }
 
 /// Whether `later`, the draws of another content of the state of `whole`, write no more than
@@ -4697,9 +4700,8 @@ impl RenderCompiled {
                 Some(LibraryPart::Front),
             )
         };
-        let build_back = || {
-            self.ensure_library(back_part, &back_cell, back_pooled, Some(LibraryPart::Back))
-        };
+        let build_back =
+            || self.ensure_library(back_part, &back_cell, back_pooled, Some(LibraryPart::Back));
         let (front, back) = if front_cell.get().is_none() && back_cell.get().is_none() {
             let (front_res, back_res) = run_beside("m2v-gpl", build_front, build_back);
             (front_res?, back_res?)
@@ -4760,7 +4762,10 @@ impl RenderCompiled {
     }
 
     /// Exact dynamic-rendering format key (`None` when rendering against a `VkRenderPass`).
-    fn formats_key(&self, pass: Option<&Arc<crate::render_pass::Object>>) -> Option<(Vec<i32>, i32, i32)> {
+    fn formats_key(
+        &self,
+        pass: Option<&Arc<crate::render_pass::Object>>,
+    ) -> Option<(Vec<i32>, i32, i32)> {
         if pass.is_some() {
             return None;
         }
@@ -4863,21 +4868,14 @@ impl RenderCompiled {
             device_lines,
             feedback_loop: self.core.capabilities.feedback_loop,
             no_fragment_ms: (!fragment).then(|| self.multisample_key(raster.positions)),
-            no_fragment_formats: (!fragment)
-                .then(|| self.formats_key(pass))
-                .flatten(),
+            no_fragment_formats: (!fragment).then(|| self.formats_key(pass)).flatten(),
         })
     }
 
     /// Device-wide pool key for a `Part::Back` (`FRAGMENT_SHADER | FRAGMENT_OUTPUT_INTERFACE`, or
     /// `FRAGMENT_OUTPUT_INTERFACE` alone when `!fragment`) library (`None` when rendering against
     /// a `VkRenderPass`).
-    fn back_key(
-        &self,
-        words: bool,
-        inputs: bool,
-        positions: bool,
-    ) -> Option<BackLibraryKey> {
+    fn back_key(&self, words: bool, inputs: bool, positions: bool) -> Option<BackLibraryKey> {
         use vk::GraphicsPipelineLibraryFlagsEXT as L;
         let (pass, _) = self.form(inputs);
         let formats = self.formats_key(pass)?;
@@ -5113,8 +5111,12 @@ impl RenderCompiled {
             .peekable();
         let stageless = taken.peek().is_none();
         let key = taken.fold(
-            self.fixed
-                .key(front, frag_shader, frag_output, self.dynamic_blend.is_some()),
+            self.fixed.key(
+                front,
+                frag_shader,
+                frag_output,
+                self.dynamic_blend.is_some(),
+            ),
             |key, stage| key.with(stage.key),
         );
         key.and(topology.as_raw() as u64)
@@ -5241,13 +5243,12 @@ impl RenderCompiled {
         let dynamic_blend = self.dynamic_blend.is_some();
         let canonical_blends =
             [vk::PipelineColorBlendAttachmentState::default(); crate::dynamic::MAX_DYNAMIC_BLENDS];
-        let mut blend = vk::PipelineColorBlendStateCreateInfo::default().attachments(
-            if dynamic_blend {
+        let mut blend =
+            vk::PipelineColorBlendStateCreateInfo::default().attachments(if dynamic_blend {
                 &canonical_blends[..fixed.blends.len()]
             } else {
                 &fixed.blends
-            },
-        );
+            });
         if !dynamic_blend {
             if let Some(op) = fixed.logic_op {
                 blend = blend.logic_op_enable(true).logic_op(op);
@@ -5272,14 +5273,14 @@ impl RenderCompiled {
         // enabled `wideLines`; the state is the pre-rasterization stages', so a back library names
         // none. Any other pipeline's create info is what it is on a device without the feature.
         let whole = subset.is_empty();
-        let has_vi = whole
-            || subset.contains(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
+        let has_vi =
+            whole || subset.contains(vk::GraphicsPipelineLibraryFlagsEXT::VERTEX_INPUT_INTERFACE);
         let front = whole
             || subset.contains(vk::GraphicsPipelineLibraryFlagsEXT::PRE_RASTERIZATION_SHADERS);
         let has_frag_shader =
             whole || subset.contains(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_SHADER);
-        let has_frag_output =
-            whole || subset.contains(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE);
+        let has_frag_output = whole
+            || subset.contains(vk::GraphicsPipelineLibraryFlagsEXT::FRAGMENT_OUTPUT_INTERFACE);
         let line_width = front && self.takes_line_width(topology, raster);
         // Include only the dynamic states belonging to the subset(s) being created so pooled
         // `Front` and `Back` libraries carry strictly valid, self-contained Vulkan GPL state.
@@ -5316,10 +5317,7 @@ impl RenderCompiled {
         // pre-rasterization `Front` library: each draw sets the colour aspect where it reads an
         // attachment through the loop, none elsewhere (`crate::render_encoder`).
         let states: Vec<vk::DynamicState> = (DYNAMIC.iter().copied().filter(in_subset))
-            .chain(
-                (front && fixed.discard)
-                    .then_some(vk::DynamicState::RASTERIZER_DISCARD_ENABLE),
-            )
+            .chain((front && fixed.discard).then_some(vk::DynamicState::RASTERIZER_DISCARD_ENABLE))
             .chain(
                 ((has_frag_shader || has_frag_output) && core.capabilities.feedback_loop)
                     .then_some(vk::DynamicState::ATTACHMENT_FEEDBACK_LOOP_ENABLE_EXT),
@@ -6315,8 +6313,20 @@ impl RenderPipelineState {
         self.inner.compiled.indirect
     }
 
+    /// `gpuResourceID`: what a program writes into an argument buffer's `render_pipeline_state`
+    /// member. A number that no other state made for indirect command buffers has in the process, a
+    /// [`ComputePipelineState`](crate::ComputePipelineState) among them; 0 for a state made without
+    /// `supportIndirectCommandBuffers`, which no command takes. A state made again in a later process
+    /// has another ID.
+    pub fn gpu_resource_id(&self) -> u64 {
+        u64::from(self.inner.command_word)
+    }
+
     /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
     /// with this pipeline may read or write (including fixed-function and pulled vertex inputs).
+    /// A mesh state's first mask holds its object and mesh functions' slots together: a set bit
+    /// says that one of the two uses its own slot of that index, not which.
+    /// [`buffer_accesses`](Self::buffer_accesses) answers each of them alone.
     /// Returns `(u32::MAX, u32::MAX)` if any shader reads or writes through an unbound address
     /// (`reads_unbound || writes_unbound`).
     pub fn used_buffer_masks(&self) -> (u32, u32) {
@@ -6345,12 +6355,13 @@ impl RenderPipelineState {
                 _ => {}
             }
         }
-        (masks[VERTEX], masks[FRAGMENT])
+        before_the_fragments(masks)
     }
 
     /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws
-    /// with this pipeline may write. Returns `(u32::MAX, u32::MAX)` if any shader writes through
-    /// an unbound address (`writes_unbound`).
+    /// with this pipeline may write. A mesh state's first mask holds its object and mesh functions'
+    /// slots together, as [`used_buffer_masks`](Self::used_buffer_masks) does. Returns
+    /// `(u32::MAX, u32::MAX)` if any shader writes through an unbound address (`writes_unbound`).
     pub fn writable_buffer_masks(&self) -> (u32, u32) {
         let draws = &self.inner.compiled.draws;
         if draws.writes_unbound {
@@ -6368,7 +6379,7 @@ impl RenderPipelineState {
             },
             |layout| layout.writable,
         );
-        (masks[VERTEX], masks[FRAGMENT])
+        before_the_fragments(masks)
     }
 
     /// `maxTotalThreadsPerObjectThreadgroup`: a mesh state's object stage's maximum by Metal's
@@ -6579,7 +6590,10 @@ mod bresenham_key_tests {
                 || (raster.polygon == Polygon::Edges && drawn != vk::PrimitiveTopology::POINT_LIST)
         };
         assert!(!point_draws_lines(vk::PrimitiveTopology::POINT_LIST, edges));
-        assert!(point_draws_lines(vk::PrimitiveTopology::TRIANGLE_LIST, edges));
+        assert!(point_draws_lines(
+            vk::PrimitiveTopology::TRIANGLE_LIST,
+            edges
+        ));
         assert!(point_draws_lines(
             vk::PrimitiveTopology::LINE_LIST,
             Raster::default()

@@ -852,7 +852,7 @@ codec_enum! {
         ObjectLocalSize(f0), ObjectFlatLocalSize, ObjectMultiRegion,
         DeepThreadgroup,
         WorkgroupSize(f0), TexelBufferWords { stage, handles },
-        TextureRows { stage }, PointClass, PolygonPoints,
+        TextureRows { stage }, PointClass, PolygonPoints, CountedGroups,
     }
     PushField {
         DispatchRegion,
@@ -1108,7 +1108,7 @@ codec_enum! {
     IoInterpolation { Flat, Smooth { sampling, perspective } }
     IoSampling { Center, Centroid, Sample, Interpolant { center, centroid, sample } }
     ColorForm {
-        Own, Raw(f0), Unorm(f0), Word(f0), Rotated { alpha_in_red, inexact },
+        Own, Raw(f0), Unorm(f0), Word(f0), Rotated { alpha_in_red, inexact }, XChannel,
     }
     CoverageLoop { NotNeeded, Looped, Unlooped, Refused(f0) }
     ChannelWrite {
@@ -1166,6 +1166,7 @@ codec_enum! {
         EncodedDraw { primitive_type, indexed },
         EncodedMeshThreadgroup { stage, size },
         EncodedObjectMemory { index, length },
+        EncodedDispatchState,
     }
 }
 

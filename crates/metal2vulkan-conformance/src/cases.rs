@@ -84,6 +84,7 @@ pub mod color_hand_overs;
 pub mod color_write_masks;
 pub mod command_buffer_errors;
 pub mod command_buffer_facts;
+pub mod command_edits_by_lot;
 pub mod command_frames;
 pub mod command_pipelines;
 pub mod command_queues;
@@ -103,6 +104,7 @@ pub mod compute_render_chains;
 pub mod compute_threadgroups;
 pub mod consumers_calls;
 pub mod copies_between_draws;
+pub mod copies_by_lot;
 pub mod copy_offsets;
 pub mod copy_out_strides;
 pub mod counted_limits;
@@ -178,6 +180,7 @@ pub mod function_bindings;
 pub mod function_constant_setters;
 pub mod function_constants_half3;
 pub mod function_facts;
+pub mod functions_by_lot;
 pub mod gpu_frames;
 pub mod half_derivatives;
 pub mod half_output_blends;
@@ -200,6 +203,7 @@ pub mod host_rings;
 pub mod host_texels;
 pub mod host_writes;
 pub mod imageblock_cells;
+pub mod imageblock_lanes;
 pub mod imageblock_sizes;
 pub mod imageblock_slice_past_grid;
 pub mod imageblock_slices;
@@ -219,6 +223,7 @@ pub mod large_overs;
 pub mod late_aspect_stores;
 pub mod layered_attachment_reads;
 pub mod layered_targets;
+pub mod layouts_by_lot;
 pub mod left_out_samples;
 pub mod less_used_forms;
 pub mod level_sizes;
@@ -255,6 +260,7 @@ pub mod mesh_point_sizes;
 pub mod mesh_primitives;
 pub mod mesh_resources;
 pub mod mesh_simd_groups;
+pub mod meshes_by_lot;
 pub mod metadata_answers;
 pub mod metadata_draws;
 pub mod multisample_reads;
@@ -440,6 +446,7 @@ pub mod texture_view_casts;
 pub mod texture_views;
 pub mod textures;
 pub mod textures_not_made;
+pub mod textures_written_by_lot;
 pub mod threadgroup_start;
 pub mod threads_by_lot;
 pub mod tile_pipeline_descriptors;
@@ -454,6 +461,7 @@ pub mod two_plane_heap_blits;
 pub mod two_plane_samples;
 pub mod two_plane_usages;
 pub mod unmatched_varyings;
+pub mod updated_texels;
 pub mod usage_flags;
 pub mod ushort_grid;
 pub mod vector_word_phases;
@@ -471,6 +479,7 @@ pub mod view_pairs;
 pub mod viewport_cuts;
 pub mod viewport_ends;
 pub mod viewport_maps;
+pub mod views_by_lot;
 pub mod visibility;
 pub mod visibility_counts;
 pub mod visibility_fetches;
@@ -557,6 +566,8 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(pipeline_option_reflection::all()),
         boxed(binary_archives::all()),
         boxed(bindings_by_lot::all()),
+        boxed(command_edits_by_lot::all()),
+        boxed(meshes_by_lot::all()),
         boxed(dynamic_libraries::all()),
         boxed(compute_pipeline_descriptors::all()),
         boxed(tile_pipeline_descriptors::all()),
@@ -841,7 +852,9 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(srgb_fetch::all()),
         boxed(shader_handles::all()),
         boxed(shader_words::all()),
+        boxed(textures_written_by_lot::all()),
         boxed(threads_by_lot::all()),
+        boxed(functions_by_lot::all()),
         boxed(programs::all()),
         boxed(fixture_programs::all()),
         boxed(fixture_draws::all()),
@@ -941,6 +954,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(sample_turns::all()),
         boxed(asked_once::all()),
         boxed(draw_offsets::all()),
+        boxed(layouts_by_lot::all()),
         boxed(split_passes::all()),
         boxed(asked_again::all()),
         boxed(made_patches::all()),
@@ -959,6 +973,8 @@ pub fn all() -> Vec<Box<dyn Case>> {
         quiet_words::all(),
         drawn_by_lot::all(),
         boxed(encoders_by_lot::all()),
+        copies_by_lot::all(),
+        views_by_lot::all(),
         boxed(passes_by_lot::all()),
         boxed(viewport_ends::all()),
         boxed(left_out_samples::all()),
@@ -968,6 +984,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(extended_range_depths::all()),
         boxed(words_and_slots::all()),
         boxed(worked_words::all()),
+        boxed(imageblock_lanes::all()),
         boxed(imageblock_slices::all()),
         boxed(view_pairs::all()),
         boxed(counted_limits::all()),
@@ -981,6 +998,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(quad_handles::all()),
         boxed(once_set_bindings::all()),
         boxed(forms_some_devices_refuse::all()),
+        boxed(updated_texels::all()),
         viewport_cuts::all(),
         viewport_maps::all(),
     ];

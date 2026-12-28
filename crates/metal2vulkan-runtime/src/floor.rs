@@ -339,8 +339,7 @@ pub const PIPELINE_LIBRARY_EXTENSIONS: &[&CStr] = &[
 /// rendering pipelines without dual-source blending or logic operations share fragment/output
 /// pipeline libraries and cache entries across blend states and record color-blend state
 /// dynamically per draw.
-pub const DYNAMIC_COLOR_BLEND_EXTENSIONS: &[&CStr] =
-    &[ash::ext::extended_dynamic_state3::NAME];
+pub const DYNAMIC_COLOR_BLEND_EXTENSIONS: &[&CStr] = &[ash::ext::extended_dynamic_state3::NAME];
 
 /// The device extension of explicit device-memory residency priority (`VK_EXT_memory_priority`):
 /// device creation enables it, with `memoryPriority`, where the device lists it and reports the
@@ -1754,6 +1753,13 @@ pub enum DriverBug {
     /// ([`Metrics::textures_over_compressible_memory`](crate::Metrics::textures_over_compressible_memory)),
     /// as its texels may read scrambled.
     AliasCompression,
+    /// NVIDIA's driver (`VK_DRIVER_ID_NVIDIA_PROPRIETARY`), below 581.29: making a pipeline whose
+    /// shader holds `OpQuantizeToF16` can end the process in the driver's compiler. Reported on a
+    /// Tesla P4 at 528.24 and 536.25 on Windows, not reproduced by us; a GTX 1070 Max-Q at 581.29
+    /// ran the same guest system, and no version between was seen, nor one below. The translator's
+    /// modules round a `half` by integer arithmetic there, to Metal's value. They hold the
+    /// instruction on no device with `shaderFloat16`, so the row changes nothing on one.
+    QuantizeToF16,
 }
 
 /// No Metal counterpart: one item of the floor that a device lacks.

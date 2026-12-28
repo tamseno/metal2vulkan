@@ -682,6 +682,17 @@ impl<'a> RtSide<'a> {
         let _ = wait;
     }
 
+    /// Whether a cut from here on would part an execution of indirect commands from a later change of
+    /// them on the GPU, which `asked` answers where a test has the side's work cut
+    /// (`crate::cut_work`): it is then kept whole while the pieces wait.
+    fn parts_a_change(&self, asked: impl FnOnce() -> bool) {
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        if let Some(cuts) = &self.cuts {
+            cuts.parts_a_change(asked());
+        }
+        let _ = asked;
+    }
+
     /// How many command buffers the case's work was cut into so far, but for those it commits itself.
     fn pieces_so_far(&self) -> usize {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -876,6 +887,16 @@ impl<'a> RtSide<'a> {
     fn held_texture(&self, handle: Handle) -> Answer<&rt::Texture> {
         (self.textures.get(handle.0 as usize))
             .ok_or_else(|| Failure::named("NoSuchHandle", format!("texture {}", handle.0)))
+    }
+
+    fn held_kernel(&self, handle: Handle) -> Answer<&rt::ComputePipelineState> {
+        (self.pipelines.get(handle.0 as usize))
+            .ok_or_else(|| Failure::named("NoSuchHandle", format!("pipeline {}", handle.0)))
+    }
+
+    fn held_drawing(&self, handle: Handle) -> Answer<&rt::RenderPipelineState> {
+        (self.render_pipelines.get(handle.0 as usize))
+            .ok_or_else(|| Failure::named("NoSuchHandle", format!("render pipeline {}", handle.0)))
     }
 
     fn held_library(&self, handle: Handle) -> Answer<&rt::Library> {
@@ -2758,13 +2779,11 @@ impl Side for RtSide<'_> {
                     commands.push(handle);
                     self.held_commands(handle)?.gpu_resource_id()
                 }
-                ArgumentSlot::RenderPipeline(_) => {
-                    return Err(Failure::unavailable("MTLRenderPipelineState.gpuResourceID"));
+                ArgumentSlot::RenderPipeline(handle) => {
+                    self.held_drawing(handle)?.gpu_resource_id()
                 }
-                ArgumentSlot::ComputePipeline(_) => {
-                    return Err(Failure::unavailable(
-                        "MTLComputePipelineState.gpuResourceID",
-                    ));
+                ArgumentSlot::ComputePipeline(handle) => {
+                    self.held_kernel(handle)?.gpu_resource_id()
                 }
             };
             words.extend(word.to_le_bytes());

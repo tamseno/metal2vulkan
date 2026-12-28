@@ -65,7 +65,9 @@ impl<'a> SpecValues<'a> {
     fn get(&self, id: u32) -> Option<u64> {
         match self {
             // Preserve `BTreeMap::from_iter` last-entry-wins semantics if duplicate ids exist.
-            SpecValues::Small(slice) => slice.iter().rev().find(|&&(k, _)| k == id).map(|&(_, v)| v),
+            SpecValues::Small(slice) => {
+                slice.iter().rev().find(|&&(k, _)| k == id).map(|&(_, v)| v)
+            }
             SpecValues::Map(map) => map.get(&id).copied(),
         }
     }
@@ -126,8 +128,7 @@ pub fn specialize(words: &[u32], values: &[(u32, u64)]) -> Result<Vec<u32>, Erro
                     spec_ids.insert(operand(1)?, operand(3)?);
                     continue;
                 }
-                if dec == Decoration::BuiltIn as u32
-                    && operand(3)? == BuiltIn::WorkgroupSize as u32
+                if dec == Decoration::BuiltIn as u32 && operand(3)? == BuiltIn::WorkgroupSize as u32
                 {
                     workgroup = Some(operand(1)?);
                     continue;

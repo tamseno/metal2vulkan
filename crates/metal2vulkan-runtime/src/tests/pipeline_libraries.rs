@@ -654,15 +654,98 @@ mod on_device {
                 alpha: 1.0,
             };
             vec![
-                ("mask_rg", render(PixelFormat::RGBA8Unorm, 4, bg, &p_mask_rg, &white, None, 1)),
-                ("mask_all_after_rg", render(PixelFormat::RGBA8Unorm, 4, bg, &p_mask_all, &white, None, 1)),
-                ("alpha_blend", render(PixelFormat::RGBA8Unorm, 4, bg, &p_alpha_blend, &blue_half, None, 1)),
-                ("blend_const", render(PixelFormat::RGBA8Unorm, 4, bg, &p_blend_const, &white, Some([0.25, 0.5, 0.75, 1.0]), 1)),
-                ("bgra_srgb_blend", render(PixelFormat::BGRA8UnormSRGB, 4, bg, &p_bgra_srgb, &blue_half, None, 1)),
-                ("rgba16f_blend", render(PixelFormat::RGBA16Float, 8, bg, &p_rgba16f, &blue_half, None, 1)),
-                ("fetch_rg", render(PixelFormat::RGBA8Unorm, 4, bg, &p_fetch_rg, &blue_half, None, 2)),
-                ("fetch_all_after_rg", render(PixelFormat::RGBA8Unorm, 4, bg, &p_fetch_all, &blue_half, None, 2)),
-                ("fetch_blend", render(PixelFormat::RGBA8Unorm, 4, bg, &p_fetch_blend, &blue_half, None, 2)),
+                (
+                    "mask_rg",
+                    render(PixelFormat::RGBA8Unorm, 4, bg, &p_mask_rg, &white, None, 1),
+                ),
+                (
+                    "mask_all_after_rg",
+                    render(PixelFormat::RGBA8Unorm, 4, bg, &p_mask_all, &white, None, 1),
+                ),
+                (
+                    "alpha_blend",
+                    render(
+                        PixelFormat::RGBA8Unorm,
+                        4,
+                        bg,
+                        &p_alpha_blend,
+                        &blue_half,
+                        None,
+                        1,
+                    ),
+                ),
+                (
+                    "blend_const",
+                    render(
+                        PixelFormat::RGBA8Unorm,
+                        4,
+                        bg,
+                        &p_blend_const,
+                        &white,
+                        Some([0.25, 0.5, 0.75, 1.0]),
+                        1,
+                    ),
+                ),
+                (
+                    "bgra_srgb_blend",
+                    render(
+                        PixelFormat::BGRA8UnormSRGB,
+                        4,
+                        bg,
+                        &p_bgra_srgb,
+                        &blue_half,
+                        None,
+                        1,
+                    ),
+                ),
+                (
+                    "rgba16f_blend",
+                    render(
+                        PixelFormat::RGBA16Float,
+                        8,
+                        bg,
+                        &p_rgba16f,
+                        &blue_half,
+                        None,
+                        1,
+                    ),
+                ),
+                (
+                    "fetch_rg",
+                    render(
+                        PixelFormat::RGBA8Unorm,
+                        4,
+                        bg,
+                        &p_fetch_rg,
+                        &blue_half,
+                        None,
+                        2,
+                    ),
+                ),
+                (
+                    "fetch_all_after_rg",
+                    render(
+                        PixelFormat::RGBA8Unorm,
+                        4,
+                        bg,
+                        &p_fetch_all,
+                        &blue_half,
+                        None,
+                        2,
+                    ),
+                ),
+                (
+                    "fetch_blend",
+                    render(
+                        PixelFormat::RGBA8Unorm,
+                        4,
+                        bg,
+                        &p_fetch_blend,
+                        &blue_half,
+                        None,
+                        2,
+                    ),
+                ),
             ]
         };
 
@@ -733,7 +816,10 @@ mod on_device {
             let mut buffers = Buffers::new(device);
             let whole = [-1.0_f32, -1.0, 3.0, -1.0, -1.0, 3.0];
             let positions = buffers.of(device, &floats(&whole));
-            let c1_data: Vec<f32> = [[0.2_f32, 0.5, 0.8, 0.6]; 3].into_iter().flatten().collect();
+            let c1_data: Vec<f32> = [[0.2_f32, 0.5, 0.8, 0.6]; 3]
+                .into_iter()
+                .flatten()
+                .collect();
             let c1 = buffers.of(device, &floats(&c1_data));
             let mut out = Vec::new();
 
@@ -755,7 +841,10 @@ mod on_device {
             let p_ds_blend = state(name, device, &ds_d);
 
             let mut ds_mask_d = ds_d.clone();
-            ds_mask_d.color_attachments[0].as_mut().expect("att").write_mask = M::RED | M::GREEN;
+            ds_mask_d.color_attachments[0]
+                .as_mut()
+                .expect("att")
+                .write_mask = M::RED | M::GREEN;
             let p_ds_rg = state(name, device, &ds_mask_d);
 
             {
@@ -779,8 +868,9 @@ mod on_device {
                 };
                 let mut write_stencil = DepthStencilDescriptor::default();
                 write_stencil.front_face_stencil.stencil_compare_function = CompareFunction::Always;
-                write_stencil.front_face_stencil.depth_stencil_pass_operation =
-                    StencilOperation::Replace;
+                write_stencil
+                    .front_face_stencil
+                    .depth_stencil_pass_operation = StencilOperation::Replace;
                 write_stencil.back_face_stencil = write_stencil.front_face_stencil;
                 let ds_write = device.new_depth_stencil_state(&write_stencil);
 
@@ -1009,8 +1099,8 @@ mod on_device {
         use crate::tests::draw::on_device::{floats, pass, read, target};
         use crate::tests::flat_center::on_device::function as air_fn;
         use crate::{
-            ClearColor, ColorAttachmentDescriptor, LoadAction, PrimitiveType,
-            StoreAction, TextureDescriptor, TextureType, TextureUsage, Viewport,
+            ClearColor, ColorAttachmentDescriptor, LoadAction, PrimitiveType, StoreAction,
+            TextureDescriptor, TextureType, TextureUsage, Viewport,
         };
         use metal2vulkan::metal::{BlendFactor as F, BlendOperation as O, ColorWriteMask as M};
         use metal2vulkan_devtools::fixtures_dir;
@@ -1065,8 +1155,14 @@ define <4 x float> @{fname}(<4 x float> %col) {{
         };
 
         let vs = air_fn(VS_PERSP, "vs_persp");
-        let fs_smooth = air_fn(&make_fs("fs_smooth", r#"!"air.center", !"air.perspective""#), "fs_smooth");
-        let fs_nopersp = air_fn(&make_fs("fs_nopersp", r#"!"air.center", !"air.no_perspective""#), "fs_nopersp");
+        let fs_smooth = air_fn(
+            &make_fs("fs_smooth", r#"!"air.center", !"air.perspective""#),
+            "fs_smooth",
+        );
+        let fs_nopersp = air_fn(
+            &make_fs("fs_nopersp", r#"!"air.center", !"air.no_perspective""#),
+            "fs_nopersp",
+        );
         let fs_flat = air_fn(&make_fs("fs_flat", r#"!"air.flat""#), "fs_flat");
         let quad_lib = crate::tests::draw::on_device::library(
             &fixtures_dir().join("fragment_quad_derivatives.ll"),
@@ -1078,22 +1174,23 @@ define <4 x float> @{fname}(<4 x float> %col) {{
         let run_pass = |name: &str, device: &Device| -> Vec<(&'static str, Vec<u8>)> {
             let queue = device.new_command_queue(4).expect("queue");
             let mut out = Vec::new();
-            let make_pso = |fs: &crate::StageSource, blend: bool, samples: u32, fmt: PixelFormat| {
-                let mut d = RenderPipelineDescriptor::new(vs.clone());
-                d.fragment = Some(fs.clone());
-                d.raster_sample_count = samples;
-                let mut att = ColorAttachmentDescriptor::new(fmt);
-                att.blending_enabled = blend;
-                att.source_rgb_blend_factor = F::SourceAlpha;
-                att.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
-                att.rgb_blend_operation = O::Add;
-                att.source_alpha_blend_factor = F::One;
-                att.destination_alpha_blend_factor = F::OneMinusSourceAlpha;
-                att.alpha_blend_operation = O::Add;
-                att.write_mask = M::ALL;
-                d.color_attachments[0] = Some(att);
-                state(name, device, &d)
-            };
+            let make_pso =
+                |fs: &crate::StageSource, blend: bool, samples: u32, fmt: PixelFormat| {
+                    let mut d = RenderPipelineDescriptor::new(vs.clone());
+                    d.fragment = Some(fs.clone());
+                    d.raster_sample_count = samples;
+                    let mut att = ColorAttachmentDescriptor::new(fmt);
+                    att.blending_enabled = blend;
+                    att.source_rgb_blend_factor = F::SourceAlpha;
+                    att.destination_rgb_blend_factor = F::OneMinusSourceAlpha;
+                    att.rgb_blend_operation = O::Add;
+                    att.source_alpha_blend_factor = F::One;
+                    att.destination_alpha_blend_factor = F::OneMinusSourceAlpha;
+                    att.alpha_blend_operation = O::Add;
+                    att.write_mask = M::ALL;
+                    d.color_attachments[0] = Some(att);
+                    state(name, device, &d)
+                };
 
             // 1) Shared Front across Smooth (blended FIRST!), Smooth (opaque SECOND!),
             //    NoPerspective, Flat, and FragCoord/dFdx/dFdy!
@@ -1110,36 +1207,52 @@ define <4 x float> @{fname}(<4 x float> %col) {{
                 blue: 0.3,
                 alpha: 1.0,
             };
-            let draw_1x = |pso: &crate::RenderPipelineState, fmt: PixelFormat, unit: usize, sub_vp: bool| {
-                let tex = target(device, fmt, TextureUsage::RENDER_TARGET);
-                let mut rp = pass(&tex, None);
-                rp.color_attachments[0].clear_color = bg;
-                let cb = queue.command_buffer().expect("cb");
-                let mut enc = cb.render_command_encoder(&rp).expect("enc");
-                if sub_vp {
-                    enc.set_viewport(Viewport {
-                        origin_x: 1.0,
-                        origin_y: 1.0,
-                        width: 6.0,
-                        height: 6.0,
-                        znear: 0.0,
-                        zfar: 1.0,
-                    })
-                    .expect("vp");
-                }
-                enc.set_render_pipeline_state(pso).expect("pso");
-                enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
-                    .expect("draw");
-                enc.end_encoding();
-                ran(name, &cb);
-                read(&tex, unit)
-            };
+            let draw_1x =
+                |pso: &crate::RenderPipelineState, fmt: PixelFormat, unit: usize, sub_vp: bool| {
+                    let tex = target(device, fmt, TextureUsage::RENDER_TARGET);
+                    let mut rp = pass(&tex, None);
+                    rp.color_attachments[0].clear_color = bg;
+                    let cb = queue.command_buffer().expect("cb");
+                    let mut enc = cb.render_command_encoder(&rp).expect("enc");
+                    if sub_vp {
+                        enc.set_viewport(Viewport {
+                            origin_x: 1.0,
+                            origin_y: 1.0,
+                            width: 6.0,
+                            height: 6.0,
+                            znear: 0.0,
+                            zfar: 1.0,
+                        })
+                        .expect("vp");
+                    }
+                    enc.set_render_pipeline_state(pso).expect("pso");
+                    enc.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                        .expect("draw");
+                    enc.end_encoding();
+                    ran(name, &cb);
+                    read(&tex, unit)
+                };
 
-            out.push(("smooth_blend_first", draw_1x(&p_smooth_blend, PixelFormat::RGBA8Unorm, 4, false)));
-            out.push(("smooth_opaque_second", draw_1x(&p_smooth_opaque, PixelFormat::RGBA8Unorm, 4, false)));
-            out.push(("nopersp_shared_front", draw_1x(&p_nopersp, PixelFormat::RGBA8Unorm, 4, false)));
-            out.push(("flat_shared_front", draw_1x(&p_flat, PixelFormat::RGBA8Unorm, 4, false)));
-            out.push(("quad_fragcoord_subvp", draw_1x(&p_quad, PixelFormat::RGBA16Float, 8, true)));
+            out.push((
+                "smooth_blend_first",
+                draw_1x(&p_smooth_blend, PixelFormat::RGBA8Unorm, 4, false),
+            ));
+            out.push((
+                "smooth_opaque_second",
+                draw_1x(&p_smooth_opaque, PixelFormat::RGBA8Unorm, 4, false),
+            ));
+            out.push((
+                "nopersp_shared_front",
+                draw_1x(&p_nopersp, PixelFormat::RGBA8Unorm, 4, false),
+            ));
+            out.push((
+                "flat_shared_front",
+                draw_1x(&p_flat, PixelFormat::RGBA8Unorm, 4, false),
+            ));
+            out.push((
+                "quad_fragcoord_subvp",
+                draw_1x(&p_quad, PixelFormat::RGBA16Float, 8, true),
+            ));
 
             // 4x MSAA resolved to 1x target, reusing Front created for 1x MSAA!
             {
@@ -1170,10 +1283,8 @@ define <4 x float> @{fname}(<4 x float> %col) {{
             out
         };
 
-        let cache_dir = std::env::temp_dir().join(format!(
-            "m2v_gpl_cache_test_{}",
-            std::process::id()
-        ));
+        let cache_dir =
+            std::env::temp_dir().join(format!("m2v_gpl_cache_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&cache_dir);
         let _ = std::fs::create_dir_all(&cache_dir);
         let opts_cached = || DeviceOptions {
@@ -1313,10 +1424,20 @@ define <4 x float> @fs_att1_gap(<4 x float> %col) {
 
         let make_vd = |stride: Option<u32>| -> VertexDescriptor {
             let mut vd = VertexDescriptor::default();
-            vd.layouts.insert(0, VertexBufferLayoutDescriptor::new(stride));
-            vd.attributes.insert(0, VertexAttributeDescriptor::new(VertexFormat::Float2, 0, 0));
-            vd.attributes.insert(1, VertexAttributeDescriptor::new(VertexFormat::Float2, 8, 0));
-            vd.attributes.insert(2, VertexAttributeDescriptor::new(VertexFormat::Float4, 16, 0));
+            vd.layouts
+                .insert(0, VertexBufferLayoutDescriptor::new(stride));
+            vd.attributes.insert(
+                0,
+                VertexAttributeDescriptor::new(VertexFormat::Float2, 0, 0),
+            );
+            vd.attributes.insert(
+                1,
+                VertexAttributeDescriptor::new(VertexFormat::Float2, 8, 0),
+            );
+            vd.attributes.insert(
+                2,
+                VertexAttributeDescriptor::new(VertexFormat::Float4, 16, 0),
+            );
             vd
         };
 
@@ -1326,15 +1447,15 @@ define <4 x float> @fs_att1_gap(<4 x float> %col) {
             // Interleaved 32-byte vertices: pos(2f), uv(2f), col(4f)
             let v32: Vec<f32> = vec![
                 -1.0, -1.0, 0.2, 0.3, 0.9, 0.5, 0.8, 0.7, // v0
-                 3.0, -1.0, 1.0, 0.3, 0.9, 0.5, 0.8, 0.7, // v1
-                -1.0,  3.0, 0.2, 1.0, 0.9, 0.5, 0.8, 0.7, // v2
+                3.0, -1.0, 1.0, 0.3, 0.9, 0.5, 0.8, 0.7, // v1
+                -1.0, 3.0, 0.2, 1.0, 0.9, 0.5, 0.8, 0.7, // v2
             ];
             let vb32 = buffers.of(device, &floats(&v32));
             // 48-byte strided vertices (extra 4 floats of padding per vertex)
             let v48: Vec<f32> = vec![
-                -1.0, -1.0, 0.4, 0.6, 0.2, 0.9, 0.7, 0.5, 99.0, 99.0, 99.0, 99.0,
-                 3.0, -1.0, 0.8, 0.6, 0.2, 0.9, 0.7, 0.5, 99.0, 99.0, 99.0, 99.0,
-                -1.0,  3.0, 0.4, 0.9, 0.2, 0.9, 0.7, 0.5, 99.0, 99.0, 99.0, 99.0,
+                -1.0, -1.0, 0.4, 0.6, 0.2, 0.9, 0.7, 0.5, 99.0, 99.0, 99.0, 99.0, 3.0, -1.0, 0.8,
+                0.6, 0.2, 0.9, 0.7, 0.5, 99.0, 99.0, 99.0, 99.0, -1.0, 3.0, 0.4, 0.9, 0.2, 0.9,
+                0.7, 0.5, 99.0, 99.0, 99.0, 99.0,
             ];
             let vb48 = buffers.of(device, &floats(&v48));
 
@@ -1662,7 +1783,12 @@ define <4 x float> @fs_packed_fetch(<4 x float> %pos, <2 x float> %uv, float %s1
             mono_px.push((name.to_owned(), run_seq(name, &device)));
         });
         for ((name, g), (_, m)) in gpl_px.iter().zip(&mono_px) {
-            println!("same_pass_switch: match={} GPL={:?} MONO={:?}", g == m, &g[..16], &m[..16]);
+            println!(
+                "same_pass_switch: match={} GPL={:?} MONO={:?}",
+                g == m,
+                &g[..16],
+                &m[..16]
+            );
             assert_eq!(g, m, "{name}: MISMATCH in same_pass_switch!");
         }
     }
@@ -1743,8 +1869,14 @@ define <4 x float> @fs_packed_fetch(<4 x float> %pos, <2 x float> %uv, float %s1
                 let made = metrics.back_libraries_made - before_back_made;
                 let found = metrics.back_libraries_found - before_back_found;
                 println!("eds3_dynamic_blend ({name}): back made={made}, back found={found}");
-                assert_eq!(made, 1, "{name}: all 4 blend states must share 1 Back library");
-                assert!(found >= 3, "{name}: expected >= 3 Back library hits, got {found}");
+                assert_eq!(
+                    made, 1,
+                    "{name}: all 4 blend states must share 1 Back library"
+                );
+                assert!(
+                    found >= 3,
+                    "{name}: expected >= 3 Back library hits, got {found}"
+                );
             }
 
             let tex = target(device, PixelFormat::RGBA8Unorm, TextureUsage::RENDER_TARGET);
@@ -1790,7 +1922,8 @@ define <4 x float> @fs_packed_fetch(<4 x float> %pos, <2 x float> %uv, float %s1
             .chain(DYNAMIC_COLOR_BLEND_EXTENSIONS)
             .copied()
             .collect();
-        let without_both: &'static [&'static std::ffi::CStr] = Box::leak(without_both.into_boxed_slice());
+        let without_both: &'static [&'static std::ffi::CStr] =
+            Box::leak(without_both.into_boxed_slice());
         let mono_opts = || DeviceOptions {
             without: without_both,
             ..DeviceOptions::default()
@@ -1800,8 +1933,16 @@ define <4 x float> @fs_packed_fetch(<4 x float> %pos, <2 x float> %uv, float %s1
             mono_px.push((name.to_owned(), run_blends(name, &device, false)));
         });
         for ((name, e), (_, m)) in eds3_px.iter().zip(&mono_px) {
-            println!("eds3_dynamic_blend: match={} EDS3={:?} MONO={:?}", e == m, &e[..16], &m[..16]);
-            assert_eq!(e, m, "{name}: EDS3 dynamic blend pixel mismatch vs monolithic!");
+            println!(
+                "eds3_dynamic_blend: match={} EDS3={:?} MONO={:?}",
+                e == m,
+                &e[..16],
+                &m[..16]
+            );
+            assert_eq!(
+                e, m,
+                "{name}: EDS3 dynamic blend pixel mismatch vs monolithic!"
+            );
         }
     }
 
@@ -1861,26 +2002,27 @@ define <4 x float> @fs_packed_fetch(<4 x float> %pos, <2 x float> %uv, float %s1
             let p_logic = state(name, device, &d_logic);
 
             // Static dual-source blend pipeline (when device supports `dualSrcBlend`).
-            let p_dual = (device.core().capabilities.features.core.dual_src_blend != 0).then(|| {
-                let mut d_dual = RenderPipelineDescriptor::new(StageSource::Function(
-                    FunctionDescriptor::new(ex.function("colored_vertex").expect("v")),
-                ));
-                d_dual.fragment = Some(StageSource::Function(FunctionDescriptor::new(
-                    stage_io
-                        .function("stage_io_fragment_dual_source")
-                        .expect("dual"),
-                )));
-                let mut a = ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm);
-                a.blending_enabled = true;
-                a.source_rgb_blend_factor = F::One;
-                a.destination_rgb_blend_factor = F::OneMinusSource1Color;
-                a.rgb_blend_operation = O::Add;
-                a.source_alpha_blend_factor = F::One;
-                a.destination_alpha_blend_factor = F::OneMinusSource1Alpha;
-                a.alpha_blend_operation = O::Add;
-                d_dual.color_attachments[0] = Some(a);
-                state(name, device, &d_dual)
-            });
+            let p_dual =
+                (device.core().capabilities.features.core.dual_src_blend != 0).then(|| {
+                    let mut d_dual = RenderPipelineDescriptor::new(StageSource::Function(
+                        FunctionDescriptor::new(ex.function("colored_vertex").expect("v")),
+                    ));
+                    d_dual.fragment = Some(StageSource::Function(FunctionDescriptor::new(
+                        stage_io
+                            .function("stage_io_fragment_dual_source")
+                            .expect("dual"),
+                    )));
+                    let mut a = ColorAttachmentDescriptor::new(PixelFormat::RGBA8Unorm);
+                    a.blending_enabled = true;
+                    a.source_rgb_blend_factor = F::One;
+                    a.destination_rgb_blend_factor = F::OneMinusSource1Color;
+                    a.rgb_blend_operation = O::Add;
+                    a.source_alpha_blend_factor = F::One;
+                    a.destination_alpha_blend_factor = F::OneMinusSource1Alpha;
+                    a.alpha_blend_operation = O::Add;
+                    d_dual.color_attachments[0] = Some(a);
+                    state(name, device, &d_dual)
+                });
 
             // 0-color-attachment depth-only pipeline.
             let mut d_depth = RenderPipelineDescriptor::new(StageSource::Function(
@@ -1890,7 +2032,11 @@ define <4 x float> @fs_packed_fetch(<4 x float> %pos, <2 x float> %uv, float %s1
             let p_depth = state(name, device, &d_depth);
 
             let tex = target(device, PixelFormat::RGBA8Unorm, TextureUsage::RENDER_TARGET);
-            let depth_tex = target(device, PixelFormat::Depth32Float, TextureUsage::RENDER_TARGET);
+            let depth_tex = target(
+                device,
+                PixelFormat::Depth32Float,
+                TextureUsage::RENDER_TARGET,
+            );
 
             let cb = queue.command_buffer().expect("cb");
             // Pass 1: 0-color depth-only pass (static blend fallback!).
@@ -1960,8 +2106,16 @@ define <4 x float> @fs_packed_fetch(<4 x float> %pos, <2 x float> %uv, float %s1
             mono_px.push((name.to_owned(), run_interleave(name, &device)));
         });
         for ((name, e), (_, m)) in eds3_px.iter().zip(&mono_px) {
-            println!("eds3_interleave: match={} EDS3={:?} MONO={:?}", e == m, &e[..16], &m[..16]);
-            assert_eq!(e, m, "{name}: EDS3 static-fallback interleaving mismatch vs monolithic!");
+            println!(
+                "eds3_interleave: match={} EDS3={:?} MONO={:?}",
+                e == m,
+                &e[..16],
+                &m[..16]
+            );
+            assert_eq!(
+                e, m,
+                "{name}: EDS3 static-fallback interleaving mismatch vs monolithic!"
+            );
         }
     }
 
@@ -2021,9 +2175,8 @@ define void @observe_wg(ptr addrspace(1) %out, <3 x i32> %lid, <3 x i32> %size) 
         let bc = llvm_assemble_text(KERNEL_AIR);
         let lib = Library::from_air(&bc).expect("bitcode");
         let func = lib.function("observe_wg").expect("observe_wg");
-        let desc = ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(
-            func,
-        )));
+        let desc =
+            ComputePipelineDescriptor::new(StageSource::Function(FunctionDescriptor::new(func)));
 
         let run_once = |name: &str, device: &Device, expect_prewarm: bool| -> Vec<u32> {
             let pso = device
@@ -2042,9 +2195,7 @@ define void @observe_wg(ptr addrspace(1) %out, <3 x i32> %lid, <3 x i32> %size) 
             let block = device
                 .take_block(MemoryClass::Shared, len)
                 .expect("Shared block");
-            let buf = device
-                .new_buffer(block.id, 0, len, Some(0))
-                .expect("buf");
+            let buf = device.new_buffer(block.id, 0, len, Some(0)).expect("buf");
             let contents = buf.contents().expect("mapped");
             // SAFETY: buffer is alive and exclusively owned here.
             unsafe { std::ptr::write_bytes(contents.as_ptr(), 0, len as usize) };

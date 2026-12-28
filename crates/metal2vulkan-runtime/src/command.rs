@@ -25,6 +25,7 @@ use crate::hazard::{Access, Hazards, Marked};
 use crate::indirect::IndirectCommandBuffer;
 use crate::joined::{OpenPass, Uses};
 use crate::kept::{empty, ByKind, Handle, Lent, Uncounted, KEPT_BOUND};
+use crate::loops::Loops;
 use crate::memory::{Block, BlockId};
 use crate::over::{self, Outside, Overs, Reached, Through};
 use crate::pipeline::{Compiled, ComputePipelineState, Listed, PUSH_STAGES};
@@ -384,6 +385,9 @@ pub(crate) struct Building {
     /// The rendering the last render encoder's end left open, which the next command ends
     /// ([`settle_pass`](Self::settle_pass)).
     pub(crate) open_pass: Option<OpenPass>,
+    /// A rendering may be open or images may wait in the feedback layout, with no render encoder
+    /// open: what the next command settles ([`settle_pass`](Self::settle_pass)).
+    pub(crate) unsettled: bool,
     /// The copies recorded ahead of the current segment's commands ([`Segment::ahead`]), none
     /// while it has none.
     pub(crate) ahead: Option<CopyRun>,
@@ -413,6 +417,9 @@ pub(crate) struct Building {
     /// What the current segment's commands wrote since the last barrier that ordered every
     /// earlier command before every later one ([`order`](Self::order)).
     unordered: Unordered,
+    /// The images its passes left in the feedback layout: none once a command buffer ends
+    /// ([`close`](Self::close)).
+    loops: Loops,
     /// The compute pipeline bound in the current segment's command buffer
     /// ([`bind_compute`](Self::bind_compute)).
     pub(crate) bound: Option<vk::Pipeline>,
@@ -549,6 +556,8 @@ pub(crate) struct Again {
     /// ([`Building::overs_after_again`]): the segment, and the state of its [`over::Overs`]
     /// ([`over::Overs::changes()`]).
     pub(crate) overs: Option<(usize, u64)>,
+    /// The buffer slots (bit `i` slot `i`) that hold another buffer since the dispatch both are of.
+    pub(crate) moved: u32,
     /// The held set of set 0 begins with the dispatch's descriptors ([`Building::bind_views`]).
     pub(crate) views: bool,
 }
@@ -697,6 +706,7 @@ pub(crate) struct Standing {
     pub(crate) index: Option<(vk::Buffer, u64, vk::IndexType)>,
     pub(crate) vertex: Vec<(u32, vk::Buffer, u64, Option<u64>)>,
     pub(crate) unordered: crate::unordered::Standing,
+    pub(crate) loops: Vec<(vk::Image, bool, bool)>,
     pub(crate) dynamic: crate::dynamic::Held,
     pub(crate) numbers: (u64, u64),
     pub(crate) kept: [usize; 11],
@@ -975,10 +985,6 @@ pub(crate) struct Segment {
     /// The calls recorded in it with their function's plain pipeline and its words twin: staged,
     /// each is left the one to run (`crate::either`).
     pub(crate) either: Vec<Either>,
-    /// One of its commands copies into a texture with a depth aspect
-    /// ([`Building::copies_into`]): it shares no submit info with a command buffer before it
-    /// (`crate::submit::infos`).
-    pub(crate) depth_copied: bool,
 }
 
 #[derive(Default)]
@@ -1114,6 +1120,7 @@ impl CommandBuffer {
                         draws_again: 0,
                         reads_unbound: false,
                         open_pass: None,
+                        unsettled: false,
                         ahead: None,
                         uses: Uses::default(),
                         gpu,
@@ -1123,6 +1130,7 @@ impl CommandBuffer {
                         stamps: None,
                         owed: None,
                         unordered: Unordered::default(),
+                        loops: Loops::default(),
                         bound: None,
                         sized: None,
                         arrays: false,
@@ -2418,11 +2426,6 @@ impl Building {
         }
     }
 
-    /// The current segment's next command copies into `texture`, whose image is its own.
-    pub(crate) fn copies_into(&mut self, texture: &Texture) {
-        self.last().depth_copied |= TextureObject::object(texture).holds_depth();
-    }
-
     pub(crate) fn last(&mut self) -> &mut Segment {
         let segments = &mut self.gpu.segments;
         let last = segments.len() - 1;
@@ -2657,7 +2660,25 @@ impl Building {
         moves: &[vk::ImageMemoryBarrier2<'static>],
         end: Option<Pair>,
     ) -> Result<(), Error> {
+        // The images left in the feedback layout go home in the end barrier. None is a drawable's,
+        // whose move it may hold too: a swapchain's image is never in that layout.
+        let homes = match self.loops.wait() {
+            true => self.loops.home(),
+            false => Vec::new(),
+        };
+        let all;
+        let moves = match homes.is_empty() {
+            true => moves,
+            false => {
+                all = [moves, homes.as_slice()].concat();
+                all.as_slice()
+            }
+        };
         self.settle_pass();
+        debug_assert!(
+            !self.loops.unread(),
+            "an image left in the feedback layout as its command buffer ends"
+        );
         let core = Arc::clone(self.device.core());
         match self.last().command {
             Some(command) => {
@@ -2747,6 +2768,11 @@ impl Building {
     /// ([`list_handed`](Self::list_handed)).
     fn split(&mut self) -> Result<(), Error> {
         self.resume();
+        // A render encoder's pass begins in the next one, for what its attachments ask of a heap:
+        // it finds there no image an earlier pass left in the feedback layout.
+        if self.loops.passing() {
+            self.loops_home();
+        }
         self.close(&[], None)?;
         self.advance_segment();
         Ok(())
@@ -3614,6 +3640,30 @@ impl Building {
         Ok(())
     }
 
+    /// The images its passes left in the feedback layout.
+    pub(crate) fn loops(&mut self) -> &mut Loops {
+        &mut self.loops
+    }
+
+    /// [`loops`](Self::loops), to look at.
+    pub(crate) fn loops_held(&self) -> &Loops {
+        &self.loops
+    }
+
+    /// Before a command that may reach them there: the images its passes left in the feedback
+    /// layout go home, in one barrier that orders every earlier command before every later one,
+    /// which pays what is owed.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn loops_home(&mut self) {
+        let homes = self.loops.home();
+        // Every one was left there by a pass of this command buffer (`close`).
+        let command = (self.last().command).expect("an image left in the command buffer recording");
+        self.owed = None;
+        self.hazards().restart(true);
+        self.order(command, &homes, Metric::OtherBarriers);
+    }
+
     /// The fences the encoders wait on and update.
     pub(crate) fn fences(&mut self) -> &mut Fences {
         &mut self.gpu.fences
@@ -3639,6 +3689,7 @@ impl Building {
             index: self.index,
             vertex: self.vertex.clone(),
             unordered: self.unordered.standing(),
+            loops: self.loops.standing(),
             dynamic: self.gpu.dynamic.standing(),
             numbers: (self.segment, self.number),
             kept: self.gpu.kept.counts(),
@@ -5093,6 +5144,25 @@ impl Building {
             return;
         }
         self.overs_after_anew(reached(), unbound);
+    }
+
+    /// Ahead of [`overs_after_again`](Self::overs_after_again) for a command that differs from the
+    /// encoder's last in the buffers of some slots, with `reached` those it holds there: where
+    /// [`Again::overs`] holds, their writes are all it adds to the last one's.
+    pub(crate) fn overs_moved<'a>(
+        &mut self,
+        reached: impl IntoIterator<Item = (Reached<'a>, Access)>,
+    ) {
+        if !self.copies_over() {
+            return;
+        }
+        let (segment, left) = (self.gpu.segments.len(), self.again.overs);
+        let overs = &mut self.last().overs;
+        if left == Some((segment, overs.changes())) {
+            overs.after(reached, false);
+            let changes = overs.changes();
+            self.again.overs = Some((segment, changes));
+        }
     }
 
     /// [`overs_after`](Self::overs_after), and what it left, for the encoder's next command
