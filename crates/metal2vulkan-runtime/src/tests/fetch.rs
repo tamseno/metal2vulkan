@@ -890,7 +890,15 @@ pub(crate) mod on_device {
                     "{name}: {form:?}: {drawing:?}"
                 );
                 if drawing == Drawing::Execution(COMMANDS) {
-                    assert_eq!(ordered, ordering, "{name}: {form:?}: what orders them");
+                    if form == Form::Loop && !metal2vulkan::env_vars::disable_transfer_clear() {
+                        // Only direct draws use the in-pass clear dependency.
+                        // Executions still keep the initial, global ordering.
+                        let n = u64::from(COMMANDS);
+                        assert_eq!(ordering, [n, 0, 0], "{name}: direct draws");
+                        assert_eq!(ordered, [n - 1, 0, 1], "{name}: execution");
+                    } else {
+                        assert_eq!(ordered, ordering, "{name}: {form:?}: what orders them");
+                    }
                     if matches!(form, Form::Ordered | Form::TileImage) && multi != 0 {
                         assert_eq!(multi, 1, "{name}: {form:?}: one multi-draw");
                     }
@@ -1564,11 +1572,22 @@ pub(crate) mod on_device {
                 Form::InPlace | Form::Ordered if layer_zero => more(Form::Copy, draws, 16).0,
                 _ => counts[1],
             };
-            assert_eq!(
-                (counted.in_pass_barriers, counted.interrupts, counted.copies),
-                (one.in_pass_barriers, one.interrupts, one.copies * slices),
-                "{name}: both slices of two, {draws} draws order as in a pass of one layer"
-            );
+            let ordered = (counted.in_pass_barriers, counted.interrupts, counted.copies);
+            if form == Form::Loop && !metal2vulkan::env_vars::disable_transfer_clear() {
+                let n = u64::from(draws);
+                assert_eq!(
+                    (one.in_pass_barriers, one.interrupts, one.copies),
+                    (n, 0, 0),
+                    "{name}: single-layer clear"
+                );
+                assert_eq!(ordered, (n - 1, 1, 0), "{name}: layered clear");
+            } else {
+                assert_eq!(
+                    ordered,
+                    (one.in_pass_barriers, one.interrupts, one.copies * slices),
+                    "{name}: both slices of two, {draws} draws order as in a pass of one layer"
+                );
+            }
             assert_eq!(
                 read(&two, 16),
                 counted_texels(draws),

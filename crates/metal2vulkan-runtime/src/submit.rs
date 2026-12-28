@@ -106,10 +106,25 @@ pub(crate) const GROUP_RUN: u64 = 16_000_000;
 /// The runtime's README names the measurement.
 pub(crate) const COPY_RUN: u64 = 16 << 20;
 
+/// Realistic discrete-PCIe copy throughput budget per [`GROUP_RUN`] (`16 ms`) when
+/// [`compact_uploads`] is enabled (`128 MiB / 16 ms = 8 GiB/s`), preventing 0.5–1 MiB Managed
+/// buffer updates from inflating `expects()` past the short-queue threshold while keeping
+/// [`COPY_RUN`] (`16 MiB`) capture chunking unchanged.
+const COMPACT_COPY_RATE: u64 = 128 << 20;
+
 /// The GPU run, in nanoseconds, that `bytes` copied ahead of a command buffer add to its expected
 /// run ([`COPY_RUN`]).
 pub(crate) fn copied_run(bytes: u64) -> u64 {
-    bytes.saturating_mul(GROUP_RUN) / COPY_RUN
+    copied_run_for(bytes, compact_uploads)
+}
+
+fn copied_run_for(bytes: u64, compact: impl FnOnce() -> bool) -> u64 {
+    let rate = if compact() {
+        COMPACT_COPY_RATE
+    } else {
+        COPY_RUN
+    };
+    bytes.saturating_mul(GROUP_RUN) / rate
 }
 
 /// The most command buffers that join one group while none of their queue's retires with its GPU
@@ -162,16 +177,78 @@ pub(crate) fn apart(members: u64, run: Option<u64>) -> bool {
 /// 78.1-78.2 ms against 42.8-43.2 ms.
 pub(crate) const IN_FLIGHT: usize = 3;
 
+/// Whether terminal upload barrier coalescing and adaptive short-queue in-flight expansion are
+/// enabled (default-ON; opt out via `METAL2VULKAN_DISABLE_COMPACT_UPLOADS=1`).
+#[inline]
+pub(crate) fn compact_uploads() -> bool {
+    !metal2vulkan::env_vars::disable_compact_uploads()
+}
+
 /// Whether a queue whose submissions not seen complete have the expected runs `in_flight`, oldest
 /// first (`u64::MAX` for one not known), has room for a group whose expected run is `run`: with
 /// fewer than two of them always, so one waits on the GPU behind the one running and long command
 /// buffers run back to back; with fewer than [`IN_FLIGHT`] while the runs behind the oldest, the
-/// group's with them, stay within [`GROUP_RUN`]. So a queue keeps on the device's one `VkQueue`
-/// no more than about that bound behind what runs, and another queue's command buffer committed
-/// later waits behind no more of it.
+/// group's with them, stay within [`GROUP_RUN`]; and up to eight for measured sub-millisecond runs
+/// while the head stays within 950 us and the predicted backlog behind it stays within 3.5 ms
+/// (unless opted out via `METAL2VULKAN_DISABLE_COMPACT_UPLOADS=1`).
 pub(crate) fn room(in_flight: &VecDeque<(u64, u64)>, run: u64) -> bool {
+    room_for(in_flight, run, compact_uploads)
+}
+
+/// Extra room is for *measured* sub-millisecond short runs only, keeping total extra queue depth
+/// strictly under a 160 Hz (6.25 ms) refresh while preserving `IN_FLIGHT = 3` batching for
+/// >= 1 ms command buffers. Bound the head as well as the backlog and keep the normal group limit.
+fn room_for(in_flight: &VecDeque<(u64, u64)>, run: u64, enabled: impl FnOnce() -> bool) -> bool {
+    let n = in_flight.len();
+    if n < 2 {
+        return true;
+    }
+    if n >= 8 || (n >= IN_FLIGHT && !enabled()) {
+        return false;
+    }
     let behind = (in_flight.iter().skip(1)).fold(run, |sum, &(_, run)| sum.saturating_add(run));
-    in_flight.len() < 2 || (in_flight.len() < IN_FLIGHT && behind <= GROUP_RUN)
+    if n < IN_FLIGHT {
+        return behind <= GROUP_RUN;
+    }
+    const SHORT_HEAD_NS: u64 = 950_000;
+    const SHORT_BEHIND_NS: u64 = 3_500_000;
+    behind <= SHORT_BEHIND_NS
+        && in_flight
+            .front()
+            .is_some_and(|&(_, oldest)| oldest <= SHORT_HEAD_NS)
+}
+
+#[test]
+fn short_queue_bounds_unknown_and_over_budget_runs() {
+    // 1 ms runs preserve the IN_FLIGHT = 3 grouping contract.
+    let one_ms = VecDeque::from([(1, 1_000_000), (2, 1_000_000), (3, 1_000_000)]);
+    assert!(!room_for(&one_ms, 1_000_000, || true));
+
+    // Sub-millisecond runs expand up to 8 in flight within the 950 us head / 3.5 ms backlog caps.
+    let mut q = VecDeque::from([(1, 500_000), (2, 500_000), (3, 500_000)]);
+    assert!(!room_for(&q, 1, || false));
+    assert!(room_for(&q, 2_500_000, || true));
+    assert!(!room_for(&q, 2_500_001, || true));
+    assert!(!room_for(&q, u64::MAX, || true));
+    q[0].1 = 950_001;
+    assert!(!room_for(&q, 1, || true));
+    q[0].1 = u64::MAX;
+    assert!(!room_for(&q, 1, || true));
+    q[0].1 = 100;
+    q.push_back((4, 1));
+    q.push_back((5, 1));
+    q.push_back((6, 1));
+    q.push_back((7, 1));
+    assert!(room_for(&q, 1, || true));
+    q.push_back((8, 1));
+    assert!(!room_for(&q, 1, || true));
+    q.truncate(2);
+    assert!(room_for(&q, GROUP_RUN - 500_000, || false));
+    assert!(!room_for(&q, GROUP_RUN, || true));
+
+    // Compact copied_run estimates 8 GiB/s (125 us per 1 MiB) vs legacy 1 GiB/s (1 ms per 1 MiB).
+    assert_eq!(copied_run_for(1 << 20, || true), 125_000);
+    assert_eq!(copied_run_for(1 << 20, || false), 1_000_000);
 }
 
 /// How long nothing on the device completes before what a queue holds for room goes without it
@@ -704,11 +781,16 @@ impl Upload {
     /// Its command buffer, for a caller that records into it or is about to end it: the copies it
     /// kept ([`replace`](Self::replace)) are recorded first.
     fn command(&mut self, core: &Core) -> vk::CommandBuffer {
+        self.command_with_host(core, false)
+    }
+
+    /// Include the host dependency only on a terminal replacement batch.
+    fn command_with_host(&mut self, core: &Core, host: bool) -> vk::CommandBuffer {
         // SAFETY: the upload's command buffer is recording, outside any rendering, and only this
         // thread records into it (a call under the work lock, or the submit thread once it took
         // the upload), which holds each image and stage a call's copy names until it retires
         // (`Work::record_upload`).
-        unsafe { self.replaces.record(core, self.command) };
+        unsafe { self.replaces.record(core, self.command, host) };
         self.command
     }
 
@@ -4744,13 +4826,17 @@ fn submit(
         (false, None) => {}
     }
     let mut uploads = kept;
-    // The copies each has yet to record, between two barriers (`Upload::replace`).
-    for upload in uploads
-        .iter_mut()
-        .filter(|upload| !upload.replaces.is_empty())
-    {
-        upload.command(core);
-        core.counters.count_by(Metric::SubmitBarriers, 2);
+    // Only the last batch, with no more homes or over-copies to follow,
+    // can take the full trailing memory dependency in its last command.
+    let compact = compact_uploads();
+    let mut host_in_replace = false;
+    let count = uploads.len();
+    for (index, upload) in uploads.iter_mut().enumerate() {
+        if !upload.replaces.is_empty() {
+            host_in_replace = compact && index + 1 == count && !sides && upload.homing.is_empty();
+            upload.command_with_host(core, host_in_replace);
+            core.counters.count_by(Metric::SubmitBarriers, 2);
+        }
     }
     order_fills(core, &uploads);
     // The command buffers withdrawn from the submission ([`withdraw`]).
@@ -4795,7 +4881,25 @@ fn submit(
         (last.held).extend(backs.into_iter().map(|(_, _, image)| Held::Texture(image)));
         let copies = owed.iter().filter_map(|buffer| buffer.held().1.cloned());
         (last.held).extend(copies.map(Held::Copy));
-        if !pure_layout_home {
+        // A fresh image's zero-clear is a transfer write. Its final
+        // transition already reaches all commands and host memory. This
+        // applies only to lone homing uploads without a different write.
+        let cleared_home = compact
+            && !had_earlier
+            && !last.recorded_before_home
+            && !has_sides
+            && !homes.is_empty()
+            && homes.iter().all(|home| {
+                home.zero.as_ref().is_none_or(|z| {
+                    z.home
+                        .dst_stage_mask
+                        .contains(vk::PipelineStageFlags2::ALL_COMMANDS | vk::PipelineStageFlags2::HOST)
+                        && z.home.dst_access_mask.contains(
+                            vk::AccessFlags2::MEMORY_READ | vk::AccessFlags2::MEMORY_WRITE,
+                        )
+                })
+            });
+        if !pure_layout_home && !cleared_home && !host_in_replace {
             record::barrier(device, last.command, Reach::Host);
             core.counters.count(Metric::UploadBarriers);
             core.counters.count(Metric::SubmitBarriers);

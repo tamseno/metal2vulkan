@@ -3582,6 +3582,13 @@ pub(crate) mod on_device {
                 "ready join barriers: {name}: submissions, submit barriers, zeroing barriers and \
                  the rest: {two:?} in two submissions, {one:?} in one"
             );
+            if crate::submit::compact_uploads() {
+                // Each all-clear upload already reaches HOST in its final
+                // image transition. One home barrier per submission remains.
+                assert_eq!(two, [2, 2, 2, 2], "{name}: apart");
+                assert_eq!(one, [1, 1, 1, 2], "{name}: joined");
+                return;
+            }
             assert_eq!(
                 two,
                 [one[0] + 1, one[1] + 2, one[2] + 1, one[3]],

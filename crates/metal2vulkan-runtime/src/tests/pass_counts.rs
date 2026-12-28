@@ -165,9 +165,17 @@ mod on_device {
                         .core()
                         .has_bug(crate::floor::DriverBug::InputAttachmentReads),
             );
+            let local = looped && !metal2vulkan::env_vars::disable_transfer_clear();
+            if local {
+                assert_eq!(
+                    cleared.in_pass_barriers - before.in_pass_barriers,
+                    1,
+                    "{name}: order the clear before the first local sample in its rendering"
+                );
+            }
             assert_eq!(
                 counts(&before, &cleared),
-                [u64::from(looped); 2],
+                [u64::from(looped && !local); 2],
                 "{name}: an encoder whose first draw reads its cleared target through {form}: \
                  renderings ended, and of them before its first draw"
             );

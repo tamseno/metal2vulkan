@@ -4817,6 +4817,9 @@ impl RenderCommandEncoder {
     /// Err: as [`set_viewport`](Self::set_viewport) for any of them, the encoder's viewports
     /// unchanged; [`Gap::Draw`] of [`DrawKind::Viewports`] for none or more than 16.
     pub fn set_viewports(&mut self, viewports: &[Viewport]) -> Result<(), Error> {
+        if let &[viewport] = viewports {
+            return self.set_viewport(viewport);
+        }
         if viewports.is_empty() || viewports.len() > MAX_VIEWPORTS {
             return Err(Error::Unsupported(Gap::Draw {
                 kind: DrawKind::Viewports,
@@ -4843,6 +4846,10 @@ impl RenderCommandEncoder {
     ///
     /// Err: [`Gap::Draw`] of [`DrawKind::Viewports`] for none or more than 16.
     pub fn set_scissor_rects(&mut self, rects: &[ScissorRect]) -> Result<(), Error> {
+        if let &[rect] = rects {
+            self.set_scissor_rect(rect);
+            return Ok(());
+        }
         if rects.is_empty() || rects.len() > MAX_VIEWPORTS {
             return Err(Error::Unsupported(Gap::Draw {
                 kind: DrawKind::Viewports,
@@ -5291,6 +5298,207 @@ impl RenderCommandEncoder {
         })
     }
 
+    /// Whether the first draw can order a colour clear at the pixel that
+    /// reads it. The image transition can precede the load only when a
+    /// by-region dependency inside the rendering reaches the entire read.
+    /// An alias in another image, another sample or a vertex read still
+    /// needs the original global dependency.
+    fn local_feedback_clear(&self, reads: &AttachmentReads, commands: bool) -> bool {
+        if metal2vulkan::env_vars::disable_transfer_clear()
+            || self.begun
+            || commands
+            || !reads.reads
+            || reads.beyond
+            || !self.core.capabilities.feedback_loop
+            || !self.pixel_regions()
+            || self.pass.objects.is_some()
+            || self.pass.resolving
+            || self.pass.clears_apart
+            || self.secondary
+            || self.discard
+            || self.results.counting()
+            || reads.in_place.reads()
+            || !reads.shadow_reads.is_empty()
+            || !reads.still.is_empty()
+            || reads.planes
+            || !self.pass.planes.is_empty()
+            || !self.moved.is_empty()
+        {
+            return false;
+        }
+        let [m] = reads.moves.as_slice() else {
+            return false;
+        };
+        let mask = reads.fetched | reads.sampled;
+        if !mask.is_power_of_two() || m.to != vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+        {
+            return false;
+        }
+        let slot = mask.trailing_zeros() as usize;
+        self.color_aliases[slot] == mask
+            && self.pass.colors[slot].as_ref().is_some_and(|target| {
+                target.load == vk::AttachmentLoadOp::CLEAR
+                    && target.attachment.image == m.image
+                    && target.stand_in.is_none()
+                    && target.ycbcr.is_none()
+            })
+    }
+
+    /// Order the clear of one complete colour subresource before a first
+    /// feedback read that may reach other pixels. A region dependency
+    /// cannot cover the read. Clearing in the transfer layout gives it a
+    /// full dependency without starting and restarting a rendering.
+    fn transfer_clear(&mut self, reads: &AttachmentReads, commands: bool) -> Result<bool, Error> {
+        if metal2vulkan::env_vars::disable_transfer_clear()
+            || !reads.beyond
+            || !reads.reads
+            || self.begun
+            || self.pass_drew
+            || commands
+            || !self.core.capabilities.feedback_loop
+            || !self.pixel_regions()
+            || self.pass.objects.is_some()
+            || self.pass.resolving
+            || self.pass.clears_apart
+            || self.secondary
+            || self.discard
+            || self.results.open()
+            || reads.in_place.reads()
+            || !reads.shadow_reads.is_empty()
+            || !reads.still.is_empty()
+            || reads.planes
+            || !self.pass.planes.is_empty()
+            || !self.moved.is_empty()
+            || !self.shadowed.is_empty()
+            || self.pass.depth.is_some()
+            || self.pass.stencil.is_some()
+        {
+            return Ok(false);
+        }
+        let [m] = reads.moves.as_slice() else {
+            return Ok(false);
+        };
+        let [Some(t)] = self.pass.colors.as_slice() else {
+            return Ok(false);
+        };
+        let Some(clear) = t.clear_color() else {
+            return Ok(false);
+        };
+        let a = &t.attachment;
+        let range = t.range();
+        if reads.colors_beyond != 1
+            || self.color_aliases[0] != 1
+            || t.stand_in.is_some()
+            || t.ycbcr.is_some()
+            || t.follows
+            || a.volume
+            || a.word.is_some()
+            || a.image != m.image
+            || m.to != vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT
+            || m.whole.aspect_mask != vk::ImageAspectFlags::COLOR
+            || !covers_subresource(m.whole, range)
+            || range.level_count != 1
+            || range.layer_count != 1
+            || !t.writes_whole(self.pass.reach)
+            || t.texture.texels()
+            || t.texture.memoryless()
+            || t.texture.emulation() != FormatEmulation::Direct
+            || !TextureObject::object(&t.texture).can_transfer_resolve(
+                a,
+                vk::ImageUsageFlags::TRANSFER_DST,
+                false,
+            )
+        {
+            return Ok(false);
+        }
+        let from = if t.at_home { m.home } else { t.layout };
+        let dst = self.core.home(vk::ImageLayout::TRANSFER_DST_OPTIMAL);
+        let away = [layout_barrier(m.image, range, from, dst)];
+        let mut back = InlineBarriers::new();
+        back.push(layout_barrier(m.image, range, dst, m.to));
+        // The descriptor spans the image. The other levels and layers
+        // have not left home, and move without any clear.
+        if m.whole.level_count != 1 || m.whole.layer_count != 1 {
+            for other in around(m.whole, range) {
+                back.push(layout_barrier(m.image, other, m.home, m.to));
+            }
+        }
+        self.interrupt(false, |building, core, pass| {
+            let command = building.ordered_command()?;
+            let memory = [crate::record::memory_barrier(Reach::Commands)];
+            let device = &core.device;
+            // SAFETY: the primary is outside rendering. The command buffer
+            // holds the image. Its colour view covers the full subresource
+            // in the image's own format and has transfer destination usage.
+            // Order all earlier accesses before the transfer, then make
+            // its write visible at every stage, across the whole image.
+            unsafe {
+                device.cmd_pipeline_barrier2(
+                    command,
+                    &vk::DependencyInfo::default()
+                        .memory_barriers(&memory)
+                        .image_memory_barriers(&away),
+                );
+                device.cmd_clear_color_image(command, m.image, dst, &clear, &[range]);
+                device.cmd_pipeline_barrier2(
+                    command,
+                    &vk::DependencyInfo::default().image_memory_barriers(back.as_slice()),
+                );
+            }
+            building.count_by(Metric::OtherBarriers, 2);
+            building.count_by(
+                Metric::HomeMoves,
+                home_moves(&away) + home_moves(back.as_slice()),
+            );
+            building.unordered().clear();
+            let target = pass.colors[0].as_mut().expect("the single colour target");
+            target.load = vk::AttachmentLoadOp::LOAD;
+            target.at_home = false;
+            target.layout = m.to;
+            Ok(())
+        })?;
+        self.declared.held |= self
+            .pass
+            .held()
+            .any(|texture| self.declared.reads(texture));
+        self.push_filled = false;
+        Ok(true)
+    }
+
+    /// A single colour image, with one level and one layer, covered by
+    /// exactly one target. It leaves no other ranges for `around`.
+    fn whole_barrier(&mut self, moves: &[Moved]) -> Option<vk::ImageMemoryBarrier2<'static>> {
+        let [m] = moves else {
+            return None;
+        };
+        let whole = m.whole;
+        if whole.aspect_mask != vk::ImageAspectFlags::COLOR
+            || whole.level_count != 1
+            || whole.layer_count != 1
+        {
+            return None;
+        }
+        let mut same = self
+            .pass
+            .each_target_mut()
+            .filter(|t| t.attachment.image == m.image);
+        let t = same.next()?;
+        let range = t.range();
+        let from = if t.at_home { m.home } else { t.layout };
+        if from == m.to
+            || range.aspect_mask != whole.aspect_mask
+            || range.base_mip_level != whole.base_mip_level
+            || range.base_array_layer != whole.base_array_layer
+            || range.level_count != 1
+            || range.layer_count != 1
+            || same.next().is_some()
+        {
+            return None;
+        }
+        (t.at_home, t.layout) = (false, m.to);
+        Some(layout_barrier(m.image, range, from, m.to))
+    }
+
     /// Moves each image of `moves` whole to the layout it names, the feedback layout or the general
     /// one: the rendering ends, one barrier orders every earlier command before every later one
     /// and moves them, and the rendering begins again with their attachments in that layout.
@@ -5299,34 +5507,69 @@ impl RenderCommandEncoder {
     /// named, so the barrier orders the clear before the reads. The general layout is the one the
     /// pass renders the attachment in already ([`samples_beside`](Self::samples_beside)), so the
     /// attachment moves only where the pass's first barrier is still to come.
-    fn attachment_moves(&mut self, moves: Vec<Moved>) -> Result<(), Error> {
+    /// For a local read the first begin instead clears in the feedback
+    /// layout. Its by-region barrier orders the clear before that read.
+    fn attachment_moves(&mut self, moves: Vec<Moved>, local: bool) -> Result<(), Error> {
         let looped = vk::ImageLayout::ATTACHMENT_FEEDBACK_LOOP_OPTIMAL_EXT;
         // Before its attachments' layouts change below, which the next begin names.
-        if (moves.iter()).any(|m| m.to == looped && self.pass.clears(m.image)) {
+        if !local && (moves.iter()).any(|m| m.to == looped && self.pass.clears(m.image)) {
             self.rendering();
         }
-        let mut images = Vec::new();
+        let inline = self.whole_barrier(&moves);
+        let mut images = InlineBarriers::new();
         for m in &moves {
-            // By image: an attachment's own alpha plane shares its hazard id and stays where it is.
-            // Each attachment of the image leaves the layout the pass renders it in, or home
-            // where the pass's first barrier is still to come, and the rest of the image home.
-            let mut rest = vec![m.whole];
-            for t in (self.pass.each_target_mut()).filter(|t| t.attachment.image == m.image) {
-                let from = match t.at_home {
-                    true => m.home,
-                    false => t.layout,
-                };
-                (t.at_home, t.layout) = (false, m.to);
-                let range = t.range();
-                if from != m.to {
-                    images.push(layout_barrier(m.image, range, from, m.to));
+            if inline.is_none() {
+                // By image: an attachment's own alpha plane shares its hazard id and stays where it is.
+                // Each attachment of the image leaves the layout the pass renders it in, or home
+                // where the pass's first barrier is still to come, and the rest of the image home.
+                let mut rest_a = InlineRanges::one(m.whole);
+                let mut rest_b = InlineRanges::empty();
+                let mut rest_spill: Option<Vec<vk::ImageSubresourceRange>> = None;
+                for t in (self.pass.each_target_mut()).filter(|t| t.attachment.image == m.image) {
+                    let from = match t.at_home {
+                        true => m.home,
+                        false => t.layout,
+                    };
+                    (t.at_home, t.layout) = (false, m.to);
+                    let range = t.range();
+                    if from != m.to {
+                        images.push(layout_barrier(m.image, range, from, m.to));
+                    }
+                    if let Some(vec) = &mut rest_spill {
+                        let mut next = Vec::with_capacity(vec.len() + 4);
+                        for piece in vec.drain(..) {
+                            next.extend(around(piece, range));
+                        }
+                        *vec = next;
+                    } else {
+                        rest_b.len = 0;
+                        let mut overflow: Option<Vec<vk::ImageSubresourceRange>> = None;
+                        for &piece in rest_a.as_slice() {
+                            for sub in around(piece, range) {
+                                if let Some(vec) = &mut overflow {
+                                    vec.push(sub);
+                                } else if rest_b.len < rest_b.items.len() {
+                                    rest_b.items[rest_b.len] = sub;
+                                    rest_b.len += 1;
+                                } else {
+                                    let mut vec = Vec::with_capacity(rest_b.len + 4);
+                                    vec.extend_from_slice(rest_b.as_slice());
+                                    vec.push(sub);
+                                    overflow = Some(vec);
+                                }
+                            }
+                        }
+                        if let Some(vec) = overflow {
+                            rest_spill = Some(vec);
+                        } else {
+                            std::mem::swap(&mut rest_a, &mut rest_b);
+                        }
+                    }
                 }
-                rest = (rest.into_iter())
-                    .flat_map(|rest| around(rest, range))
-                    .collect();
-            }
-            for range in rest {
-                images.push(layout_barrier(m.image, range, m.home, m.to));
+                let remaining = rest_spill.as_deref().unwrap_or_else(|| rest_a.as_slice());
+                for &range in remaining {
+                    images.push(layout_barrier(m.image, range, m.home, m.to));
+                }
             }
             // A shadow made before names the layouts its copies leave.
             for s in (self.shadowed.iter_mut()).filter(|s| s.image == m.image) {
@@ -5336,12 +5579,32 @@ impl RenderCommandEncoder {
         // A read declaration that covers an attachment now held out of its home layout.
         let held = (self.pass.held()).any(|attachment| self.declared.reads(attachment));
         self.declared.held |= held;
-        self.moved.extend(moves);
+        if inline.is_some() && self.moved.capacity() == 0 {
+            self.moved = moves;
+        } else {
+            self.moved.extend(moves);
+        }
         self.push_filled = false;
         // Each range is in the layout it moves from: the attachment's in the layout the pass
         // rendered it in, or at home where the pass's first barrier is still owed; the rest of
         // the image at home.
-        self.ordered_by(&images, |_| {})
+        let barriers = inline
+            .as_ref()
+            .map_or(images.as_slice(), std::slice::from_ref);
+        self.ordered_by(barriers, |_| {})?;
+        if local {
+            // The layout change happened outside rendering. The load
+            // happens at COLOR_ATTACHMENT_OUTPUT. Only a memory barrier
+            // goes inside, using the same local-read feature and access
+            // masks as a later own-pixel sample (see region_barrier).
+            self.rendering();
+            // The dependency covers this pixel only. A later command that
+            // reads beyond it still owes a full memory dependency.
+            self.owed = true;
+            self.pixel_owed = true;
+            self.pixel_ordered(vk::AccessFlags2::SHADER_SAMPLED_READ)?;
+        }
+        Ok(())
     }
 
     /// The aspects of the pass's depth and stencil attachment the next draw may write.
@@ -9178,7 +9441,12 @@ impl RenderCommandEncoder {
                 // them alone pays it by region only when an earlier draw actually wrote a colour
                 // attachment that this draw reads in an overlapping 2×2-quad-aligned pixel region.
                 if !found.moves.is_empty() {
-                    self.attachment_moves(found.moves)?;
+                    if self.transfer_clear(&found, commands)? {
+                        self.moved = found.moves;
+                    } else {
+                        let local = self.local_feedback_clear(&found, commands);
+                        self.attachment_moves(found.moves, local)?;
+                    }
                 } else if found.reads && found.beyond && self.owed {
                     self.ordered()?;
                 } else if found.reads {
@@ -11477,47 +11745,123 @@ fn region(area: &Area) -> vk::ImageCopy {
     }
 }
 
+/// The one level and layer named by `range` lie inside the image.
+fn covers_subresource(whole: vk::ImageSubresourceRange, range: vk::ImageSubresourceRange) -> bool {
+    let inside = |v: u32, base, count| v.checked_sub(base).is_some_and(|n| n < count);
+    range.aspect_mask == whole.aspect_mask
+        && inside(
+            range.base_mip_level,
+            whole.base_mip_level,
+            whole.level_count,
+        )
+        && inside(
+            range.base_array_layer,
+            whole.base_array_layer,
+            whole.layer_count,
+        )
+}
+
+/// Up to 8 subresource ranges held inline on the stack (zero heap allocation for [`around`] and
+/// single-image remainder tracking in [`RenderCommandEncoder::attachment_moves`]).
+struct InlineRanges {
+    items: [vk::ImageSubresourceRange; 8],
+    len: usize,
+}
+
+impl InlineRanges {
+    fn empty() -> Self {
+        Self {
+            items: [vk::ImageSubresourceRange::default(); 8],
+            len: 0,
+        }
+    }
+
+    fn one(range: vk::ImageSubresourceRange) -> Self {
+        let mut out = Self::empty();
+        out.items[0] = range;
+        out.len = 1;
+        out
+    }
+
+    fn as_slice(&self) -> &[vk::ImageSubresourceRange] {
+        &self.items[..self.len]
+    }
+}
+
+/// Stack-allocated result of [`around`]: at most four ranges.
+struct AroundRanges {
+    items: [vk::ImageSubresourceRange; 4],
+    len: usize,
+}
+
+impl IntoIterator for AroundRanges {
+    type Item = vk::ImageSubresourceRange;
+    type IntoIter = std::iter::Take<std::array::IntoIter<vk::ImageSubresourceRange, 4>>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.items.into_iter().take(self.len)
+    }
+}
+
 /// `whole` but `rendered`, one level and its layers: at most four ranges, and `whole` where
 /// `rendered` lies outside it.
 fn around(
     whole: vk::ImageSubresourceRange,
     rendered: vk::ImageSubresourceRange,
-) -> Vec<vk::ImageSubresourceRange> {
+) -> AroundRanges {
+    let mut out = AroundRanges {
+        items: [vk::ImageSubresourceRange::default(); 4],
+        len: 0,
+    };
     let (level, layer) = (rendered.base_mip_level, rendered.base_array_layer);
     let inside = (whole.base_mip_level..whole.base_mip_level + whole.level_count).contains(&level)
         && layer < whole.base_array_layer + whole.layer_count
         && whole.base_array_layer < layer + rendered.layer_count;
     if !inside {
-        return vec![whole];
+        out.items[0] = whole;
+        out.len = 1;
+        return out;
     }
-    let levels = |first: u32, end: u32| {
-        (first < end).then_some(vk::ImageSubresourceRange {
-            base_mip_level: first,
-            level_count: end - first,
-            ..whole
-        })
+    let mut push = |r: vk::ImageSubresourceRange| {
+        out.items[out.len] = r;
+        out.len += 1;
     };
-    let layers = |first: u32, end: u32| {
-        (first < end).then_some(vk::ImageSubresourceRange {
+    if whole.base_mip_level < level {
+        push(vk::ImageSubresourceRange {
+            base_mip_level: whole.base_mip_level,
+            level_count: level - whole.base_mip_level,
+            ..whole
+        });
+    }
+    let end_level = whole.base_mip_level + whole.level_count;
+    if level + 1 < end_level {
+        push(vk::ImageSubresourceRange {
+            base_mip_level: level + 1,
+            level_count: end_level - (level + 1),
+            ..whole
+        });
+    }
+    if whole.base_array_layer < layer {
+        push(vk::ImageSubresourceRange {
             base_mip_level: level,
             level_count: 1,
-            base_array_layer: first,
-            layer_count: end - first,
+            base_array_layer: whole.base_array_layer,
+            layer_count: layer - whole.base_array_layer,
             ..whole
-        })
-    };
-    [
-        levels(whole.base_mip_level, level),
-        levels(level + 1, whole.base_mip_level + whole.level_count),
-        layers(whole.base_array_layer, layer),
-        layers(
-            layer + rendered.layer_count,
-            whole.base_array_layer + whole.layer_count,
-        ),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
+        });
+    }
+    let after_layer = layer + rendered.layer_count;
+    let end_layer = whole.base_array_layer + whole.layer_count;
+    if after_layer < end_layer {
+        push(vk::ImageSubresourceRange {
+            base_mip_level: level,
+            level_count: 1,
+            base_array_layer: after_layer,
+            layer_count: end_layer - after_layer,
+            ..whole
+        });
+    }
+    out
 }
 
 /// The refusal of a draw's read of an attachment of its own pass through a texture, for `cause`
@@ -11963,7 +12307,13 @@ mod feedback_dirty_gpu_tests {
             let want_one = expected_rgba32uint(1).repeat((SIDE * SIDE) as usize);
             assert_eq!(read(&target_disjoint, 16), want_one, "{name}: disjoint pixels");
 
-            // 2. Two overlapping draws on the same tile emit 1 in-pass barrier and bit-exact k=2.
+            let local_clear = !metal2vulkan::env_vars::disable_transfer_clear();
+            let clear_barrier = u64::from(local_clear);
+            let clear_interrupt = u64::from(!local_clear);
+
+            // 2. Two overlapping draws on the same tile emit 1 overlap in-pass barrier (plus 1
+            //    local-clear in-pass barrier when local_feedback_clear replaces the pass split)
+            //    and bit-exact k=2.
             let target_overlap = readable(&device, PixelFormat::RGBA32Uint, 1, first + 1);
             let before = device.counters().metrics();
             let cb = queue.command_buffer().expect("cb");
@@ -11991,8 +12341,13 @@ mod feedback_dirty_gpu_tests {
             let after = device.counters().metrics();
             assert_eq!(
                 after.in_pass_barriers - before.in_pass_barriers,
-                1,
-                "{name}: overlapping scissor fetch must emit 1 in-pass barrier"
+                1 + clear_barrier,
+                "{name}: overlapping scissor fetch must emit 1 overlap barrier (+{clear_barrier} local-clear)"
+            );
+            assert_eq!(
+                after.rendering_interrupts - before.rendering_interrupts,
+                clear_interrupt,
+                "{name}: overlapping scissor fetch rendering interrupts"
             );
             let got = read(&target_overlap, 16);
             let k2 = expected_rgba32uint(2);
@@ -12044,8 +12399,13 @@ mod feedback_dirty_gpu_tests {
             let after = device.counters().metrics();
             assert_eq!(
                 after.in_pass_barriers - before.in_pass_barriers,
-                1,
-                "{name}: odd-edge 2×2-quad-adjacent tiles must emit 1 in-pass barrier"
+                1 + clear_barrier,
+                "{name}: odd-edge 2×2-quad-adjacent tiles must emit 1 overlap barrier (+{clear_barrier} local-clear)"
+            );
+            assert_eq!(
+                after.rendering_interrupts - before.rendering_interrupts,
+                clear_interrupt,
+                "{name}: odd-edge 2×2-quad-adjacent rendering interrupts"
             );
             let got = read(&target_odd, 16);
             let k1 = expected_rgba32uint(1);
@@ -12109,8 +12469,13 @@ mod feedback_dirty_gpu_tests {
             let after = device.counters().metrics();
             assert_eq!(
                 after.in_pass_barriers - before.in_pass_barriers,
-                1,
-                "{name}: 20 disjoint Tier-2 tiles + 1 overlap must emit exactly 1 in-pass barrier"
+                1 + clear_barrier,
+                "{name}: 20 disjoint Tier-2 tiles + 1 overlap must emit 1 overlap barrier (+{clear_barrier} local-clear)"
+            );
+            assert_eq!(
+                after.rendering_interrupts - before.rendering_interrupts,
+                clear_interrupt,
+                "{name}: Tier-2 rendering interrupts"
             );
             let mut tiled_bytes = vec![0u8; 64 * 64 * 16];
             target_tiled

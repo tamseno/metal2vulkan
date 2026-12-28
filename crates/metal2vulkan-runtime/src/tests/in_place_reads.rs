@@ -160,6 +160,91 @@ mod on_device {
         );
     }
 
+    /// The shader reads texel (0,0) for every fragment, including distant
+    /// ones. It must see the red clear, not the initial blue. There is no
+    /// later draw that could cover a failed clear.
+    #[test]
+    fn a_first_global_read_sees_the_full_clear_before_the_only_draw() {
+        let library = examples();
+        let first = descriptor(&library, "first_texel_fragment", PixelFormat::RGBA8Unorm);
+        each_device(|name, _, device| {
+            device
+                .grant_indices(IndexClass::Texture, 4096, 2)
+                .expect("two indices");
+            let state = state(name, &device, &first);
+            let mut buffers = Buffers::new(&device);
+            let positions = buffers.of(&device, &floats(&[-1., -1., 3., -1., -1., 3.]));
+            let green = buffers.of(&device, &floats(&[[0., 1., 0., 0.]; 3].concat()));
+            for (levels, index) in [(1, 4096), (3, 4097)] {
+                let color = readable(&device, PixelFormat::RGBA8Unorm, levels, index);
+                let other = [17, 81, 255, 255].repeat(((SIDE / 2) * (SIDE / 2)) as usize);
+                if levels > 1 {
+                    put(&color, 1, 0, &other);
+                }
+                put(
+                    &color,
+                    0,
+                    0,
+                    &[0, 0, 255, 255].repeat((SIDE * SIDE) as usize),
+                );
+                let queue = device.new_command_queue(4).expect("a queue");
+                let upload = queue.command_buffer().expect("upload");
+                upload
+                    .record_for_test(&[], |_, _| {})
+                    .expect("upload commands");
+                ran(name, &upload);
+                settled(&device);
+                let before = device.counters().metrics();
+                let cb = queue.command_buffer().expect("read");
+                let mut pass = RenderPassDescriptor::default();
+                let c = &mut pass.color_attachments[0];
+                c.texture = Some(color.clone());
+                c.load_action = LoadAction::Clear;
+                c.clear_color = ClearColor::new(1., 0., 0., 1.);
+                c.store_action = StoreAction::Store;
+                let mut e = cb.render_command_encoder(&pass).expect("render");
+                e.set_vertex_buffer(Some(&positions), 0, 0)
+                    .expect("vertices");
+                e.set_vertex_buffer(Some(&green), 0, 1).expect("green");
+                e.set_fragment_texture(Some(&color), 0).expect("target");
+                e.set_render_pipeline_state(&state).expect("state");
+                // Do not write the texel being read by the other fragments.
+                e.set_scissor_rect(crate::ScissorRect {
+                    x: 0,
+                    y: 1,
+                    width: u64::from(SIDE),
+                    height: u64::from(SIDE - 1),
+                });
+                e.draw_primitives(PrimitiveType::Triangle, 0, 3, 1, 0)
+                    .expect("draw");
+                e.end_encoding();
+                ran(name, &cb);
+                let after = device.counters().metrics();
+                let mut expected = [255, 0, 0, 255].repeat(SIDE as usize);
+                expected.extend([255, 255, 0, 255].repeat((SIDE * (SIDE - 1)) as usize));
+                assert_eq!(read(&color, 4), expected, "{name}");
+                if levels > 1 {
+                    assert_eq!(
+                        texels_of(&color, 1, 0, other.len()),
+                        other,
+                        "{name}: adjacent mip"
+                    );
+                }
+                let restarts =
+                    after.renderings_before_first_draw - before.renderings_before_first_draw;
+                let looped = device.core().capabilities.feedback_loop;
+                println!("full clear read on {name}, {levels} levels: first restarts {restarts}, every texel matched");
+                if looped {
+                    assert_eq!(after.in_pass_barriers, before.in_pass_barriers);
+                    assert_eq!(
+                        restarts,
+                        u64::from(metal2vulkan::env_vars::disable_transfer_clear())
+                    );
+                }
+            }
+        });
+    }
+
     /// A pass over a shader-read `RGBA8Unorm` render target, cleared to black, draws reading the
     /// target through a texture (at the fragment's own pixel, through coordinates of 32 bits or of
     /// 16, or at its first texel), then blue over it, then, after a memory barrier, each pixel read
@@ -264,7 +349,15 @@ mod on_device {
                 let (form, want) = match (looped, own_pixel, inputs && own_pixel) {
                     (true, true, _) => (
                         "the feedback loop, ordered at its pixels",
-                        [2, 0, 1, 0, 0, 0, 1],
+                        if !metal2vulkan::env_vars::disable_transfer_clear() {
+                            [2, 0, 2, 0, 0, 0, 0]
+                        } else {
+                            [2, 0, 1, 0, 0, 0, 1]
+                        },
+                    ),
+                    (true, false, _) if !metal2vulkan::env_vars::disable_transfer_clear() => (
+                        "the feedback loop with an earlier transfer clear",
+                        [2, 0, 0, 0, 0, 0, 1],
                     ),
                     (true, false, _) => ("the feedback loop", [2, 0, 0, 0, 0, 0, 2]),
                     (false, _, true) => (
@@ -406,7 +499,11 @@ mod on_device {
             let (form, want) = match looped {
                 true => (
                     "the feedback loop, ordered at its pixels",
-                    [2, 0, 1, 0, 0, 0, 1],
+                    if !metal2vulkan::env_vars::disable_transfer_clear() {
+                        [2, 0, 2, 0, 0, 0, 0]
+                    } else {
+                        [2, 0, 1, 0, 0, 0, 1]
+                    },
                 ),
                 false => ("the no inputs form, its shadow", [0, 0, 0, 1, 0, 0, 1]),
             };
@@ -607,6 +704,11 @@ mod on_device {
                 after.rendering_interrupts - before.rendering_interrupts,
             ];
             let (form, want) = match (looped, inputs) {
+                (true, _) if !metal2vulkan::env_vars::disable_transfer_clear() => {
+                    // A local clear barrier and a local draw barrier. The
+                    // final nonlocal read must still interrupt the pass.
+                    ("the feedback loop with a local clear", [3, 0, 2, 0, 1])
+                }
                 (true, _) => ("the feedback loop", [3, 0, 1, 0, 2]),
                 (false, true) => (
                     "the input attachment, then its shadow",

@@ -86,19 +86,23 @@ impl Replaces {
     ///
     /// `command` is recording outside a rendering, on this thread alone, and whatever holds it
     /// keeps each image and buffer until it retires.
-    pub(crate) unsafe fn record(&mut self, core: &Core, command: vk::CommandBuffer) {
+    pub(crate) unsafe fn record(&mut self, core: &Core, command: vk::CommandBuffer, host: bool) {
         if self.is_empty() {
             return;
         }
         let device = &core.device;
-        let barrier = |moves: &[vk::ImageMemoryBarrier2<'static>]| {
-            let dependency = vk::DependencyInfo::default().image_memory_barriers(moves);
+        let barrier = |moves: &[vk::ImageMemoryBarrier2<'static>], host: bool| {
+            let memory = [crate::record::memory_barrier(crate::record::Reach::Host)];
+            let mut dependency = vk::DependencyInfo::default().image_memory_barriers(moves);
+            if host {
+                dependency = dependency.memory_barriers(&memory);
+            }
             // SAFETY: the caller's contract.
             unsafe { device.cmd_pipeline_barrier2(command, &dependency) };
             core.counters.count(Metric::UploadBarriers);
             core.counters.count_by(Metric::HomeMoves, home_moves(moves));
         };
-        barrier(&self.away);
+        barrier(&self.away, false);
         let mut at = 0;
         for run in self.names.chunk_by(|a, b| a == b) {
             let (names, regions) = (run[0], &self.regions[at..at + run.len()]);
@@ -115,7 +119,9 @@ impl Replaces {
                 )
             };
         }
-        barrier(&self.back);
+        // A copy's image barrier reaches commands only. If this is the
+        // final upload command, issue the full memory dependency with it.
+        barrier(&self.back, host);
         self.names.clear();
         self.regions.clear();
         self.away.clear();
