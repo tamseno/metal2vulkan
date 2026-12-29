@@ -1026,6 +1026,9 @@ pub(crate) struct RenderCompiled {
     /// order.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) passes: Mutex<Vec<PipelineCall>>,
+    /// The write-mask command arguments, captured only by tests that opt in.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) observed_write_masks: OnceLock<Mutex<Vec<Vec<u32>>>>,
     /// What the content was made for beside its descriptor, as [`render_pipeline_state`] takes it.
     content: MadeFor,
 }
@@ -1887,6 +1890,8 @@ pub(crate) struct PipelineCall {
     pub(crate) inputs: bool,
     /// It linked libraries.
     pub(crate) linked: bool,
+    /// The fragment/output library of a link, so a pool hit can be checked by handle.
+    pub(crate) linked_back: Option<vk::Pipeline>,
     /// The bits of the shader stages it handed the driver (`vk::ShaderStageFlags`), 0 for a link.
     pub(crate) stages: u32,
     /// The render pass object its create info named, null for dynamic rendering.
@@ -4183,6 +4188,8 @@ impl RenderCompiled {
             meeting: Meeting::default(),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             passes: Mutex::default(),
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            observed_write_masks: OnceLock::new(),
         })
     }
 
@@ -5009,7 +5016,12 @@ impl RenderCompiled {
                 eds3.cmd_set_color_blend_equation(command, 0, &blend.equations[..count]);
             }
             if dynamic.color_write_masks_needed(&blend.write_masks_key[..count]) {
-                eds3.cmd_set_color_write_mask(command, 0, &blend.write_masks[..count]);
+                let masks = &blend.write_masks[..count];
+                eds3.cmd_set_color_write_mask(command, 0, masks);
+                #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+                if let Some(calls) = self.observed_write_masks.get() {
+                    lock(calls).push(masks.iter().map(|mask| mask.as_raw()).collect());
+                }
             }
         }
     }
@@ -5084,6 +5096,7 @@ impl RenderCompiled {
         lock(&self.passes).push(PipelineCall {
             inputs,
             linked: true,
+            linked_back: Some(libraries[1]),
             stages: 0,
             pass: info.render_pass,
             ordered: self.form(inputs).0.is_some_and(|pass| pass.ordered),
@@ -5465,6 +5478,7 @@ impl RenderCompiled {
         lock(&self.passes).push(PipelineCall {
             inputs,
             linked: false,
+            linked_back: None,
             stages: (stages.iter()).fold(0, |all, info| all | info.stage.as_raw()),
             pass: info.render_pass,
             ordered: pass.is_some_and(|pass| pass.ordered),
