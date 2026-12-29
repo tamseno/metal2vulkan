@@ -567,25 +567,21 @@ in its memory.
   back. It takes effect once no buffer, command buffer or upload using the block remains: its
   bytes are then a free range of its allocation at once, as written. A later take that lands
   there has a new number.
-  An allocation that holds no block anyone holds is idle. Its idle time starts when its last block
-  comes back, and only a take that lands in it again ends it. The idle rule is one on every
-  device: the block-maker thread frees an allocation once it has been idle for both 250 ms and
-  1,024 of the device's events, the events being the program's takes of blocks, its copies' spans
-  of the staging regions and its command buffers committed (one per `commit`). Both bounds must
-  pass, so the rule frees nothing sooner than 250 ms alone would, and a program that takes a
-  length again within 1,024 events keeps its allocation however slowly the device runs each
-  frame. Once the device is quiet, with no command buffer in flight and no event for a second,
+  An allocation becomes idle on its last return. Taking a block from it ends that idle
+  interval. Ordinary expiry needs both two seconds and 4,096 events since the return.
+  A pool take, a copy's staging span and a command buffer's commit each count as one event.
+  A take during that interval can reuse the allocation. Five seconds with no work in
+  flight and no event mark the device as quiet. At that point
   the thread frees everything idle at once, the staging regions past the first, the ring's idle
   blocks past the first, the idle preprocess regions and the idle recorders' command buffers over
   their bound (above) included, and makes nothing ahead of need
   until the next event. It keeps the reserve (below) of a class that holds a block, and the first
   staging region while the device holds a block of the pool (a block the consumer took, a texture
-  block, or one of the runtime's own): at most 16 MiB a class and 16 MiB of staging, 48 MiB a
-  device, kept through the quiet. So the take that ends a quiet second, of up to 16 MiB in a class
-  that holds a block, lands in memory made ahead, and the copy that ends it finds the first
+  block, or one of the runtime's own). A take of up to 16 MiB from a class
+  that holds a block can reuse memory made ahead. The next copy can reuse the first
   region. A class that holds no block gives its reserve back, and a device that holds none its
-  first region; the first take of such a class after a quiet second, and the first copy after one
-  with no block held, make their memory on their own thread: on a Radeon 780M (RADV, Mesa
+  first region. The first take in such a store after a quiet spell and the first copy after one
+  with no block held make their memory on the calling thread. On a Radeon 780M (RADV, Mesa
   26.3.2), in one guest session, such a make took 30.7 ms for a 16 MiB Shared unit and 34.3 ms
   for a staging region. Each free is made
   one at a time, after `BlockMappings::unmap` of it, once every command buffer committed before it
@@ -605,32 +601,21 @@ in its memory.
   "Committed before" is the order the runtime is handed: a consumer that forwards a guest's
   releases (of memory, textures or samplers) hands each one over after every commit the guest made
   before it, or the guest's earlier work can meet memory and objects already freed.
-  So a program that keeps committing gives back what it stopped using once 250 ms and 1,024
-  events have passed, plus the frees ahead of it and the work in flight at its release that may
-  reach past what it keeps, and a program that stops gives back what it held within a second of
-  its last call and its work's end; while it holds a block, the reserve of each class it holds
-  one of and the first staging region stay (at most 48 MiB). A command
-  buffer that may reach past what it keeps and waits at an event
-  (`CommandBuffer::encode_wait_for_event`) holds every such free released after its commit until it
-  retires, as a free waits for those command buffers committed before it in commit order; one that
-  reaches only what it keeps holds none (Known gaps of memory blocks). The harness's own rows
-  hold the rule: `idle_frees`, with no commits, the first free to begin within 25 ms past the
-  quiet second after the last take, none before it; `idle_frees_under_commits`, with a commit
-  every 2 ms, so the device is never quiet, each free to begin only once 1,024 events have passed,
-  within 12 more; and `slow_reuse`, long lengths given back and taken again every 300 ms, then
-  with a command buffer in flight for 1.2 s, to make each length once and free none. It
-  frees between the allocations it makes, never beside one. While the device is in use, and
-  through a quiet second while the class holds a block, each class keeps a reserve that the idle
-  rule does not free: its last idle 16 MiB allocation in the
-  order the allocations were made, its wholly free unit, one that did not spill where it has one.
-  Takes land in the first allocation with
-  room, so they reach the reserve last, and a class whose other idle allocations are due holds
-  that one wholly free unit and no other. A long allocation, which a take longer than 16 MiB made
-  for itself, is never the reserve. Idle long allocations of a class hold at most 256 MiB while the
-  device is in use: past it the block-maker thread frees the oldest of them once the work
-  committed before it went idle retired, whatever its age, one a pass, and never the newest, so a
-  program that takes one long length again each frame keeps it (`IdleFrees::over_bound`). One whose
-  every frame takes several that come to more than 256 MiB makes one of them again in each frame.
+  A command buffer waiting at an event can delay the release of memory it can reach.
+  Each regular store keeps its last wholly free unit as a reserve, preferring a unit that
+  did not spill. Once quiet, a store with no live block yields that reserve. Shared units
+  are 16 MiB. Private units can grow to 32 or 64 MiB on devices with separate memory.
+  An allocation longer than the unit cannot serve as the reserve. Above a store's idle
+  long-allocation budget, the maker trims the oldest long allocation first, retaining
+  the newest until ordinary expiry. The budget scales with device-local memory from
+  256 MiB to 1 GiB on discrete devices, or to 512 MiB on unified devices.
+  A buffer-only store may hold up to four additional whole device-local units, at most a
+  quarter of the long-allocation budget. Driver frees can stall concurrent submissions.
+  After ordinary expiry, this store looks for a 50 ms pause in activity, or ten seconds
+  since the block's return. It spaces ordinary trims by 250 ms after each free ends.
+  A block idle for 10.75 seconds gets no further deferral. The ordinary expiry conditions
+  and the wait for earlier work still apply. Shortage, quiet, spill, over-budget and
+  replay passes have no added delay.
   `Metrics::allocations_freed` counts the frees,
   `Metrics::idle_frees_by_age` their idle times and `Metrics::idle_frees_by_cause` why each went
   (passed over, quiet, short of memory, a spilled allocation that emptied, or over the long

@@ -4170,10 +4170,10 @@ pub struct SiteAllocations {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct IdleFrees {
-    /// Passed over: idle for 250 ms and for 1,024 of the device's events, both, with the
-    /// device in use.
+    /// Freed by ordinary expiry after both two seconds and 4,096 events.
+    /// The buffer-only store may retain whole spare units for longer.
     pub passed_over: u64,
-    /// Freed once the device was quiet: nothing in flight and no event for a second. The reserve
+    /// Freed once the device was quiet for five seconds. The reserve
     /// of a class that held no block is among them; that of a class that holds one stays.
     pub quiet: u64,
     /// Freed whatever their age by an allocation whose first call failed for want of memory, in

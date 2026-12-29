@@ -671,6 +671,79 @@ mod on_device {
     /// The classes a reserve is kept for.
     const CLASSES: [MemoryClass; 2] = [MemoryClass::Shared, MemoryClass::Private];
 
+    /// A buffer-only burst may reuse all four extra units. A busy queue
+    /// cannot keep a returned unit forever or make all four expire together.
+    #[test]
+    fn a_busy_buffer_store_reuses_then_releases_its_extra_units() {
+        use crate::memory::{BUFFER_PAUSE_NS, BUFFER_TRIM_AGE_NS, BUFFER_TRIM_STEP_NS};
+        each_device(|name, _, device| {
+            let core = device.core();
+            if core.buffer_memory.is_none() {
+                return;
+            }
+            let Stocked {
+                clock,
+                ahead: _ahead,
+            } = stocked(core);
+            let counters = device.counters();
+            let burst = || {
+                std::array::from_fn::<_, 5, _>(|_| {
+                    device
+                        .take_buffer_block(MemoryClass::Private, ALLOCATION_LEN)
+                        .unwrap_or_else(|error| panic!("{name}: buffer slab: {error}"))
+                })
+            };
+            let age = || {
+                pass_events(&device, IDLE_EVENTS - 1);
+                clock.advance(IDLE_AGE_NANOS);
+                pass_events(&device, 1);
+                clock.advance(0);
+            };
+            let passed = || counters.metrics().idle_frees_by_cause.passed_over;
+            give_back(&device, burst());
+            let first = counters.metrics().blocks_made;
+            age();
+            let reused = burst();
+            assert_eq!(
+                counters.metrics().blocks_made,
+                first,
+                "{name}: missed reuse"
+            );
+            give_back(&device, reused);
+            let before = passed();
+            age();
+            let step = BUFFER_PAUSE_NS / 2;
+            for _ in 0..(BUFFER_TRIM_AGE_NS - IDLE_AGE_NANOS) / step {
+                assert_eq!(passed(), before, "{name}: trimmed before the limit");
+                pass_events(&device, 1);
+                clock.advance(step);
+            }
+            assert_eq!(passed(), before + 1, "{name}: no first release");
+            clock.advance(BUFFER_TRIM_STEP_NS - 1);
+            assert_eq!(passed(), before + 1, "{name}: two releases at once");
+            clock.advance(1);
+            assert_eq!(passed(), before + 2, "{name}: no paced release");
+            let short = || counters.metrics().idle_frees_by_cause.short_of_memory;
+            let was = short();
+            assert!(core
+                .pool
+                .free_idle_now(std::time::Instant::now() + PATIENCE));
+            assert_eq!(
+                short(),
+                was + 2,
+                "{name}: did not yield the rest to pressure"
+            );
+            let held = counters.metrics().blocks_made;
+            give_back(
+                &device,
+                [device
+                    .take_buffer_block(MemoryClass::Private, ALLOCATION_LEN)
+                    .unwrap()],
+            );
+            assert_eq!(counters.metrics().blocks_made, held, "{name}: lost reserve");
+        });
+    }
+
     /// A block of `len` bytes of `class`, taken.
     fn take(name: &str, device: &Device, class: MemoryClass, len: u64) -> Block {
         (device.take_block(class, len))

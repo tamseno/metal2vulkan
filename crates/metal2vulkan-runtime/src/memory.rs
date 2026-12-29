@@ -91,6 +91,38 @@ pub(crate) fn local_first(types: u32, device_local: u32) -> u32 {
 /// [`Metrics::submissions_during_frees`](crate::Metrics::submissions_during_frees) counts them.
 pub(crate) const IDLE_AGE_NANOS: u64 = 2_000_000_000;
 
+/// A buffer-only store can be expensive to release into an active driver.
+/// Retain at most four extra whole units. Test the existing idle rule first,
+/// never delay a shortage, and keep the memory in its store until selected.
+const BUFFER_SPARES: u64 = 4;
+pub(crate) const BUFFER_PAUSE_NS: u64 = 50_000_000;
+pub(crate) const BUFFER_TRIM_STEP_NS: u64 = 250_000_000;
+pub(crate) const BUFFER_TRIM_AGE_NS: u64 = 2 * QUIET_NANOS;
+
+/// The first opportunity follows a pause or the allocation's own idle age.
+/// Pace successive returns to the driver. Even if an earlier release keeps
+/// moving the pacing window, the oldest untouched unit has a fixed limit.
+/// Only a new take and give-back can give that allocation a new idle age.
+fn buffer_wake(since: u64, now: u64, last: u64, previous: Option<u64>) -> Option<Wake> {
+    let first = since.saturating_add(BUFFER_TRIM_AGE_NS);
+    let latest = first.saturating_add((BUFFER_SPARES - 1) * BUFFER_TRIM_STEP_NS);
+    let pause = last.saturating_add(BUFFER_PAUSE_NS).min(first);
+    let at = match previous.filter(|&at| at <= now) {
+        Some(at) => pause
+            .max(at.saturating_add(BUFFER_TRIM_STEP_NS))
+            .min(latest),
+        None => pause,
+    };
+    (at > now).then_some(Wake::of(Due::At(at)))
+}
+
+/// How many bytes the normal idle reserve leaves to consider. A mixed store,
+/// one without the normal reserve, or a store under pressure takes its usual path.
+fn buffer_room(idle: u64, reserve: u64, unit: u64, limit: u64) -> bool {
+    let spare = idle.saturating_sub(reserve);
+    reserve == unit && spare != 0 && spare <= unit.saturating_mul(BUFFER_SPARES).min(limit / 4)
+}
+
 /// The idle events: what the device keeps idle is passed over, and due, once this many of the
 /// device's events ([`Pool::event`]) have come since it went idle, as well as the idle age. The
 /// events are the program's own calls that take memory or commit work: each take of a block of
@@ -1971,6 +2003,8 @@ struct State {
     unmade: [Option<Unmade>; STORES],
     /// Per store, the idle allocations of it freed last ([`Freed`]).
     freed: [Freed; STORES],
+    /// The last ordinary buffer-store release that actually returned, on the idle clock.
+    last_buffer_trim: Option<u64>,
     /// The frees of the pool's in flight, on any thread ([`Freeing`]), by number, and the next
     /// number: an allocation that failed for want of memory waits for those in flight before its
     /// retry ([`Pool::await_frees`]). At most one a thread.
@@ -2254,6 +2288,7 @@ impl Pool {
                 held: VecDeque::new(),
                 handing_off_release: false,
                 unmade: [None; STORES],
+                last_buffer_trim: None,
                 freed: Default::default(),
                 freeing: Vec::new(),
                 taken: Vec::new(),
@@ -3384,7 +3419,8 @@ impl Pool {
         if let Some(retiring) = (allocations.iter()).find(|allocation| allocation.retiring) {
             return Rule::Free(retiring.memory, Cause::Spilled);
         }
-        let Some((since, memory)) = state.aging(store, pass).0 else {
+        let (oldest, reserve) = state.aging(store, pass);
+        let Some((since, memory)) = oldest else {
             return Rule::Keep;
         };
         match pass {
@@ -3392,7 +3428,38 @@ impl Pool {
             Pass::Quiet => Rule::Free(memory, Cause::Quiet),
             Pass::At(now) => match (state.over_bound(store, long_bound), idle_due(since, now)) {
                 (Some(long), _) => Rule::Free(long, Cause::OverBound),
-                (None, Due::Now) => Rule::Free(memory, Cause::PassedOver),
+                (None, Due::Now) => {
+                    if store == Store::Buffers && state.replays == 0 {
+                        let unit = state.unit_len(store.class());
+                        if buffer_room(state.shares[store.index()].idle, reserve, unit, long_bound)
+                            && state.owned.len() + state.loose.len() <= MOMENT_PIECES
+                            && self.counters.live(Gauge::UnfreedBytes) <= MOMENT_BYTES
+                            && state.unmade.iter().all(Option::is_none)
+                            && state.awaited == [0; STORES]
+                            && allocations.iter().all(|a| {
+                                a.live != 0
+                                    || (a.len == unit
+                                        && a.device_local
+                                        && !a.rebar
+                                        && !a.spilled
+                                        && a.spare(unit))
+                            })
+                        {
+                            let wake = buffer_wake(
+                                since.at,
+                                now.at,
+                                self.last_event
+                                    .load(Ordering::SeqCst)
+                                    .max(self.last_end.load(Ordering::SeqCst)),
+                                state.last_buffer_trim,
+                            );
+                            if let Some(wake) = wake {
+                                return Rule::KeepUntil(wake);
+                            }
+                        }
+                    }
+                    Rule::Free(memory, Cause::PassedOver)
+                }
                 (None, due) => Rule::KeepUntil(Wake::of(due)),
             },
         }
@@ -4838,6 +4905,9 @@ fn idle_step<'a>(
     free_idle(core, allocation, cause);
     free.ended();
     let mut state = pool.lock();
+    if store == Store::Buffers && cause == Cause::PassedOver {
+        state.last_buffer_trim = Some(pool.clock());
+    }
     state.freed[store.index()].note(len, crate::host_time());
     (state, Idle::Freed)
 }
@@ -6432,6 +6502,47 @@ pub(crate) fn free_all(core: &mut Core) {
     for allocation in allocations {
         core.pool.unmap(allocation.id);
         free_allocation(core, allocation);
+    }
+}
+
+#[cfg(test)]
+mod buffer_expiry_tests {
+    use super::*;
+
+    #[test]
+    fn endless_work_cannot_renew_a_buffer_or_its_pacing_window() {
+        let idle = 123;
+        let first = idle + BUFFER_TRIM_AGE_NS;
+        let age = idle + IDLE_AGE_NANOS;
+        let wake = buffer_wake(idle, age, age, None).unwrap();
+        assert_eq!(wake.at, Some(age + BUFFER_PAUSE_NS));
+        assert_eq!(wake.events, None);
+        assert!(buffer_wake(idle, age + BUFFER_PAUSE_NS, age, None).is_none());
+        assert_eq!(
+            buffer_wake(idle, first - 1, first, None).unwrap().at,
+            Some(first)
+        );
+        assert!(buffer_wake(idle, first, first, None).is_none());
+        for step in 1..BUFFER_SPARES {
+            let due = first + step * BUFFER_TRIM_STEP_NS;
+            let last = Some(due - BUFFER_TRIM_STEP_NS);
+            assert_eq!(buffer_wake(idle, due - 1, due, last).unwrap().at, Some(due));
+            assert!(buffer_wake(idle, due, due, last).is_none());
+        }
+        let end = first + (BUFFER_SPARES - 1) * BUFFER_TRIM_STEP_NS;
+        assert!(buffer_wake(idle, end, end, Some(end - 1)).is_none());
+        assert!(buffer_wake(1, u64::MAX, u64::MAX, Some(u64::MAX)).is_none());
+    }
+
+    #[test]
+    fn the_normal_reserve_and_the_extra_buffer_units_are_counted_separately() {
+        let unit = 64 << 20;
+        let limit = 1 << 30;
+        assert!(buffer_room(5 * unit, unit, unit, limit));
+        assert!(!buffer_room(5 * unit + 1, unit, unit, limit));
+        assert!(!buffer_room(5 * unit, unit, unit, limit - 1));
+        assert!(!buffer_room(unit, unit, unit, limit));
+        assert!(!buffer_room(unit, 0, unit, limit));
     }
 }
 
