@@ -1,7 +1,7 @@
 //! Executions of indexed strips a kernel encoded (`crate::render_encoder::chosen_states`), under a
 //! device cfg on every device of the cfg's kind, with the owned fixture
 //! `shader_programs/strip_restarts.ll`: each reads its indices in the buffer their address lies in,
-//! one of the pool's or an import of the host's memory, and one whose indices lie in no buffer draws
+//! including a Managed device copy or a host import. Indices in no buffer draw
 //! nothing, beside others that do.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
@@ -41,16 +41,28 @@ mod on_device {
 
     #[test]
     fn every_device_draws_a_kernel_s_strips_where_their_addresses_say() {
-        strips(false);
+        strips(Source::Pool);
     }
 
     /// The same, the wide indices in host memory the device imports.
     #[test]
     fn every_device_draws_a_kernel_s_strips_from_host_memory() {
-        strips(true);
+        strips(Source::Host);
     }
 
-    fn strips(imported: bool) {
+    #[test]
+    fn every_device_draws_a_kernel_s_strips_from_a_mapped_managed_copy() {
+        strips(Source::Managed);
+    }
+
+    #[derive(Clone, Copy)]
+    enum Source {
+        Pool,
+        Host,
+        Managed,
+    }
+
+    fn strips(source: Source) {
         const STRIP: PrimitiveType = PrimitiveType::TriangleStrip;
         each_form(|name, _, device| {
             let mut d = IndirectCommandBufferDescriptor::new();
@@ -77,12 +89,12 @@ mod on_device {
             let narrow: Vec<u8> = (0u16..16).flat_map(u16::to_le_bytes).collect();
             let narrow = buffers.of(&device, &narrow);
             let indices = words(&Vec::from_iter(0..16));
-            let host = match imported {
-                true => match HostImport::sized(name, &device, 64) {
+            let host = match source {
+                Source::Host => match HostImport::sized(name, &device, 64) {
                     None => return,
                     host => host,
                 },
-                false => None,
+                Source::Pool | Source::Managed => None,
             };
             let wide = match &host {
                 Some(host) => {
@@ -93,6 +105,20 @@ mod on_device {
                         std::ptr::copy_nonoverlapping(indices.as_ptr(), into, indices.len());
                     }
                     host.buffer.clone()
+                }
+                None if matches!(source, Source::Managed) => {
+                    let len = indices.len() as u64;
+                    let Some(copy) = ok(name, device.take_rebar_block(len)) else {
+                        return;
+                    };
+                    let cpu = ok(name, device.take_block(crate::MemoryClass::Shared, len));
+                    let buffer = ok(
+                        name,
+                        device.new_managed_buffer((cpu.id, 0), Some((copy.id, 0)), len, 0),
+                    );
+                    crate::tests::managed::on_device::write(&buffer, 0, &indices);
+                    ok(name, buffer.did_modify_range(0, len));
+                    buffer
                 }
                 None => buffers.of(&device, &indices),
             };

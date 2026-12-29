@@ -3755,7 +3755,14 @@ impl Pool {
             buffers.retain(|&(buffer, ..)| !going(buffer));
         }
         let live = |of: &&Allocation| of.live != 0 || of.wait.holds(place);
-        let pool = state.allocations.iter().flatten().filter(live);
+        // A Managed buffer exposes its device copy's address. Indexed
+        // draws can reach that copy even after its last handle went away.
+        let pool = state
+            .allocations
+            .iter()
+            .flatten()
+            .chain(&state.rebar)
+            .filter(live);
         buffers.extend(pool.map(|of| (of.buffer, of.address, of.len)));
         buffers.sort_unstable_by_key(|&(_, address, _)| address);
         Reached(buffers)

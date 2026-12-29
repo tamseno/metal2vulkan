@@ -702,9 +702,13 @@ fn a_short_pass_keeps_a_rebar_copy_until_its_address_read_retires() {
         let cmd = queue.command_buffer().expect("a command buffer");
         cmd.encode_wait_for_event(event.as_event(), 1)
             .expect("a wait");
-        let out = read_through(name, &device, &read, &cmd, managed.gpu_address());
+        let address = managed.gpu_address();
+        let out = read_through(name, &device, &read, &cmd, address);
         cmd.commit().expect("a commit");
         assert_eq!(pool.reaching.in_flight(), 1);
+        let place = pool.reaching.noted().place().expect("address read");
+        let lookup = |at| pool.reached(&core.spans, at).at(address, READ);
+        let target = lookup(place);
         let allocation = copy.allocation;
         drop(managed);
         device.release_block(copy).expect("return device copy");
@@ -715,6 +719,8 @@ fn a_short_pass_keeps_a_rebar_copy_until_its_address_read_retires() {
                 .any(|a| a.0 == allocation && a.2 == 0)
         };
         within("returned ReBAR copy", waiting);
+        let while_held = lookup(place);
+        let later = lookup(place + 1);
         crate::memory::free_ahead_of_retry(core);
         pool.await_pass();
         assert!(waiting(), "{name}: released under the address read");
@@ -725,6 +731,12 @@ fn a_short_pass_keeps_a_rebar_copy_until_its_address_read_retires() {
         // SAFETY: ab_address wrote READ bytes to this Shared buffer and retired.
         let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr(), READ as usize) };
         assert_eq!(bytes, &pattern, "{name}: device copy contents");
+        assert!(
+            target.is_some(),
+            "{name}: live copy missing in index lookup"
+        );
+        assert_eq!(while_held, target, "{name}: lost the earlier read");
+        assert_eq!(later, None, "{name}: idle copy for a later read");
         within("retired ReBAR copy returned to driver", || {
             pool.rebar_slabs().is_empty()
         });
