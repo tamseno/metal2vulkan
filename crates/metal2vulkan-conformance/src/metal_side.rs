@@ -7245,6 +7245,7 @@ impl Side for MetalSide {
         let event = (self.device.newSharedEvent())
             .ok_or_else(|| Failure::named("NewSharedEvent", "returned nil"))?;
         let mut made = Vec::new();
+        let mut enqueued = Vec::new();
         for Queued { other, work } in queued {
             if *other {
                 self.other_queue()?;
@@ -7254,6 +7255,11 @@ impl Side for MetalSide {
                 self.other_queue()?;
             }
             let command_buffer = command_buffer?;
+            if commits == CommitsAt::FromTheLast {
+                command_buffer.enqueue();
+                enqueued.push((command_buffer, work));
+                continue;
+            }
             self.encode_work(&command_buffer, work, Some(&event))?;
             if commits == CommitsAt::AsEncoded {
                 command_buffer.commit();
@@ -7266,6 +7272,11 @@ impl Side for MetalSide {
             for (command_buffer, _) in &made {
                 command_buffer.commit();
             }
+        }
+        for (command_buffer, work) in enqueued.into_iter().rev() {
+            self.encode_work(&command_buffer, work, Some(&event))?;
+            command_buffer.commit();
+            made.insert(0, (command_buffer, work.len()));
         }
         Ok((made.into_iter())
             .map(|(command_buffer, pieces)| self.waited_out(command_buffer, vec![None; pieces]))
@@ -7861,7 +7872,7 @@ impl Side for MetalSide {
                 unsafe {
                     (commands.indirectRenderCommandAtIndex(instance))
                         .drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
-                            MTLPrimitiveType::Point,
+                            MTLPrimitiveType::Triangle,
                             0,
                             3,
                             1,
@@ -7883,8 +7894,8 @@ impl Side for MetalSide {
                     render.setRenderPipelineState(&state);
                     let params = PARAMS;
                     // SAFETY: the bytes are the two words the vertex function reads at index 0,
-                    // the buffer holds the 32 words it writes at index 1, and the range is the
-                    // command buffer's two commands.
+                    // the buffer holds the 32 words it writes at index 1, vertices 3 to 5 of
+                    // instance 1 theirs, and the range is the command buffer's two commands.
                     unsafe {
                         render.setVertexBytes_length_atIndex(
                             std::ptr::NonNull::from(&params).cast(),
@@ -7892,6 +7903,15 @@ impl Side for MetalSide {
                             0,
                         );
                         render.setVertexBuffer_offset_atIndex(Some(&drawn), 0, 1);
+                        // The encoder's own: Metal's validation layer calls a binding that only
+                        // commands read unused.
+                        render.drawPrimitives_vertexStart_vertexCount_instanceCount_baseInstance(
+                            MTLPrimitiveType::Triangle,
+                            3,
+                            3,
+                            1,
+                            1,
+                        );
                         render.executeCommandsInBuffer_withRange(&commands, NSRange::new(0, 2));
                     }
                     render.endEncoding();
@@ -11256,6 +11276,9 @@ impl MetalSide {
                 RenderWork::SignalEvent(value) => {
                     let event = event.ok_or_else(no_event)?;
                     command_buffer.encodeSignalEvent_value(ProtocolObject::from_ref(event), *value);
+                }
+                RenderWork::SetEvent(value) => {
+                    event.ok_or_else(no_event)?.setSignaledValue(*value);
                 }
                 RenderWork::Compute { dispatching, steps } => {
                     let pass = ComputePass {

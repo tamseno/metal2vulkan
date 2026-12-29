@@ -148,6 +148,7 @@ pub mod empty_command_buffers;
 pub mod encoded_command_forms;
 pub mod encoder_defaults;
 pub mod encoders_by_lot;
+pub mod enqueued_orders;
 pub mod etc_textures;
 pub mod event_orders;
 pub mod extended_range_blends;
@@ -236,6 +237,7 @@ pub mod layered_targets;
 pub mod layouts_by_lot;
 pub mod left_out_samples;
 pub mod less_used_forms;
+pub mod level_queries;
 pub mod level_sizes;
 pub mod library_facts;
 pub mod line_multisample_coverage;
@@ -858,6 +860,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(place_actions::all()),
         boxed(drawn_mipmaps::all()),
         boxed(sampled_shapes::all()),
+        boxed(level_queries::all()),
         boxed(less_used_forms::all()),
         boxed(pipeline_reflection::all()),
         boxed(managed_draws::all()),
@@ -990,6 +993,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(depth_layers::all()),
         boxed([depth_level_writes::DepthLevelWrites]),
         boxed(buffer_texture_turns::all()),
+        boxed(enqueued_orders::all()),
         boxed(large_overs::all()),
         boxed(asked_more::all()),
         boxed(one_pass_limits::all()),

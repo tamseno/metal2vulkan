@@ -533,8 +533,10 @@ pub(crate) struct Building {
     /// From its first execution or copy of commands that set their own pipeline states until its
     /// commit ends the recording (`crate::command_states`).
     uncommitted: Option<Arc<Uncommitted>>,
-    /// Its queue's address, which numbers the queue.
+    /// Its queue's address, which numbers the queue, and its command buffer's, from its first
+    /// encoder on.
     queue: usize,
+    owner: usize,
     /// The indirect command buffers its commands use, until its commit, whose upload writes what
     /// the CPU set of their commands (`crate::encoded`).
     commands: Vec<IndirectCommandBuffer>,
@@ -1088,6 +1090,17 @@ pub(crate) struct Pending {
     /// What names the cause of its wait to be scheduled, set as it is committed
     /// ([`WorkState::commit`](crate::submit::WorkState::commit)).
     pub(crate) since: Since,
+    /// What the indirect command buffers it executes or copies know it by, until it is staged,
+    /// where what was committed by its commit did not let it run (`crate::command_states`).
+    pub(crate) uncommitted: Option<Arc<Uncommitted>>,
+}
+
+/// How many events' values the commands behind `segments` wait for.
+pub(crate) fn waits(segments: &[Segment]) -> u32 {
+    segments
+        .iter()
+        .map(|segment| segment.waits.len() as u32)
+        .sum()
 }
 
 impl Pending {
@@ -1224,6 +1237,7 @@ impl CommandBuffer {
                         number_look: look,
                         uncommitted: None,
                         queue: number,
+                        owner: 0,
                         commands: Vec::new(),
                         chosen: Vec::new(),
                         deferred: VecDeque::new(),
@@ -1334,6 +1348,7 @@ impl CommandBuffer {
         let mut building = (state.building.take()).expect("an open command buffer is recording");
         building.again = Again::default();
         building.last_draw = LastDraw::default();
+        building.owner = Arc::as_ptr(&self.inner) as usize;
         Ok(building)
     }
 
@@ -1765,10 +1780,10 @@ impl CommandBuffer {
     ///
     /// Read on any thread, once the command buffer has completed: those refused at the commit are
     /// there as [`commit`](Self::commit) returns, ahead of the others, which come as the GPU goes on.
-    /// Each is answered once, so a second call answers none. A consumer that never calls it loses nothing else: the command
-    /// buffer runs, completes and is given back the same. The command buffer holds the errors, at
-    /// most one for each such execution, until the call takes them or its last handle goes. The
-    /// metrics count them too
+    /// Each is answered once, so a second call answers none. A consumer that never calls it loses
+    /// nothing else: the command buffer runs, completes and is given back the same. The command
+    /// buffer holds the errors, at most one for each such execution, until the call takes them or
+    /// its last handle goes. The metrics count them too
     /// ([`Metrics::indirect_refused_executions`](crate::Metrics::indirect_refused_executions),
     /// [`Metrics::indirect_unsupported_executions`](crate::Metrics::indirect_unsupported_executions)).
     pub fn take_refused_executions(&self) -> Vec<RefusedExecution> {
@@ -1917,6 +1932,7 @@ impl CommandBuffer {
             stamps,
             presents,
             acquires,
+            uncommitted,
             ..
         } = *building;
         if started && stamps.is_none() {
@@ -1946,6 +1962,7 @@ impl CommandBuffer {
             held: None,
             committed: state.times.kernel_start,
             since: Since::default(),
+            uncommitted,
         };
         state.status = CommandBufferStatus::Committed;
         // Where the Shared type is not host-coherent, what it may write is settled before the host
@@ -2975,6 +2992,7 @@ impl Building {
     pub(crate) fn enter(&mut self, at: usize) -> Vec<Segment> {
         debug_assert!(self.gpu.late.is_none() && self.ahead.is_none());
         let after = self.gpu.segments.split_off(at + 1);
+        self.counts_waits();
         self.begins_segment();
         after
     }
@@ -3001,6 +3019,7 @@ impl Building {
             }
         };
         self.gpu.segments.extend(after);
+        self.counts_waits();
         self.begins_segment();
         self.forget_bindings();
         ended
@@ -3085,6 +3104,7 @@ impl Building {
             self.split()?;
         }
         self.last().waits.push((Arc::clone(event), value));
+        self.counts_waits();
         // Another queue's commands, or the host's writes, may run before it is over.
         self.marks = None;
         Ok(())
@@ -4584,12 +4604,20 @@ impl Building {
     /// What the commands it executes or copies, whose states the CPU sets, are held to until it
     /// commits.
     pub(crate) fn uncommitted(&mut self) -> &Arc<Uncommitted> {
-        let (queue, kept) = (self.queue, &mut self.gpu.kept);
+        let (own, gpu) = ((self.queue, self.owner), &mut self.gpu);
+        let core = self.device.core();
         (self.uncommitted).get_or_insert_with(|| {
-            let uncommitted = Uncommitted::of(queue);
-            kept.running = Some(Arc::clone(&uncommitted.running));
+            let uncommitted = Uncommitted::new(Arc::downgrade(core), own, waits(&gpu.segments));
+            gpu.kept.running = Some(Arc::clone(&uncommitted.running));
             uncommitted
         })
+    }
+
+    /// The commands recorded from here on wait for what the segments so far do.
+    fn counts_waits(&self) {
+        if let Some(uncommitted) = &self.uncommitted {
+            uncommitted.waits_for(waits(&self.gpu.segments));
+        }
     }
 
     /// A command recorded may read through something other than its bound slots.
@@ -5222,8 +5250,12 @@ impl Building {
         let (id, over) = (texture.id(), buffer.id());
         self.managed_turn = self.managed_turn.wrapping_add(1);
         // Its image holds the newest texels, whatever a command wrote under them while it was a
-        // pass's attachment; every other texture over them lacks them.
+        // pass's attachment; every other texture over them lacks them. So does the command that
+        // writes both: the submission's later command buffers find them in the image, not in the
+        // bytes it wrote under them.
+        let mut under = false;
         for write in (self.device_writes.iter_mut()).filter(|write| write.buffer == over) {
+            under |= over::meets(write.range, copy.range);
             if !write.current.contains(&id) {
                 write.current.push(id);
             }
@@ -5232,6 +5264,13 @@ impl Building {
         segment.managed_current.retain(|kept| {
             kept.buffer != over || kept.texture == id || !over::meets(kept.range, copy.range)
         });
+        if under && !(segment.managed_current.iter()).any(|kept| kept.texture == id) {
+            segment.managed_current.push(over::Current {
+                texture: id,
+                buffer: over,
+                range: copy.range,
+            });
+        }
         let wrote = &mut segment.managed_wrote;
         match wrote.iter_mut().find(|(kept, _)| kept.id() == id) {
             Some((_, owes)) => *owes = true,
@@ -5527,6 +5566,13 @@ pub(crate) fn retire(
     let error = error.or(gpu
         .invalid_resource
         .then_some(CommandBufferError::InvalidResource));
+    // Before its status tells the host that it completed: what a function encoded of commands goes
+    // at their reset once no such command buffer runs (`crate::command_states`), and a program may
+    // reset them as it reads the status.
+    gpu.kept.running = None;
+    for part in &mut gpu.parts {
+        part.kept.running = None;
+    }
     // Where its retirement begins, the step before its handlers (`Round::steps`): one clock read.
     let retiring = times::host_time();
     // Its own GPU run, by its timestamps, sets what its queue expects of the next

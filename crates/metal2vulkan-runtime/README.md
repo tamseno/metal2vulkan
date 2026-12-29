@@ -4038,15 +4038,23 @@ same colour with the larger mantissas.
   generations and no `Depth24Unorm_Stencil8` was run. No Vulkan query tells such a card, so nothing
   is refused and nothing stands in: a function that needs these levels there can read each through a
   texture view of its own.
-- On a Radeon RX 550 (Polaris 12, GFX8, RADV of Mesa 26.3.2) a draw can read some words of a buffer
-  in the wrong order: those an earlier draw of its pass read as texels of a texture over the buffer
-  (`Buffer::new_texture`). Nothing wrote them between. In a plain Vulkan program, 95 of 200 such
-  pairs exchanged the second 8 bytes of a 32-byte part with the third, in one 64-byte line. No pair
-  did with a barrier or another pass between the draws, as two dispatches, or with the texels read
-  behind the words. A Radeon 780M, an RX 7900 XTX and lavapipe read every word right there; no other
-  card of the RX 550's generation was run. No query tells such a card, and a barrier there would end
-  the pass on every card, so nothing stands in: a program that needs both reads there can make them
-  in two passes. The conformance case `words-read-behind-their-texels` shows it.
+- On a Radeon (RADV of Mesa 26.3.2) a draw can read some bytes in the wrong order where one draw
+  reads a buffer and another a texture over the same bytes of it (`Buffer::new_texture`), though
+  nothing wrote them between: 8-byte parts of one cache line come out exchanged, in the words or in
+  the texels. A plain Vulkan program shows it on every Radeon run, of 2,560 pairs each:
+  - on an RX 550 (Polaris 12), words read by fragments behind texels read by fragments were wrong in
+    2,409 to 2,523, behind texels read by vertices in 320, and ahead of those in 217 to 255;
+  - on a Radeon 780M, a vertex function's texels beside a fragment function's words were wrong in
+    either order, in 106 to 147 pairs, and with the rendering ended between the two draws too;
+    texels and words both read by fragments were right;
+  - on an RX 7900 XTX it was the same functions, in fewer pairs: 31 to 36 with the rendering ended
+    between the draws, and some texels behind the words in one rendering.
+
+  Two dispatches were right on all three, and so was every pair with a barrier from shader reads to
+  shader reads between the draws. Vulkan asks for none between two reads, and lavapipe needs none.
+  More usage of the image, a mutable format or the alias flag changed nothing. No query tells such a
+  card, and nothing stands in: a program that needs both reads there can read the bytes one way in
+  both draws. The conformance case `words-read-behind-their-texels` shows it on the RX 550.
 - A multisample `Depth32Float_Stencil8` texture that is no render target, whose image takes the
   attachment usage for its zeroing (Memory blocks and buffers), holds the depth compression's
   metadata too on a device that then keeps some. At 4 samples and sizes from 16 x 16 to
@@ -4754,7 +4762,11 @@ same colour with the larger mantissas.
   cannot name, through a resource ID or an address outside the encoder's slots and `use_resource`
   declarations, leaves no texture stale, nor does a write through a texture over a heap's buffer in
   an image of its own, whose copy back writes the bytes (through one in place it counts as a write
-  of the buffer); a first use rt cannot name (no slot, `use_resource` or `use_heap` reaches the
+  of the buffer); a write encoded before another resource was placed over its bytes takes no move,
+  though a command buffer that goes ahead of it wrote the other one, and leaves no texture placed
+  since stale (no wrong texel was seen of it on llvmpipe, an RTX 2080 under NVIDIA's driver or an
+  RX 7900 XTX under RADV; to note each such write took a plain dispatch 17 CPU instructions more on
+  868); a first use rt cannot name (no slot, `use_resource` or `use_heap` reaches the
   texture) does not move a texture placed over another's bytes; a declared write (`use_resource`
   with a usage that writes) counts as a write of the whole resource; a move is of the whole image,
   so where an alias's write met only part of it, the move takes the rest too. Where a draw is the
@@ -4768,7 +4780,11 @@ same colour with the larger mantissas.
   read before it is ever written, and where the older one is read through a heap declaration
   (`use_heap`, which moves the heap's unmoved textures ahead of its segment, but for one whose
   bytes another resource wrote since it was placed) after the newer one was made and before that
-  one is written.
+  one is written. RADV's (Mesa 26.3.2) writes a depth texture's metadata on an RX 7900 XTX: a read of
+  a heap texture whose place another has taken, a copy out of it among them, moves it from undefined
+  where that is its first use, and changed texels of the depth texture that holds the place now,
+  where Metal leaves undefined only what is read. Nothing stands in: a program reads no texture whose
+  place it gave to another.
 - A heap buffer's write over bytes that a texture was written in takes a barrier that reaches every
   write of memory, in place of the one between dispatches, which reaches a shader's writes and is
   what Vulkan asks there. On the Iris Xe of RPL-P (ANV, Mesa 26.2.6) a shader's writes to a
@@ -7858,6 +7874,16 @@ cache is answered compile-required on both.
   (0.221 against 0.184 ms), and one with three shifts and three exclusive ors beside the sum 6%
   longer (0.480 against 0.452 ms). A loop that adds up numbers read from memory, and one whose
   sum has 32 bits, are as they were.
+- On Mesa's Intel (ANV) and Radeon (RADV) drivers from Mesa 26.2.0 to 26.2.6 and at 26.3.0, a
+  product by a constant of 2^16 or more (a hash's), or by a number that may become one when a loop
+  is unrolled, takes two or three instructions more where the compiler would drop a mask, a
+  comparison, a minimum or a maximum wrongly, or take a place in an array or a factor for a smaller
+  one (the driver-bug row `floor::DriverBug::IntegerBounds`, `src/driver_bugs.rs`). Those releases
+  take the largest number such a product can be too low, so a hash's place in a table could lie past
+  the table's end (measured on an Iris Xe of RPL-P at 26.2.6; RADV's part read in the code it makes
+  at 26.2.6). A product by a smaller constant is as it was, and could be taken wrong there only
+  where it wrapped to one of the last 2^16 numbers below 2^32. Mesa 26.2.7, 26.3.1 and later
+  releases are without the row.
 - A state of a kernel whose function was specialized with a required function constant left
   without a value is refused (`Error::Translation`) where the translator's reading of that
   constant leaves a structure it cannot lower, and Metal makes and runs the state: a kernel whose
@@ -11359,8 +11385,13 @@ of the record's address, on every device: no extension, and no kernel beside the
   once and with no range kernel. The commands wait for each other where a function that was given
   the buffer sets a barrier, each command for those before it, and nowhere else.
 - A dispatch that would give a buffer a new size is refused (`StateAfterExecution`) where an
-  execution of the buffer encoded without that size may still run behind the dispatch: one of
-  another queue, or of a command buffer not yet committed. `IndirectCommandBuffer::reset` of every command
+  execution of the buffer encoded without that size may run behind the dispatch: one of another
+  command buffer not yet committed; one committed that waits for an event's value which neither the
+  host has set nor any command buffer that can run signals, or that lies behind such a one, or behind
+  an enqueued one not yet committed, in its queue; and one of the dispatch's own queue whose command
+  buffer took its place there behind the dispatch's. How far the GPU is makes no difference: an
+  execution that can run with what is committed runs first, on whichever queue.
+  `IndirectCommandBuffer::reset` of every command
   takes the sizes back once no command buffer that lets a function write the buffer runs.
 - Over a range a buffer holds (`execute_commands_in_buffer_with_range`), the device's range kernel
   (`OwnKernel::RangeDispatches`), one workgroup a command of the buffer, reads the range and each
@@ -11568,13 +11599,20 @@ render encoder executes, on every device with the mesh stages (`VK_EXT_mesh_shad
   commit, and every program that executes commands would pay for it: an execution of dispatches
   takes twice the CPU instructions there and more GPU time (its cost is below), and one of
   draws would split its render pass too. It refuses the
-  change instead, so that no command runs as it was: a command that a command buffer not yet
-  committed executes, copies or copies over takes no other of these until that command buffer is
-  committed or dropped (`IndirectCommandsKind::StateAfterExecution`). The state it has, set again, is
-  taken. A changed count, buffer, offset or attribute stride, and a reset, are read as the
-  GPU reaches them. Two command
-  buffers of which one copies commands and the other executes the copies are taken to run in the
-  order they were encoded in.
+  change instead, so that no command runs as it was: a command that a command buffer executes, copies
+  or copies over takes no other of these until that command buffer is dropped, or committed and waiting
+  for nothing the program has not done yet (`IndirectCommandsKind::StateAfterExecution`): an event's
+  value that neither the host has set nor a command buffer that can run signals, before the execution,
+  or a command buffer ahead of it in its queue that waits so or is enqueued and not committed. The host
+  that changes a command behind the commit and then sets the value the command buffer waits for, which
+  Metal defines, meets that refusal (the conformance cases
+  `indirect-commands-changed-behind-the-commit`, `indirect-dispatches-changed-behind-the-commit` and
+  `indirect-commands-changed-together-behind-the-commit`). The state a command has, set again, is
+  taken. A changed count, buffer, offset or attribute stride, and a reset, are read as the GPU reaches
+  them. So a program that goes on past the refusal of a new state, and gave the command new buffers
+  too, runs the state the command had with the buffers it holds as the GPU gets there, where Metal
+  runs the new state with them. Two command buffers of which one copies commands and
+  the other executes the copies are taken to run in the order they were encoded in.
 - A function that copies render commands (`render_command::copy_command`) leaves out what no record
   holds of them: the pipeline state itself, the primitive type and the barrier the CPU set. The runtime
   takes those from the buffers the function's encoder declares (`useResource:usage:`): the ones it
@@ -11591,10 +11629,10 @@ render encoder executes, on every device with the mesh stages (`VK_EXT_mesh_shad
   `vkCmdBindIndexBuffer` (above), and which buffer and index type a function's command has only the GPU
   knows, so there is nothing right to bind. The CPU's indexed strips draw.
 - A function that gives a command a primitive type no function before it could, while another command
-  buffer not yet committed, or one of another queue not yet complete, executes or copies the buffer's
-  commands, is refused where its encoder declares or calls it (`StateAfterExecution`): that execution
-  was encoded without the type and may run after the function. A type the buffer was given before is
-  taken.
+  buffer that may run after it executes or copies the buffer's commands (one not yet committed, or
+  held as a dispatch's new size says, below), is refused where its encoder declares or calls it
+  (`StateAfterExecution`): that execution was encoded without the type. A type the buffer was given
+  before is taken.
 - A function whose draws name another type than triangles must have its buffer declared
   (`UndeclaredCommands`), as a kernel that encodes dispatches must, below. Where the encoder declares one buffer and the function
   writes another, which Metal does not allow, a command of a type that other was never given draws as
