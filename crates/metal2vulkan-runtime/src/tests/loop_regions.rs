@@ -1,16 +1,16 @@
 //! Which reads through the attachment feedback loop at the fragments' own pixels wait on a
 //! by-region barrier, under a device cfg on every device of the cfg's kind that has the loop: one
-//! that draws in or beside a rectangle a draw since the pass's last barrier rendered, whatever
-//! recorded that draw, and no other (`RenderCommandEncoder::near_drawn`).
+//! whose colour and 2x2 fragment quad overlap earlier writes. Check the initial clear separately
+//! from subsequent write-to-read dependencies.
 //!
 //! Each pass's texels are compared with what the draws leave in order, and its barriers inside the
 //! rendering with those the rectangles ask for. The functions, written here in AIR, run a loop
 //! whose length a buffer gives before they write, so that a read a barrier does not hold back has
 //! the time to overtake the write it should follow.
 //!
-//! The rectangles name no attachment. A draw that wrote another colour of the pass than the one
-//! read is waited on too, which is how attachments that share bytes are held apart with no table of
-//! them.
+//! These two colours live in separate images with disjoint storage. Their dirty regions are
+//! independent. Indirect command executions and shader memory writes conservatively dirty all
+//! colours. Beyond the exact rectangle budget a conservative tile mask may add barriers.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
@@ -365,6 +365,26 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) readonly
         (0..2).all(|axis| read[axis][0] < drawn[axis][1] + 1 && drawn[axis][0] < read[axis][1] + 1)
     }
 
+    /// Compare the first and last quad indices of the two nonempty rectangles.
+    /// The generator still uses the stricter one-pixel neighbourhood above
+    /// to avoid sampling a pixel whose writes Metal has not ordered.
+    fn shares_quad(read: Rect, drawn: Rect) -> bool {
+        (0..2).all(|axis| {
+            let [a, b] = read[axis];
+            let [c, d] = drawn[axis];
+            a / 2 <= (d - 1) / 2 && c / 2 <= (b - 1) / 2
+        })
+    }
+
+    /// The first texture read of this single-sample, single-layer clear
+    /// needs exactly one dependency. Check which form it takes before
+    /// any later draw can hide a missing dependency.
+    fn first_read(name: &str, e: &mut RenderCommandEncoder) -> u64 {
+        let local = u64::from(!metal2vulkan::env_vars::disable_transfer_clear());
+        assert_eq!(e.in_pass_barriers_for_test(), local, "{name}: local clear");
+        local
+    }
+
     fn pixels([x, y]: Rect) -> impl Iterator<Item = usize> {
         (y[0]..y[1]).flat_map(move |y| (x[0]..x[1]).map(move |x| (y * SIDE + x) as usize))
     }
@@ -499,8 +519,8 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) readonly
     /// A draw of every kind renders a rectangle, then one that reads colour 0 at its own pixels, by
     /// a colour read or, a memory barrier before it, through a texture, draws the same rectangle,
     /// one that shares a pixel with it, one beside it, or one apart: it reads what the pass holds
-    /// there, and it records one barrier inside the rendering where its rectangle, a pixel wider,
-    /// meets the first's, and none elsewhere.
+    /// there. A later dependency is needed for a write to its own colour
+    /// in a shared quad, or a draw whose bounds are deliberately unknown.
     #[test]
     fn a_read_through_the_loop_waits_on_the_draws_that_rendered_near_it() {
         each_device(|name, _, device| {
@@ -532,6 +552,7 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) readonly
                         ok(name, e.set_fragment_buffer(Some(&resources.fast), 0, 0));
                         e.set_scissor_rect(scissor(first));
                         triangle(name, &mut e);
+                        let clear = first_read(name, &mut e);
                         let recorder = (name, &mut e);
                         let drew = draw_writer(recorder, (&states, &resources), writer, DRAWN);
                         if !fetches {
@@ -562,22 +583,25 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) readonly
                         pixels(read).for_each(|at| want[at] = counted(want[at]));
                         let got = words(&targets[0]);
                         let wrong = got.iter().zip(&want).filter(|(a, b)| a != b).count();
-                        let waits = near(read, DRAWN) && writer != Writer::Hidden;
+                        let waits = match writer {
+                            Writer::Hidden | Writer::OtherColor => false,
+                            Writer::Storing | Writer::Commands => true,
+                            _ => shares_quad(read, DRAWN),
+                        };
                         let owes = u64::from(waits && !(fetches && tiled));
                         let looped = [!tiled && writer == Writer::Fetching, !tiled || !fetches];
                         let reads = 1 + looped.map(u64::from).iter().sum::<u64>();
                         let after = device.counters().metrics();
                         let [barriers, loop_reads, ended] = grew(&before, &after);
-                        // The move of the image ends the rendering, and so may a mesh draw or an
-                        // indirect command buffer's execution, before it draws.
-                        let most = match writer {
-                            Writer::Mesh | Writer::Commands => 2,
-                            _ => 1,
-                        };
-                        let ends = (1..=most).contains(&ended);
-                        if (wrong, barriers, loop_reads, ends) != (0, owes, reads, true) {
+                        // Without a local clear the move ends a rendering. A mesh or indirect
+                        // execution may additionally end one before it draws.
+                        let first_end = 1 - clear;
+                        let extra = u64::from(matches!(writer, Writer::Mesh | Writer::Commands));
+                        let ends = (first_end..=first_end + extra).contains(&ended);
+                        let expected = clear + owes;
+                        if (wrong, barriers, loop_reads, ends) != (0, expected, reads, true) {
                             faults.push(format!(
-                                "{case}: {wrong} texels wrong, {barriers} barriers for {owes}, \
+                                "{case}: {wrong} texels wrong, {barriers} barriers for {expected}, \
                                  {loop_reads} reads through the loop for {reads}, {ended} \
                                  renderings ended"
                             ));
@@ -622,7 +646,7 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) readonly
                 // Where the draws rendered since the last barrier of the fewest, and the barriers
                 // of the fewest and of one a read.
                 let mut drawn: Vec<Rect> = Vec::new();
-                let (mut needed, mut each) = (0u64, 0u64);
+                let (mut needed, mut each, mut clear) = (0u64, 0u64, 0u64);
                 // Small ones in most passes, which share few pixels, and large ones in the others.
                 let most = [12, 24, 80][round as usize % 3];
                 for draw in 0..DRAWS {
@@ -651,9 +675,11 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) readonly
                     ok(name, e.set_render_pipeline_state(state));
                     e.set_scissor_rect(scissor(at));
                     triangle(name, &mut e);
-                    if draw != 0 && (kind == 2 || kind == 1 && !tiled) {
+                    if draw == 0 {
+                        clear = first_read(name, &mut e);
+                    } else if kind == 2 || kind == 1 && !tiled {
                         each += 1;
-                        if drawn.iter().any(|&drawn| near(at, drawn)) {
+                        if drawn.iter().any(|&drawn| shares_quad(at, drawn)) {
                             needed += 1;
                             drawn.clear();
                         }
@@ -672,7 +698,8 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) readonly
                 let wrong = got.iter().zip(&want).filter(|(a, b)| a != b).count();
                 assert_eq!(wrong, 0, "{name}: pass {round}: texels wrong");
                 let [barriers, _, ended] = grew(&before, &device.counters().metrics());
-                assert_eq!(ended, 1, "{name}: pass {round}: the move alone ends it");
+                assert_eq!(ended, 1 - clear, "{name}: pass {round}: the first move");
+                let barriers = barriers.checked_sub(clear).expect("initial clear counted");
                 assert!(
                     (needed..=each).contains(&barriers),
                     "{name}: pass {round}: {barriers} barriers, {needed} needed, {each} reads"
@@ -717,6 +744,7 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) readonly
                 // barrier; and the barriers of one at each read that owes one.
                 let mut since: Vec<Rect> = Vec::new();
                 let (mut owed, mut each, mut held) = (false, 0u64, 0u64);
+                let mut clear = 0;
                 for draw in 0..DRAWS {
                     let mut span = || {
                         let first = random.below(u64::from(SIDE)) as u32;
@@ -740,10 +768,15 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) readonly
                     e.set_scissor_rect(scissor(at));
                     triangle(name, &mut e);
                     let reads = kind == 1 || kind == 2 && ordered;
-                    if draw != 0 && reads && !(kind == 1 && tiled) {
+                    if draw == 0 {
+                        clear = first_read(name, &mut e);
+                    } else if reads && !(kind == 1 && tiled) {
                         let owes = std::mem::take(&mut owed) || kind == 1;
                         each += u64::from(owes);
-                        let barriers = e.in_pass_barriers_for_test();
+                        let barriers = e
+                            .in_pass_barriers_for_test()
+                            .checked_sub(clear)
+                            .expect("initial clear counted");
                         assert!(
                             barriers <= each,
                             "{name}: pass {round}, draw {draw}: {barriers} barriers, {each} for \
@@ -776,8 +809,10 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) readonly
         });
     }
 
-    /// Past eight rectangles the one that bounds them stands for them: a draw near none of them but
-    /// inside it waits, once, as the barrier it waits on orders all of them.
+    /// A ninth rectangle is still exact. After sixteen exact rectangles,
+    /// colour 0 spills to an 8 x 16 pixel grid of cells on this 128 x 128
+    /// target. Distinguish the last exact entry, a tile false positive, a
+    /// clean interior tile and a true overlap. Check all resulting texels.
     #[test]
     fn a_ninth_rectangle_leaves_the_bounds_of_them_all() {
         each_device(|name, _, device| {
@@ -790,18 +825,33 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) readonly
             let cell = |x: u32, y: u32| [[x * 8, x * 8 + 4], [y * 8, y * 8 + 4]];
             // The rectangles drawn along two sides of a square after the first draw's, the reads
             // inside it and near none of them, each a rectangle too, and the pass's barriers.
-            for (sides, reads, want) in [(6, 2, 0), (8, 1, 1), (8, 2, 1)] {
+            for (sides, reads, row, want) in [
+                (6, 2, None, 0),
+                (8, 1, None, 0),
+                (8, 2, None, 0),
+                (15, 1, Some(1), 0),
+                (16, 1, Some(1), 1),
+                (16, 2, Some(1), 1),
+                (16, 2, None, 0),
+                (16, 1, Some(0), 1),
+            ] {
                 let before = device.counters().metrics();
                 let command_buffer = queue.command_buffer().expect("a command buffer");
                 let mut e = ok(name, command_buffer.render_command_encoder(&pass(&targets)));
                 ok(name, e.set_fragment_texture(Some(&targets[0]), 0));
                 ok(name, e.set_fragment_buffer(Some(&resources.fast), 0, 0));
+                let mut expected = vec![[0; 4]; (SIDE * SIDE) as usize];
+                let origin = cell(0, 0);
+                ok(name, e.set_render_pipeline_state(&states.read));
+                e.set_scissor_rect(scissor(origin));
+                triangle(name, &mut e);
+                let clear = first_read(name, &mut e);
+                pixels(origin).for_each(|i| expected[i] = counted([0; 4]));
                 let mut draw = |state, at| {
                     ok(name, e.set_render_pipeline_state(state));
                     e.set_scissor_rect(scissor(at));
                     triangle(name, &mut e);
                 };
-                draw(&states.read, cell(0, 0));
                 for at in 0..sides {
                     let far = 1 + at / 2;
                     let place = match at % 2 {
@@ -809,18 +859,36 @@ declare { <4 x i32>, i8 } @air.read_texture_2d.u.v4i32(ptr addrspace(1) readonly
                         _ => cell(0, far),
                     };
                     draw(&states.solid, place);
+                    pixels(place).for_each(|i| expected[i] = SOLID);
                 }
                 for at in 2..2 + reads {
-                    draw(&states.fetch, cell(at, at));
+                    let place = cell(at, row.unwrap_or(at));
+                    draw(&states.fetch, place);
+                    pixels(place).for_each(|i| expected[i] = counted(expected[i]));
                 }
                 e.end_encoding();
                 ran(name, &command_buffer);
-                let [barriers, ..] = grew(&before, &device.counters().metrics());
-                let want = match device.core().capabilities.tile_image_color_read {
-                    true => 0,
-                    false => want,
-                };
-                assert_eq!(barriers, want, "{name}: {sides} sides, {reads} reads");
+                let [barriers, loop_reads, ended] = grew(&before, &device.counters().metrics());
+                let got = words(&targets[0]);
+                let case = format!("{name}: {sides} sides, {reads} reads, row {row:?}");
+                assert_eq!(got.len(), expected.len(), "{case}: texel count");
+                assert_eq!(
+                    got.iter().zip(&expected).position(|(a, b)| a != b),
+                    None,
+                    "{case}: first wrong texel"
+                );
+                assert_eq!(ended, 1 - clear, "{case}: the first move");
+                let tiled = device.core().capabilities.tile_image_color_read;
+                assert_eq!(
+                    loop_reads,
+                    1 + if tiled { 0 } else { u64::from(reads) },
+                    "{case}: loop reads"
+                );
+                assert_eq!(
+                    barriers,
+                    clear + if tiled { 0 } else { want },
+                    "{case}: barriers"
+                );
             }
         });
     }
