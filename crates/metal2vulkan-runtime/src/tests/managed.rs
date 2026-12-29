@@ -3600,12 +3600,11 @@ pub(crate) mod on_device {
         });
     }
 
-    /// The bytes a commit copies into a Managed buffer's device copy count in the expected run of
-    /// the command buffer they go ahead of, 16 MiB as the most a submission holds, so copies that
-    /// would pass it together go in no one submission: behind the busy work, three commits of a
-    /// queue whose command buffers ran 1 ms each name a Managed buffer. Of a small range they go
-    /// as one group; of three quarters of the bound, as three submissions. With one memory nothing
-    /// is copied, and they go as one group.
+    /// The 16 MiB capture piece size and the 16 ms group run are distinct
+    /// bounds. Compact scheduling charges 1.5 ms for 12 MiB, legacy 12 ms.
+    /// Hold three commits behind the same busy queue. At a base of 6.5 ms
+    /// exactly two compact copies fit. A single extra nanosecond per member
+    /// forces each to go alone. Unified memory never pays for a copy.
     #[test]
     fn every_device_counts_the_bytes_a_commit_copies_in_its_expected_run() {
         each_device_in_both_forms(|name, _, device| {
@@ -3615,10 +3614,23 @@ pub(crate) mod on_device {
             let into = device
                 .new_buffer(cpu.id, length, LEN, None)
                 .expect("a buffer");
-            for (named, copies) in [(256, false), (length, true)] {
+            // Consume the creation upload before measuring named ranges.
+            device_bytes(&device, &managed, &into, 256);
+            // These counts are derived independently of the runtime's cost
+            // function. Columns after the base run are unified, compact, legacy.
+            for (named, run, unified, compact, legacy) in [
+                (256, 1_000_000, 1, 1, 1),
+                (length, 1_000_000, 1, 1, 3),
+                (length, 6_500_000, 2, 2, 3),
+                (length, 6_500_001, 2, 3, 3),
+            ] {
                 let queue = device.new_command_queue(16).expect("a queue");
                 behind_busy(name, &device, &queue, |busy, before, _| {
                     let sent = || device.counters().metrics().submissions - before;
+                    let probe = queue.command_buffer().expect("a command buffer");
+                    probe.queue().set_run_for_test(run);
+                    drop(probe);
+                    let captured = device.counters().metrics().managed_bytes_captured;
                     let held: Vec<_> = (0..3)
                         .map(|_| {
                             managed.did_modify_range_only(0, named).expect("a name");
@@ -3635,19 +3647,41 @@ pub(crate) mod on_device {
                         within(name, || cb.status() != CommandBufferStatus::Committed);
                     }
                     let first = sent();
+                    assert_eq!(
+                        first,
+                        crate::submit::IN_FLIGHT as u64,
+                        "{name}: held until send_now"
+                    );
+                    let shared = device.has_unified_memory();
+                    let bytes = device.counters().metrics().managed_bytes_captured - captured;
+                    assert_eq!(
+                        bytes,
+                        if shared { 0 } else { 3 * named },
+                        "{name}: capture bytes"
+                    );
                     queue.send_now(held.last().expect("a command buffer"));
-                    let split = copies && !device.has_unified_memory();
-                    let groups = if split { 3 } else { 1 };
+                    let groups = if shared {
+                        unified
+                    } else if crate::submit::compact_uploads() {
+                        compact
+                    } else {
+                        legacy
+                    };
                     within(name, || sent() >= first + groups);
                     busy.open();
                     for cb in &held {
                         finished(name, cb);
+                        assert_eq!(cb.error(), None, "{name}: {named} bytes, base {run} ns");
                     }
                     println!(
-                        "managed copy run: {name}: {named} bytes named, {} submissions",
+                        "managed copy run: {name}: {named} bytes named, base {run} ns, {} submissions",
                         sent() - first
                     );
-                    assert_eq!(sent(), first + groups, "{name}: {named} bytes a commit");
+                    assert_eq!(
+                        sent(),
+                        first + groups,
+                        "{name}: {named} bytes a commit, base {run} ns"
+                    );
                 });
             }
             drop((managed, into));
