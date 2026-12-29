@@ -1261,6 +1261,28 @@ fn outside(draws: &Draws, commands: bool) -> Outside {
     }
 }
 
+/// A store through a buffer slot cannot write an independent colour image. Keep the
+/// conservative feedback dependency for storage images, unknown writes and targets whose
+/// underlying bytes another resource may reach. Only called for shaders that store to memory.
+#[inline(never)]
+fn buffer_writes_apart(draws: &Draws, pass: &Pass) -> bool {
+    !draws.writes_unbound
+        && !draws.unbound_storage
+        && !draws.handle_float_writes
+        && !draws.reaches_commands
+        && draws.stored.is_empty()
+        && draws.buffers.iter().any(|(_, _, access)| access.writes())
+        && pass.planes.is_empty()
+        && pass.colors.iter().flatten().all(|target| {
+            target.stand_in.is_none()
+                && target.ycbcr.is_none()
+                && target.texture.backing() == crate::TextureBacking::Texture
+                && TextureObject::object(&target.texture)
+                    .heap_block()
+                    .is_none()
+        })
+}
+
 /// What a draw draws.
 #[derive(Clone, Copy)]
 enum Call<'a> {
@@ -7881,6 +7903,10 @@ impl RenderCommandEncoder {
             true => u8::MAX,
             false => compiled.written_colors(),
         };
+        // Only a colourless buffer store can avoid marking the pass here. Keep mixed
+        // colour and memory writes conservative, including draws with unknown bounds.
+        let feedback_write =
+            writes_memory && (written != 0 || !buffer_writes_apart(draws, &self.pass));
         self.early = self.early.or(match commands {
             true => Some(Early::Execution),
             false => draws.early,
@@ -7999,7 +8025,7 @@ impl RenderCommandEncoder {
             self.drew_colors(written, hidden);
         }
         if !self.own_inputs() {
-            if writes_memory || commands {
+            if feedback_write || commands {
                 self.feedback_dirty.mark_all_written(u8::MAX);
             } else if !discards && !hidden && written != 0 {
                 let drawn = self.scissor_over(self.viewports.len());
@@ -9337,7 +9363,10 @@ impl RenderCommandEncoder {
         if !self.own_inputs() {
             if let Some(state) = &self.pipeline {
                 let compiled = &state.inner.compiled;
-                if compiled.draws.writes_memory {
+                if compiled.draws.writes_memory
+                    && (compiled.written_colors() != 0
+                        || !buffer_writes_apart(&compiled.draws, &self.pass))
+                {
                     self.feedback_dirty.mark_all_written(u8::MAX);
                 } else if !compiled.discards() && !self.hidden {
                     let written = compiled.written_colors();
