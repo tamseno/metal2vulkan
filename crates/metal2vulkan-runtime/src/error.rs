@@ -6,7 +6,7 @@ use crate::floor::BelowFloor;
 use crate::import::ImportHandle;
 use crate::indirect::IndirectCommandType;
 use crate::memory::{BlockId, MemoryClass};
-use crate::{OverCause, StorageMode};
+use crate::{KeptWhole, OverCause, StorageMode};
 use ash::vk;
 use metal2vulkan::metal::{
     PixelFormat, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureType,
@@ -794,6 +794,19 @@ pub enum Refusal {
         class: IndexClass,
         /// The index that is not granted.
         index: u32,
+    },
+    /// A number that no pipeline state can have as its `gpuResourceID`, or that the state cannot
+    /// ([`Device::grant_pipeline_state_ids`](crate::Device::grant_pipeline_state_ids),
+    /// [`ComputePipelineState::set_gpu_resource_id`](crate::ComputePipelineState::set_gpu_resource_id),
+    /// [`RenderPipelineState::set_gpu_resource_id`](crate::RenderPipelineState::set_gpu_resource_id)).
+    /// Metal has no counterpart: Metal chooses its resource IDs itself.
+    ///
+    /// Basis: ours (each number names one state for as long as anything holds it).
+    PipelineStateId {
+        /// The number.
+        id: u64,
+        /// Why not.
+        cause: PipelineStateIdCause,
     },
     /// A texture shaders reach made without an index, or one they do not reach made with one
     /// ([`Device::new_texture`](crate::Device::new_texture)). Shaders reach a texture made for
@@ -2315,6 +2328,12 @@ impl TextureBytesCause {
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum IndirectCommandsKind {
+    /// An execution of render commands of which a function may have chosen the pipeline states
+    /// (`render_command::set_render_pipeline_state`, or `render_command::copy_command` of commands of
+    /// several), in a pass that does not go on in another rendering, for the reason given
+    /// ([`KeptWhole::AttachmentRead`], [`KeptWhole::Planes`]): the commands are drawn once the CPU
+    /// read which state each has, in a rendering of their own.
+    ChosenStates(KeptWhole),
     /// Any indirect command buffer, on a device with neither form of executions: without
     /// `VK_EXT_device_generated_commands` and `VK_KHR_maintenance5` with their features, and
     /// without `multiDrawIndirect` or `drawIndirectCount`, by which the commands run as multi-draws
@@ -2363,10 +2382,9 @@ pub enum IndirectCommandsKind {
     /// An execution of render commands a function may have copied
     /// (`render_command::copy_command`), or their copy out
     /// ([`BlitCommandEncoder::copy_indirect_commands_to_buffer`](crate::BlitCommandEncoder::copy_indirect_commands_to_buffer)),
-    /// where the commands it may have copied, and the ones it copied over, have more than one
-    /// pipeline state between them (`inheritPipelineState` false), or one of them draws an indexed
-    /// strip: no record holds those, and which command the function copied only the GPU reads. The
-    /// commands it may copy are those of the buffers its encoder declares.
+    /// where one of the commands it may have copied draws an indexed strip: no record holds where its
+    /// indices lie, and which command the function copied only the GPU reads. The commands it may
+    /// copy are those of the buffers its encoder declares.
     ///
     /// An execution of dispatches a kernel may have copied
     /// (`compute_command::copy_command`), or their copy out
@@ -2423,7 +2441,8 @@ pub enum IndirectCommandsKind {
     /// (`set_object_threadgroup_memory_length`).
     EncodedSizes,
     /// A dispatch of a kernel that encodes or copies dispatches, or a dispatch or draw of a function
-    /// that encodes mesh draws, or draws of another primitive type than triangles, by an encoder that declares no
+    /// that encodes mesh draws, draws of another primitive type than triangles, or a render command's
+    /// pipeline state, by an encoder that declares no
     /// indirect command buffer of that kind with a write (`useResource:usage:`): which buffer it
     /// writes only the GPU reads, and an execution of it would leave out a size or a type the
     /// runtime was not told of. And one of a function that copies render commands
@@ -3787,6 +3806,22 @@ pub enum AddedFunctionsCause {
     CompiledStage,
 }
 
+/// No Metal counterpart: why a pipeline state does not get a number
+/// ([`Refusal::PipelineStateId`]).
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineStateIdCause {
+    /// 0, which no state has, or a number past `i32::MAX`.
+    OutOfRange,
+    /// A state has it, or it is granted already.
+    Taken,
+    /// The state has a number: one it was given, or one it took as its ID was asked for or as a
+    /// command was given it.
+    Numbered,
+    /// The state was made without `supportIndirectCommandBuffers`, so its ID is 0.
+    Unflagged,
+}
+
 /// No Metal counterpart: why a device takes no zeros of another's indirect command buffers again
 /// ([`Refusal::IndirectCommandZeros`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -4238,6 +4273,24 @@ impl fmt::Display for Refusal {
             Refusal::IndicesNotGranted { class, index } => {
                 write!(f, "{class:?} index {index} is not granted")
             }
+            Refusal::PipelineStateId { id, cause } => match cause {
+                PipelineStateIdCause::OutOfRange => write!(
+                    f,
+                    "{id} is no pipeline state's number, which are 1 to {}",
+                    i32::MAX
+                ),
+                PipelineStateIdCause::Taken => {
+                    write!(f, "a pipeline state has the number {id}, or it is granted")
+                }
+                PipelineStateIdCause::Numbered => write!(
+                    f,
+                    "the pipeline state has a number already, so it does not take {id}"
+                ),
+                PipelineStateIdCause::Unflagged => write!(
+                    f,
+                    "a pipeline state made without supportIndirectCommandBuffers does not take the number {id}"
+                ),
+            },
             Refusal::TextureIndex { index: Some(index) } => write!(
                 f,
                 "a texture no shader reaches takes no index, and {index} was given"

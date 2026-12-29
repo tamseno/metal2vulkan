@@ -19,6 +19,18 @@
 //!   memory and a tag beside it, named by the run, chosen whole, listed, written through and null.
 //! - `maths-by-the-compiler-s-names`: the roundings, `exp` and `log` called by the compiler's names
 //!   (`__builtin_floorf`), of `float` and `half`, alone and in the lanes of a vector.
+//! - `pointers-in-packed-structures`: arrays of packed structures whose elements hold a byte and
+//!   pointers into threadgroup memory, to the thread's own words and into a buffer, written, read
+//!   and moved whole at places the run knows; from the compiler with its optimizations and without.
+//! - `pointers-made-of-numbers`: lists that end at `(device Node *)~0ul`, places marked by it or by
+//!   the pointer 1, their bits, and such marks in thread memory and in a structure. Nothing is read
+//!   or written through one.
+//! - `objects-in-order`: threadgroup arrays and constant tables ordered by their addresses and
+//!   compared, by the compiler and by the run. Which comes first is not defined, and no word says
+//!   it.
+//! - `sums-closed-by-the-compiler`: loops that only add up, which the compiler replaces by a sum it
+//!   takes in 65 bits, of squares from either end and of every third number, of products with
+//!   factors the thread reads and with factors below zero, and as a place of a list.
 //!
 //! # Why this family is safe
 //!
@@ -52,6 +64,14 @@ pub fn all() -> Vec<Scene> {
         Scene::new("unions-of-pointers", unions).announcing(&[Degradation::ThreadPointerBits]),
         // Row: none, core Metal
         Scene::new("maths-by-the-compiler-s-names", compilers_names),
+        // Row: none, core Metal
+        Scene::new("pointers-in-packed-structures", packed),
+        // Row: none, core Metal
+        Scene::new("pointers-made-of-numbers", marks),
+        // Row: none, core Metal
+        Scene::new("objects-in-order", in_order),
+        // Row: none, core Metal
+        Scene::new("sums-closed-by-the-compiler", closed_sums),
     ]
 }
 
@@ -262,25 +282,37 @@ fn in_arrays(b: &mut Bench<'_>) {
         "oa_moved",
         "oa_rows",
     ];
-    own_objects(b, "shader_programs/object_arrays", &kernels);
+    own_objects(b, "shader_programs/object_arrays", &kernels, "");
 }
 
 fn at_chosen_places(b: &mut Bench<'_>) {
     let kernels = ["cp_put", "cp_elements", "cp_walk", "cp_maybe"];
-    own_objects(b, "shader_programs/chosen_places", &kernels);
+    own_objects(b, "shader_programs/chosen_places", &kernels, "");
 }
 
 fn null_alone(b: &mut Bench<'_>) {
     let kernels = ["na_alone", "na_both", "na_hidden", "na_members"];
-    own_objects(b, "shader_programs/null_alone_o0", &kernels);
+    own_objects(b, "shader_programs/null_alone_o0", &kernels, "");
 }
 
-/// A row for each of `kernels`, over 32 words given and 32 of threadgroup memory for each thread.
-fn own_objects(b: &mut Bench<'_>, fixture: &'static str, kernels: &[&'static str]) {
+fn packed(b: &mut Bench<'_>) {
+    let kernels = ["po_links", "po_shelf", "po_moved"];
+    own_objects(b, "shader_programs/packed_objects", &kernels, "");
+    own_objects(
+        b,
+        "shader_programs/packed_objects_o0",
+        &kernels,
+        "-without-optimization",
+    );
+}
+
+/// A row for each of `kernels`, its name and `form`, over 32 words given and 32 of threadgroup
+/// memory for each thread.
+fn own_objects(b: &mut Bench<'_>, fixture: &'static str, kernels: &[&'static str], form: &str) {
     /// The words of threadgroup memory each thread has.
     const OWN: u32 = 32;
     for &name in kernels {
-        b.row(name, |b| {
+        b.row(&format!("{name}{form}"), |b| {
             let given: Vec<u32> = (0..32u32)
                 .map(|i| (i + 1).wrapping_mul(0x9e37_79b1).rotate_left(i))
                 .collect();
@@ -377,4 +409,92 @@ fn compilers_names(b: &mut Bench<'_>) {
         b.shows("exp, log, of a half", held, Element::I32, 4);
         Ok(())
     });
+}
+
+fn marks(b: &mut Bench<'_>) {
+    /// The bytes of a kernel's nodes, four of 16 for each thread.
+    const NODES: usize = 16 * 4 * THREADS as usize;
+    let kernels = [
+        ("em_walked", 3),
+        ("em_pushed", 3),
+        ("em_kinds", 3),
+        ("em_bits", 3),
+        // The two without nodes.
+        ("em_listed", 2),
+        ("em_viewed", 2),
+    ];
+    for (name, buffers) in kernels {
+        b.row(name, |b| {
+            let mut given: Vec<u32> = (0..32u32)
+                .map(|i| (i + 1).wrapping_mul(0x9e37_79b1).rotate_left(i))
+                .collect();
+            // One thread's list stays empty.
+            given[6] &= !15;
+            let (out, given) = (b.zeroed(4 * THREADS as usize)?, b.words(&given)?);
+            let nodes = b.zeroed(NODES)?;
+            let kernel = b.kernel("shader_programs/end_marks", name)?;
+            let bound: Vec<Handle> = [out, given, nodes].into_iter().take(buffers).collect();
+            dispatched(b, kernel, &bound, Vec::new())?;
+            let words = b.read(out, 4 * THREADS as usize)?;
+            b.shows("words", words, Element::U32, THREADS);
+            Ok(())
+        });
+    }
+}
+
+fn in_order(b: &mut Bench<'_>) {
+    let kernels = [
+        "oo_groups",
+        "oo_tables",
+        "oo_places",
+        "oo_rows",
+        "oo_sorted",
+    ];
+    for name in kernels {
+        b.row(name, |b| {
+            let given: Vec<u32> = (0..THREADS)
+                .map(|i| (i + 1).wrapping_mul(0x9e37_79b1).rotate_left(i))
+                .collect();
+            let (out, given) = (b.zeroed(4 * THREADS as usize)?, b.words(&given)?);
+            let kernel = b.kernel("shader_programs/object_order", name)?;
+            dispatched(b, kernel, &[out, given], Vec::new())?;
+            let words = b.read(out, 4 * THREADS as usize)?;
+            b.shows("words", words, Element::U32, THREADS);
+            Ok(())
+        });
+    }
+}
+
+fn closed_sums(b: &mut Bench<'_>) {
+    let kernels = [
+        "cs_squares",
+        "cs_squares_above",
+        "cs_down",
+        "cs_thirds",
+        "cs_placed",
+        "cs_products",
+        "cs_signed",
+    ];
+    // Counts from none to the most a kernel takes; the bits above are no part of a count, and are
+    // read whole where a kernel takes a word as a factor.
+    const COUNTS: [u32; THREADS as usize] = [
+        0,
+        1,
+        0x0003_0002,
+        0x9e37_0007,
+        0x0001_0064,
+        0x7fff_1235,
+        0x0000_fffe,
+        0xffff_ffff,
+    ];
+    for name in kernels {
+        b.row(name, |b| {
+            let (read, out) = (b.words(&COUNTS)?, b.zeroed(4 * THREADS as usize)?);
+            let kernel = b.kernel("shader_programs/closed_sums", name)?;
+            dispatched(b, kernel, &[read, out], Vec::new())?;
+            let words = b.read(out, 4 * THREADS as usize)?;
+            b.shows("a word a thread", words, Element::U32, THREADS);
+            Ok(())
+        });
+    }
 }

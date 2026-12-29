@@ -34,8 +34,10 @@ mod buffer_blocks;
 mod buffer_makes;
 mod cache;
 mod capture_replay;
+mod changed_between;
 mod choice;
 mod chosen_handles;
+mod chosen_states;
 mod chroma_makes;
 mod chroma_pairs;
 mod chroma_time;
@@ -64,6 +66,8 @@ mod d3d11_reads;
 mod deep_threadgroups;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod depth_copies;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod depth_levels;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod depth_planes;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
@@ -168,6 +172,8 @@ mod large_overs;
 mod last_used;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod late_ends;
+#[cfg(any(m2v_gpu, m2v_cpu_icd))]
+mod later;
 mod later_attachment_reads;
 mod later_cells;
 mod layer_reads;
@@ -343,6 +349,7 @@ mod staging;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 pub(crate) mod stands;
 mod state_answers;
+mod state_ids;
 mod stencil_export;
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod stencil_over_freed;

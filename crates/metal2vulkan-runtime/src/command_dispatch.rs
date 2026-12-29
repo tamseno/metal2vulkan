@@ -233,7 +233,9 @@ impl HeldCounts {
         for first in commands.clone().step_by(each as usize) {
             let count = (commands.end - first).min(each);
             let bytes = RangeDispatches::COUNTS_AT + RangeDispatches::COUNTS_BYTES * count;
-            let mut block = vec![0; bytes as usize];
+            // The counts' bytes stay unwritten: the kernel writes each before anything reads it, and
+            // the ring may be memory the CPU writes slowly.
+            let mut block = [0; RangeDispatches::COUNTS_AT as usize];
             let from = from(first);
             let words = [
                 (RangeDispatches::RANGE_AT, range as u32),
@@ -254,7 +256,11 @@ impl HeldCounts {
             for (at, word) in words {
                 block[at as usize..][..4].copy_from_slice(&word.to_le_bytes());
             }
-            let placed = building.write_ring_placed(&block)?;
+            let reserved = building.reserve_ring(u64::from(bytes))?;
+            // SAFETY: the block's start lies in the reserved bytes, which no submitted work reads:
+            // the command buffer is still recording.
+            unsafe { reserved.write(0, &block) };
+            let placed = reserved.placed;
             dispatches.push((placed.address, count));
             blocks.push(placed);
         }
@@ -433,9 +439,9 @@ impl ComputeCommandEncoder {
         let inherits = buffer.inherits_buffers();
         // Those a kernel may have given them, one for every run.
         let encoded = (runs.iter()).find_map(|run| run.dispatches()?.encoded.as_deref());
-        let named = match encoded.is_some_and(Encoded::names_states) {
-            true => buffer.named_states().live(),
-            false => Vec::new(),
+        let (named, outlived) = match encoded.is_some_and(Encoded::names_states) {
+            true => buffer.named_states(),
+            false => (Vec::new(), false),
         };
         let mut of = Vec::with_capacity(runs.len());
         for run in runs {
@@ -459,7 +465,7 @@ impl ComputeCommandEncoder {
             let states = encoded.states_of(own, &dispatches.strides, &named)?;
             let mut passes = Vec::new();
             for state in &states {
-                let only = (states.len() > 1).then(|| state.command_word());
+                let only = (outlived || states.len() > 1).then(|| state.command_word());
                 let own = Dispatched {
                     state: Some(state.clone()),
                     ..own.clone()

@@ -4136,9 +4136,12 @@ const RDNA3: [&str; 2] = ["780M", "RX 7900 XTX"];
 /// The cases that an RX 550 answers otherwise than Metal and both cards of [`RDNA3`] answer as
 /// Metal: jobs 137842 (RX 7900 XTX) and 137867 (Radeon 780M), for the authored programs
 /// (`program-*`) 144445 and 144395, and for the cases of `RGB9E5Float` targets, which an RX 550 does
-/// not offer, 146728 and 146727, and for the buffer of mesh draw commands, for which it has no mesh
-/// shaders, 160142 and 159858.
-const RX_550_ALONE: [&str; 29] = [
+/// not offer, 146728 and 146727, for the buffer of mesh draw commands, for which it has no mesh
+/// shaders, 160142 and 159858, for the pyramid of depths beside a stencil, whose small levels the
+/// RX 550's driver reads from the wrong place, 192164 and 192538, and for the attachments drawn by
+/// lot, which sample such a level, 196680 and 196675.
+const RX_550_ALONE: [&str; 31] = [
+    "attachments-drawn-by-lot",
     "border-swizzles-a8unorm",
     "border-swizzles-bgra8unorm",
     "border-swizzles-r16float",
@@ -4147,6 +4150,7 @@ const RX_550_ALONE: [&str; 29] = [
     "border-swizzles-rg8unorm",
     "border-swizzles-rgba16float",
     "border-swizzles-rgba8unorm",
+    "depth-pyramid-levels-beside-a-stencil",
     "edge-functions-half",
     "failed-stencil-tests-beside-a-fetch-of-rgb9e5",
     "half-texel-nans-rgb9e5f",
@@ -4177,13 +4181,12 @@ const RX_550_ALONE: [&str; 29] = [
 /// ten-bit one, which the RTX 2080 (NVIDIA 620.85.02) does not: job 136608. It alone loses stencil
 /// beside a depth level that was written: jobs 130078, 130220 and 130439. A case of a stencil of its
 /// own in each level shows that fault again (191684) and the RTX 2080 answers it as Metal (191405),
-/// and so do two cases of the option pairs (148100 and 148099); the RTX 3090 stands beside it by the
-/// first three jobs and has not run these three. In six more cases it
+/// and so do two cases of the option pairs (148100 and 148099) and attachments drawn by lot (194781
+/// and 194026); the RTX 3090 stands beside it by the first three jobs and has not run these four. In six more cases it
 /// keeps the rounding of a conversion to `half` and back, sums a dot product as Metal does, and
 /// packs Metal's sRGB code, where the RTX 2080 does not: jobs 132191 and 131757. The Radeon 780M
 /// has unified memory as Metal's GPU has, and the RX 7900 XTX has not; and it takes a heap's depth
-/// texture at an offset of 64 KiB, where the RX 7900 XTX asks for 128: jobs 146727 and 146728. It
-/// loses depths of two pyramids that the RX 7900 XTX answers as Metal: jobs 192019 and 192164.
+/// texture at an offset of 64 KiB, where the RX 7900 XTX asks for 128: jobs 146727 and 146728.
 const AS_METAL: [(&str, &str); 23] = [
     ("texture-routes-slots", "RTX 5080"),
     ("program-kernel-pixel-types-narrow-wide", "RTX 5080"),
@@ -4198,6 +4201,8 @@ const AS_METAL: [(&str, &str); 23] = [
     (STENCIL_BESIDE_DEPTH, "RTX 2080"),
     (STENCIL_OF_EACH, "RTX 3090"),
     (STENCIL_OF_EACH, "RTX 2080"),
+    (STENCIL_BY_LOT, "RTX 3090"),
+    (STENCIL_BY_LOT, "RTX 2080"),
     ("option-pairs-transfer-into", "RTX 3090"),
     ("option-pairs-transfer-into", "RTX 2080"),
     ("option-pairs-transfer-out", "RTX 3090"),
@@ -4206,11 +4211,10 @@ const AS_METAL: [(&str, &str); 23] = [
     ("option-pairs-transfer-into", "780M"),
     ("option-pairs-transfer-out", "780M"),
     ("option-pairs-transfer-across", "780M"),
-    ("depth-pyramid-levels-from-a-uniform", "RX 7900 XTX"),
-    ("depth-pyramid-levels-beside-a-stencil", "RX 7900 XTX"),
 ];
 const STENCIL_BESIDE_DEPTH: &str = "depth-written-in-one-level-or-slice-then-tested";
 const STENCIL_OF_EACH: &str = "stencil-written-in-each-level-or-slice-then-tested";
+const STENCIL_BY_LOT: &str = "attachments-with-depths-apart";
 
 /// Each case of `rows` that names some cards of a family of [`ALIKE`] and not the others, with the
 /// cards it leaves out but for [`AS_METAL`]'s.

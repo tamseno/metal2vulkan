@@ -39,7 +39,7 @@
 
 use crate::alias::{Homed, Moved, Placement};
 use crate::arrays::{Owner, ResourceId, Sampled};
-use crate::blit::TexturePlace;
+use crate::blit::{copied, written, TexturePlace};
 use crate::buffer::{check_length, check_place, Buffer, BufferInner, BufferObject};
 use crate::coherence::Point;
 use crate::copy_out;
@@ -9057,6 +9057,7 @@ impl TextureInner {
             region,
             away: self.away_into(write, copy.unit.aspect),
             back: self.back(&copy.placed, layout),
+            levels: self.root().descriptor.mipmap_level_count,
         }
     }
 
@@ -9098,12 +9099,16 @@ impl TextureInner {
         let home = [self.back(&copy.placed, layout)];
         let image = self.imaged();
         let named = image.copy_layout(layout);
-        let host = [contents::to_host()];
-        let back = vk::DependencyInfo::default().image_memory_barriers(&home);
-        let back = match to_image {
-            true => back,
-            false => back.memory_barriers(&host),
-        };
+        let levels = self.root().descriptor.mipmap_level_count;
+        let mut next = None;
+        let (named_home, enough) = written(&home, |_| levels, &mut next);
+        let memory = [match to_image {
+            true => copied(),
+            false => contents::to_host(),
+        }];
+        let back = vk::DependencyInfo::default()
+            .memory_barriers(&memory[usize::from(to_image && enough)..])
+            .image_memory_barriers(named_home);
         // SAFETY: the caller's contract; the subresource is in `named` between the barriers.
         unsafe {
             device.cmd_pipeline_barrier2(
@@ -9727,6 +9732,15 @@ impl TextureInner {
 }
 
 impl Texture {
+    /// The same texture, held with `device`: a recording that outlives its command buffer's commit
+    /// holds it with one of the runtime's own ([`Device::aside`]).
+    pub(crate) fn held_with(&self, device: &Device) -> Texture {
+        Texture {
+            inner: Arc::clone(&self.inner),
+            device: device.clone(),
+        }
+    }
+
     /// Of a texture buffer ([`Buffer::new_texture`] of a [`TextureType::TextureBuffer`]): a
     /// handle of the buffer whose bytes its texels are, and its first texel's offset there. `None`
     /// for any other texture.
@@ -13447,6 +13461,12 @@ pub(crate) trait TextureObject {
     /// nor over a buffer in place, nor a surface's plane or another import's or export's.
     fn memory_alone(&self) -> bool {
         (self.object().image_of()).is_some_and(|image| image._under.is_none())
+    }
+
+    /// How many levels its image has, a view's parent's, where its memory is reached through that
+    /// image alone ([`memory_alone`](Self::memory_alone)).
+    fn levels_alone(&self) -> Option<u32> {
+        (self.memory_alone()).then(|| self.object().root().descriptor.mipmap_level_count)
     }
 
     /// The Shared memory of the buffer it lies over or names the bytes of, where it has one

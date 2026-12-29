@@ -76,7 +76,7 @@ use crate::last_used::LastUsed;
 use crate::made::Made;
 use crate::pass::Pass;
 use crate::pipeline::{
-    access, command_word, created_through_cache, extended_slot, kept_addresses, loaded, lower,
+    access, created_through_cache, extended_slot, kept_addresses, loaded, lower,
     made_through_cache, number_samplers, of_the_device, passes, reads_input_attachments,
     reads_second_planes, slot_usage, slot_value, texture_access, translating, writes_no_more,
     FieldValue, Numbered, WordsRun,
@@ -84,6 +84,7 @@ use crate::pipeline::{
 use crate::reaper::{Free, Job};
 use crate::ring::CHUNK;
 use crate::sampler::constexpr_notes;
+use crate::state_ids::{self, PipelineStateId, PipelineStateIdRefused, StateId};
 use crate::texture::TextureObject;
 use crate::times::host_time;
 use crate::unordered::Early;
@@ -157,9 +158,12 @@ pub(crate) struct RenderInner {
     pub(crate) tag: AtomicU64,
     /// The samplers the state numbers and the indices the consumer gave them.
     pub(crate) numbered: Numbered,
-    /// The word a command's record names it by; 0 for a state made without the descriptor's
-    /// `supportIndirectCommandBuffers`.
-    command_word: u32,
+    /// Its number among the states made with the descriptor's `supportIndirectCommandBuffers`;
+    /// `None` for any other.
+    command: Option<StateId>,
+    /// The program has its ID ([`RenderPipelineState::gpu_resource_id`]), or gave a command the
+    /// state.
+    named: OnceLock<()>,
     /// The descriptor the state was made of (`newRenderPipelineStateWithDescriptor:error:`'s),
     /// whose functions keep their library: the content of a pass that lacks colours past its last
     /// colour attachment, or that fetches a 2D array attachment, is made of a render pipeline
@@ -2752,7 +2756,8 @@ fn state_of(
     Ok(RenderPipelineState {
         inner: Arc::new(RenderInner {
             kept_by: crate::kept::KeptBy::default(),
-            command_word: command_word(compiled.indirect),
+            command: compiled.indirect.then(StateId::default),
+            named: OnceLock::new(),
             compiled,
             tag: AtomicU64::new(0),
             numbered,
@@ -6314,12 +6319,46 @@ impl RenderPipelineState {
     }
 
     /// `gpuResourceID`: what a program writes into an argument buffer's `render_pipeline_state`
-    /// member. A number that no other state made for indirect command buffers has in the process, a
-    /// [`ComputePipelineState`](crate::ComputePipelineState) among them; 0 for a state made without
-    /// `supportIndirectCommandBuffers`, which no command takes. A state made again in a later process
-    /// has another ID.
+    /// member for a function to give commands of an indirect command buffer
+    /// (`render_command::set_render_pipeline_state`). A number that no other state made for indirect
+    /// command buffers has in the process, a [`ComputePipelineState`](crate::ComputePipelineState)
+    /// among them; 0 for a state made without `supportIndirectCommandBuffers`, which no command
+    /// takes. As with Metal, the program keeps the state until the command buffers that run the
+    /// command have completed. A state made again in a later process has another ID, unless the
+    /// consumer gives it the one it had ([`set_gpu_resource_id`](Self::set_gpu_resource_id)).
     pub fn gpu_resource_id(&self) -> u64 {
-        u64::from(self.inner.command_word)
+        self.named();
+        u64::from(self.command_word())
+    }
+
+    /// No Metal counterpart: gives the state `id` as its
+    /// [`gpu_resource_id`](Self::gpu_resource_id), as
+    /// [`ComputePipelineState::set_gpu_resource_id`](crate::ComputePipelineState::set_gpu_resource_id)
+    /// gives a compute state one.
+    ///
+    /// Err: [`Refusal::PipelineStateId`] of
+    /// [`PipelineStateIdCause::Unflagged`](crate::PipelineStateIdCause::Unflagged) for a state made
+    /// without `supportIndirectCommandBuffers`, whose ID is 0, and of
+    /// [`PipelineStateIdCause::Numbered`](crate::PipelineStateIdCause::Numbered) for one that was
+    /// given one or whose ID was asked for. The state is as it was, and the answer holds `id`, still
+    /// granted.
+    pub fn set_gpu_resource_id(&self, id: PipelineStateId) -> Result<(), PipelineStateIdRefused> {
+        state_ids::give(self.inner.command.as_ref(), id)?;
+        self.named();
+        Ok(())
+    }
+
+    /// A command may name the state from here on.
+    pub(crate) fn named(&self) {
+        let inner = &self.inner;
+        if let (Some(_), Some(indirect)) = (&inner.command, &inner.core().indirect) {
+            inner.named.get_or_init(|| indirect.named_draws.add(inner));
+        }
+    }
+
+    /// The word a command's record names it by (`IndirectDrawLayout::state`).
+    pub(crate) fn command_word(&self) -> u32 {
+        self.inner.command.as_ref().map_or(0, StateId::word)
     }
 
     /// No Metal counterpart: bitmasks `(vertex, fragment)` of buffer slots (`0..31`) that draws

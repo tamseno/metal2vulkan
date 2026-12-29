@@ -40,6 +40,7 @@ pub mod alpha_to_one_formats;
 pub mod api_probes;
 pub mod argument_encoder_crossings;
 pub mod argument_encoders;
+pub mod argument_graphs;
 pub mod argument_slices;
 pub mod argument_turns;
 pub mod asked_again;
@@ -47,6 +48,7 @@ pub mod asked_more;
 pub mod asked_once;
 pub mod astc_textures;
 pub mod attached_depth_reads;
+pub mod attachments_by_lot;
 pub mod attribute_choices;
 pub mod attribute_classes;
 pub mod attribute_formats;
@@ -88,6 +90,7 @@ pub mod command_edits_by_lot;
 pub mod command_frames;
 pub mod command_pipelines;
 pub mod command_queues;
+pub mod command_state_orders;
 pub mod commands_behind_draws;
 pub mod compositor_frames;
 pub mod compositor_layers;
@@ -117,6 +120,7 @@ pub mod depth_clear_codes;
 pub mod depth_colour_reads;
 pub mod depth_hand_overs;
 pub mod depth_layers;
+pub mod depth_level_writes;
 pub mod depth_past_range;
 pub mod depth_past_unit;
 pub mod depth_pyramids;
@@ -183,6 +187,8 @@ pub mod function_constant_setters;
 pub mod function_constants_half3;
 pub mod function_facts;
 pub mod functions_by_lot;
+pub mod functions_linked_by_lot;
+pub mod functions_specialized_by_lot;
 pub mod gpu_frames;
 pub mod half_derivatives;
 pub mod half_output_blends;
@@ -298,6 +304,7 @@ pub mod pass_unattached_between;
 pub mod pass_unattached_colors;
 pub mod passes_by_lot;
 pub mod patch_frames;
+pub mod payloads_by_lot;
 pub mod pipeline_descriptors;
 pub mod pipeline_facts;
 pub mod pipeline_functions;
@@ -313,6 +320,7 @@ pub mod place_actions;
 pub mod plane_textures;
 pub mod primitive_places;
 pub mod primitive_type_crossings;
+pub mod primitives_by_lot;
 pub mod private_render_state;
 pub mod program_probes;
 pub mod program_scope_answers;
@@ -449,6 +457,7 @@ pub mod texture_uses;
 pub mod texture_view_casts;
 pub mod texture_views;
 pub mod textures;
+pub mod textures_by_lot;
 pub mod textures_not_made;
 pub mod textures_written_by_lot;
 pub mod threadgroup_start;
@@ -492,6 +501,7 @@ pub mod visible_tables;
 pub mod volume_frames;
 pub mod whole_copy_aliases;
 pub mod whole_copy_pairs;
+pub mod whole_programs;
 pub mod wide_int_attributes;
 pub mod wide_points;
 pub mod words_and_slots;
@@ -571,6 +581,8 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(binary_archives::all()),
         boxed(bindings_by_lot::all()),
         boxed(command_edits_by_lot::all()),
+        boxed(payloads_by_lot::all()),
+        boxed(command_state_orders::all()),
         boxed(meshes_by_lot::all()),
         boxed(dynamic_libraries::all()),
         boxed(compute_pipeline_descriptors::all()),
@@ -859,6 +871,10 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(shader_handles::all()),
         boxed(shader_words::all()),
         boxed(short_arms::all()),
+        boxed(textures_by_lot::all()),
+        boxed(functions_specialized_by_lot::all()),
+        boxed(functions_linked_by_lot::all()),
+        boxed(argument_graphs::all()),
         boxed(textures_written_by_lot::all()),
         boxed(threads_by_lot::all()),
         boxed(functions_by_lot::all()),
@@ -968,6 +984,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(made_patches::all()),
         boxed(stored_fragments::all()),
         boxed(depth_layers::all()),
+        boxed([depth_level_writes::DepthLevelWrites]),
         boxed(buffer_texture_turns::all()),
         boxed(large_overs::all()),
         boxed(asked_more::all()),
@@ -978,11 +995,14 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(sampler_turns::all()),
         boxed(copies_between_draws::all()),
         seldom_forms::all(),
+        boxed(whole_programs::all()),
         quiet_words::all(),
         drawn_by_lot::all(),
         boxed(encoders_by_lot::all()),
         copies_by_lot::all(),
         views_by_lot::all(),
+        boxed(attachments_by_lot::all()),
+        boxed(primitives_by_lot::all()),
         boxed(passes_by_lot::all()),
         boxed(viewport_ends::all()),
         boxed(left_out_samples::all()),

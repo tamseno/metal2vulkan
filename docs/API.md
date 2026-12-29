@@ -457,9 +457,9 @@ the runtime's, the command line's, the compile worker's and every validation too
   control-point indices' address past that place), its `reset` and its `copy_command` (another
   command's record, where both buffers' commands hold the same slots) write them, each only where
   the command's index is below the buffer's capacity (a copy's source too); a function that copies
-  states `RuntimeFact::CommandCopies`, as a record holds no pipeline state, and one that draws states
-  each type it names, or that it finds one as it runs (`RuntimeFact::EncodedDraw`), as a pipeline draws
-  one topology. A kernel's
+  states `RuntimeFact::CommandCopies`, as a record names its pipeline state by a number alone, and one
+  that draws states each type it names, or that it finds one as it runs (`RuntimeFact::EncodedDraw`),
+  as a pipeline draws one topology. A kernel's
   `compute_command`, its `set_kernel_buffer`, `set_threadgroup_memory_length`,
   `concurrent_dispatch_threadgroups`, `concurrent_dispatch_threads`, `set_stage_in_region`,
   `set_barrier`, `clear_barrier`, `set_compute_pipeline_state`, `copy_command` and `reset` write the
@@ -471,9 +471,10 @@ the runtime's, the command line's, the compile worker's and every validation too
   consumer gives each state, never 0, of which it finds the pipeline. A kernel that writes one
   states `RuntimeFact::EncodedDispatchState`. A kernel that copies dispatches states
   `RuntimeFact::DispatchCopies`: the consumer gives the copy what it keeps of the source beside its
-  record. Any other
-  indirect-command operation, a render command's pipeline state and a vertex or fragment
-  function's compute command among them, is
+  record. A function's `set_render_pipeline_state` writes the same of a `render_pipeline_state` member,
+  at `IndirectDrawLayout::state`, or `IndirectMeshLayout::state` for a mesh draw, past the last
+  command, and states `RuntimeFact::EncodedDrawState`. Any other
+  indirect-command operation, a vertex or fragment function's compute command among them, is
   `Unsupported{GpuEncodedIndirectCommands}`. A render pipeline state made with
   `support_indirect_command_buffers` compiles its vertex function under
   `LoweringInputs::indirect_range`: it reads the execution's range at `PushField::IndirectRange`
@@ -701,10 +702,13 @@ for info in sampling.functions() {
   `Unsupported(Feature::Reflection)`.
 - A buffer whose type AIR does not name, as Apple's OpenGL front end leaves them, answers
   everything else that is stated of it: place, access, use, size, alignment and, where it has them,
-  a structure's members. Its data type is then `DataType::None`, as it is for `void`. Metal gives no
-  answer for such a function. A buffer that states no size either, and a texture or an attribute
-  whose type is not named, are `Unsupported(Feature::Reflection)`; the function translates, and a
-  pipeline is made of it, all the same.
+  a structure's members. Its data type is then `DataType::None`, as it is for `void`. A size or an
+  alignment it does not state is 0, as `void`'s are (4 is the least alignment of a `constant`
+  buffer): nothing says how long the buffer has to be, so 0 is no length to bind it by. Metal gives
+  no answer for such a function. A buffer that names its type or describes a structure and states no
+  size, threadgroup memory that states none, and a texture or an attribute whose type is not named,
+  are `Unsupported(Feature::Reflection)`; the function translates, and a pipeline is made of it, all
+  the same.
 - A pipeline descriptor's `reflection(&budget)` answers what the `reflection:` out-parameter of
   Metal's creation call does.
 - A struct that points to its own type, or to one that leads back to it (a list, a tree), answers
@@ -3530,8 +3534,9 @@ Probed, the RTX 5080 Laptop GPU hung at 48 KiB and the RTX 3090 at
   keeps the sample where its sample mask output has the sample's bit (an M3 Max under macOS 27.0.1).
 - `metal2vulkan-degrade-half-output-fast-math-blend` (precision).
   `PrecisionNote::HalfOutputFastMathBlend`: A fragment function of a module compiled with fast math
-  (`air.compile.fast_math_enable`) returns a `half` color output to an attachment the pipeline has
-  that stores some channel (its write mask names one of its format's channels;
+  (`air.compile.fast_math_enable`, also where the module states `air.compile.fast_math_disable`
+  beside it, which Metal takes as fast math) returns a `half` color output to an attachment the
+  pipeline has that stores some channel (its write mask names one of its format's channels;
   `StageIo::half_fast_colors`, which the pipeline's stage reads), where
   `PrecisionNote::HalfOutputPrecision`'s conditions hold. Every device receives the output widened
   to `float`. Metal's compiler folds the attachment's blend and conversion into the function and,
@@ -4192,6 +4197,12 @@ named states the rule in full.
   words from before both in each of 30 runs, and a device that finishes the first draw first reads
   the first one's. The conformance case `mesh-commands-unordered-draws` compares every word but the
   target's under this entry; those with a barrier compare all of them.
+- **A function that gives a command a pipeline state its pass does not take ends the execution, and
+  nothing else.** Metal leaves a draw whose state has other attachment formats or another sample
+  count than the pass undefined, and draws the execution's other commands. Here none of that
+  execution draws, the rest of the pass and of the command buffer does, and
+  `CommandBuffer::take_refused_executions` answers why. A word that names no live state draws
+  nothing, where Metal reads a state that is gone.
 - **A `Boolean` visibility result is any nonzero word.** Metal documents a
   nonzero result where a sample passed the depth and stencil tests and 0 where none did
   (`MTLVisibilityResultModeBoolean`); an Apple M3 Max writes 1. Here a `Boolean` mode writes what
