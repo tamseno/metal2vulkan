@@ -194,9 +194,25 @@ fn wide_rebar_supported(core: &Core) -> bool {
     if !rebar_buffers_enabled() || core.unified_memory() {
         return false;
     }
-    let ring_index = core.memory_types.ring as usize;
-    let types = core.capabilities.memory.memory_types_as_slice();
-    let heaps = core.capabilities.memory.memory_heaps_as_slice();
+    rebar_heap(
+        &core.capabilities.memory,
+        core.memory_types.ring as usize,
+        core.capture_replay.is_ok(),
+    )
+}
+
+/// Dedicated slabs use the ring type. A capture cannot say which pool to recreate,
+/// so keep device copies in the ordinary pool when address replay is enabled.
+fn rebar_heap(
+    memory: &vk::PhysicalDeviceMemoryProperties,
+    ring_index: usize,
+    capture_replay: bool,
+) -> bool {
+    if capture_replay {
+        return false;
+    }
+    let types = memory.memory_types_as_slice();
+    let heaps = memory.memory_heaps_as_slice();
     let Some(ring_type) = types.get(ring_index) else {
         return false;
     };
@@ -4854,6 +4870,25 @@ impl RebarIdle {
 
 #[cfg(test)]
 #[test]
+fn a_wide_heap_is_not_enough_when_device_addresses_must_replay() {
+    let mut memory = vk::PhysicalDeviceMemoryProperties {
+        memory_type_count: 1,
+        memory_heap_count: 1,
+        ..Default::default()
+    };
+    memory.memory_types[0].property_flags = vk::MemoryPropertyFlags::DEVICE_LOCAL
+        | vk::MemoryPropertyFlags::HOST_VISIBLE
+        | vk::MemoryPropertyFlags::HOST_COHERENT;
+    memory.memory_heaps[0].flags = vk::MemoryHeapFlags::DEVICE_LOCAL;
+    memory.memory_heaps[0].size = MIN_REBAR_HEAP_BYTES;
+    assert!(rebar_heap(&memory, 0, false));
+    assert!(!rebar_heap(&memory, 0, true));
+    memory.memory_heaps[0].size -= 1;
+    assert!(!rebar_heap(&memory, 0, false));
+}
+
+#[cfg(test)]
+#[test]
 fn rebar_pressure_counts_whole_slabs_and_expires_on_reuse() {
     let mut idle = RebarIdle::default();
     let active = Pass::At(Stamp::default());
@@ -5750,12 +5785,8 @@ fn make_rebar_allocation(
     id: AllocationId,
 ) -> Result<Option<Allocation>, Error> {
     let device = &core.device;
-    let (create, alloc_flags) = match core.capture_replay.is_ok() {
-        true => (crate::replay::POOL_BUFFER, crate::replay::POOL_MEMORY),
-        false => Default::default(),
-    };
+    debug_assert!(core.capture_replay.is_err());
     let info = vk::BufferCreateInfo::default()
-        .flags(create)
         .size(len)
         .usage(floor::BUFFER_USAGE)
         .sharing_mode(vk::SharingMode::EXCLUSIVE);
@@ -5770,8 +5801,8 @@ fn make_rebar_allocation(
         unsafe { device.destroy_buffer(buffer, None) };
         return Ok(None);
     }
-    let mut flags = vk::MemoryAllocateFlagsInfo::default()
-        .flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS | alloc_flags);
+    let mut flags =
+        vk::MemoryAllocateFlagsInfo::default().flags(vk::MemoryAllocateFlags::DEVICE_ADDRESS);
     let mut priority = vk::MemoryPriorityAllocateInfoEXT::default().priority(0.8);
     let mut allocate_info = vk::MemoryAllocateInfo::default()
         .allocation_size(requirements.size.max(len))

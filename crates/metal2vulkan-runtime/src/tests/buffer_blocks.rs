@@ -332,8 +332,15 @@ mod on_device {
                     skipped(name, "no capture and replay");
                     continue;
                 }
-                let blocks = [true, false]
-                    .map(|buffers| take(name, &device, buffers, MemoryClass::Private, LEN));
+                // Request a mapped copy first, as a Managed buffer's consumer may do.
+                // Whichever block it gets must survive the same capture and replay.
+                let mapped = device
+                    .take_rebar_block(LEN)
+                    .expect("a mapped block request");
+                let blocks = [
+                    mapped.unwrap_or_else(|| take(name, &device, true, MemoryClass::Private, LEN)),
+                    take(name, &device, false, MemoryClass::Private, LEN),
+                ];
                 let kept = (blocks.each_ref()).map(|block| {
                     numbers_of(
                         &block

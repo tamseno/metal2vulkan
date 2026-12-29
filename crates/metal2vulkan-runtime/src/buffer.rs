@@ -460,7 +460,9 @@ impl Device {
 
     /// Takes a buffer-only block from the dedicated ReBAR (`DEVICE_LOCAL | HOST_VISIBLE |
     /// HOST_COHERENT`) slab pool for a Managed buffer's device copy, never touching
-    /// `MemoryClass::Private` image slabs. Returns `Ok(None)` when ReBAR is unavailable or full.
+    /// `MemoryClass::Private` image slabs. Returns `Ok(None)` when ReBAR is unavailable or full,
+    /// or when address capture and replay is enabled. Use [`Device::take_buffer_block`] then
+    /// so a saved copy can be recreated at its address.
     #[doc(hidden)]
     pub fn take_rebar_block(&self, len: u64) -> Result<Option<crate::Block>, Error> {
         let core = self.core();
