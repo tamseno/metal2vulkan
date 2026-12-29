@@ -602,7 +602,7 @@ fn kept_past_an_early_end(
 fn a_rebar_burst_reuses_before_trimming_and_yields_to_short_and_quiet() {
     each_device(|name, _, device| {
         if !device.supports_rebar_buffers() {
-            println!("{name}: no separate ReBAR pool");
+            crate::tests::skips::skipped(name, "no separate ReBAR pool");
             return;
         }
         let core = device.core();
@@ -676,7 +676,7 @@ fn a_short_pass_keeps_a_rebar_copy_until_its_address_read_retires() {
     let library = fixture("ab_pointers");
     each_device(|name, _, device| {
         if !device.supports_rebar_buffers() {
-            println!("{name}: no separate ReBAR pool");
+            crate::tests::skips::skipped(name, "no separate ReBAR pool");
             return;
         }
         let read = state(name, &device, &library, "ab_address");

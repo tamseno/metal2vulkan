@@ -4287,7 +4287,7 @@ pub(crate) mod on_device {
     fn every_device_runs_rebar_managed_buffer_fast_and_busy_paths() {
         each_device(|name, _, device| {
             if !device.supports_rebar_buffers() {
-                println!("{name}: ReBAR buffer pool unsupported; skipping");
+                crate::tests::skips::skipped(name, "no separate ReBAR pool");
                 return;
             }
             const SIZE: u64 = 4096;

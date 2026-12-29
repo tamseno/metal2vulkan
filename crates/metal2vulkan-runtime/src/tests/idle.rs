@@ -679,6 +679,7 @@ mod on_device {
         each_device(|name, _, device| {
             let core = device.core();
             if core.buffer_memory.is_none() {
+                crate::tests::skips::skipped(name, "no separate store for buffers");
                 return;
             }
             let Stocked {

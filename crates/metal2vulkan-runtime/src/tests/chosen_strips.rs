@@ -109,6 +109,7 @@ mod on_device {
                 None if matches!(source, Source::Managed) => {
                     let len = indices.len() as u64;
                     let Some(copy) = ok(name, device.take_rebar_block(len)) else {
+                        crate::tests::skips::skipped(name, "no mapped device copy available");
                         return;
                     };
                     let cpu = ok(name, device.take_block(crate::MemoryClass::Shared, len));
