@@ -2123,7 +2123,7 @@ define <4 x float> @fs_packed_fetch(<4 x float> %pos, <2 x float> %uv, float %s1
     /// - Opens Device 1 with a temp `pipeline_cache_dir`, runs an observing compute kernel
     ///   (`Form::Sized`, no `requiredThreadsPerThreadgroup` so `main` is `None`) at `[16, 16, 1]`
     ///   -> records `FirstUse::Variant` (`first_use_variant_waits >= 1`), drops Device 1 so
-    ///   `observed-variants-v1.bin` persists to disk.
+    ///   `observed-variants-v2.bin` persists to disk.
     /// - Opens Device 2 on the same `pipeline_cache_dir`, creates the same `ComputePipelineState`,
     ///   calls `finish_pipeline()` -> asserts `made_ahead_variants >= 1`, then dispatches at
     ///   `[16, 16, 1]` -> asserts `first_use_variant_waits == 0` AND identical GPU output!

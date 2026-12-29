@@ -653,8 +653,7 @@ pub(crate) enum Form {
 /// One translated module of a state, its interface, and the `VkPipeline`s made of it so far.
 pub(crate) struct Kernel {
     code: Code,
-    /// Stable 64-bit hash of the kernel's SPIR-V module (`0` for heavy stage-bound kernels), used
-    /// to key advisory observed dispatch variants across contexts and restarts.
+    /// The advisory key of this module and its dispatch constraints. Zero for heavy kernels.
     module_key: u64,
     /// The module's entry point.
     entry: &'static CStr,
@@ -3399,7 +3398,7 @@ impl ComputePipelineState {
     ) -> Result<ComputePipelineState, Error> {
         let core = Arc::clone(device.core());
         let whole = Kernel {
-            module_key: Key::of(words).raw(),
+            module_key: observed_key(words, None, None),
             code: Code::Module(words.into()),
             entry: c"main",
             interface,
@@ -3590,6 +3589,30 @@ fn module_from_u8(tag: u8) -> Option<Module> {
 // specialization in the advisory key too. The low tags are unchanged,
 // and an older reader skips the unknown high tags.
 const OBSERVED_COUNTED: u8 = 0x80;
+
+/// Equal SPIR-V can serve pipelines with different declared bounds or required shapes.
+/// Keep each one's observations separate so finishing a bounded state never compiles
+/// speculative variants seen only on a different state. This key is only for hints.
+fn observed_key(words: &[u32], bound: Option<u32>, required: Option<[u32; 3]>) -> u64 {
+    let key = Key::of(words).and(bound.map_or(0, |n| 1 + u64::from(n)));
+    match required {
+        Some(size) => key.with(Key::of(&size)).raw(),
+        None => key.raw(),
+    }
+}
+
+#[test]
+fn dispatch_hints_distinguish_the_same_module_at_different_bounds_and_shapes() {
+    let module = [7, 11, 3];
+    let mut keys = std::collections::BTreeSet::new();
+    for bound in [None, Some(64), Some(128)] {
+        for required in [None, Some([32, 2, 1]), Some([64, 1, 1])] {
+            let key = observed_key(&module, bound, required);
+            assert!(keys.insert(key));
+            assert_eq!(key, observed_key(&module, bound, required));
+        }
+    }
+}
 
 /// Converts a [`DispatchVariant`] into an advisory [`ObservedShape`], or `None` if it takes more
 /// than [`MAX_OBSERVED_LENGTHS`] dynamic threadgroup-memory arguments.
@@ -3946,7 +3969,11 @@ impl Kernel {
         let (code, module_key) = match heavy {
             Some(heavy) => (Code::Heavy(heavy), 0),
             None => {
-                let key = Key::of(&stage.spirv).raw();
+                let key = observed_key(
+                    &stage.spirv,
+                    descriptor.max_total_threads_per_threadgroup,
+                    required,
+                );
                 (Code::Module(stage.spirv), key)
             }
         };

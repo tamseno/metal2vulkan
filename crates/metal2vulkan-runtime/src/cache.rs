@@ -183,8 +183,8 @@ const RECENT: &str = "recent";
 /// Advisory sidecar storing recently observed non-`main` compute [`ObservedShape`]s per kernel
 /// hash so background `ComputePipelineState::finish_pipeline()` can pre-warm them before the
 /// encoding thread hits a `FirstUse::Variant` stall.
-const OBSERVED_VARIANTS: &str = "observed-variants-v1.bin";
-const OBSERVED_MAGIC: &[u8; 8] = b"m2vobs01";
+const OBSERVED_VARIANTS: &str = "observed-variants-v2.bin";
+const OBSERVED_MAGIC: &[u8; 8] = b"m2vobs02";
 /// Maximum threadgroup-memory argument count stored inline in an [`ObservedShape`].
 pub(crate) const MAX_OBSERVED_LENGTHS: usize = 8;
 /// Maximum distinct observed non-`main` dispatch shapes remembered per compute kernel hash.
