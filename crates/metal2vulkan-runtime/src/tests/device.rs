@@ -651,6 +651,26 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         }
         let unified = layouts.unified_image_layouts == vk::TRUE;
 
+        // Ask the driver for the optional feature bits independently of device creation.
+        let blend_name = ash::ext::extended_dynamic_state3::NAME;
+        let priority_name = vk::EXT_MEMORY_PRIORITY_NAME;
+        let mut eds3 = vk::PhysicalDeviceExtendedDynamicState3FeaturesEXT::default();
+        let mut memory = vk::PhysicalDeviceMemoryPriorityFeaturesEXT::default();
+        let mut features = vk::PhysicalDeviceFeatures2::default();
+        if lists(blend_name) {
+            features = features.push_next(&mut eds3);
+        }
+        if lists(priority_name) {
+            features = features.push_next(&mut memory);
+        }
+        // SAFETY: each structure belongs to an advertised extension and outlives the call.
+        unsafe { vk_instance.get_physical_device_features2(physical.raw(), &mut features) };
+        let blend = eds3.extended_dynamic_state3_color_blend_enable == vk::TRUE
+            && eds3.extended_dynamic_state3_color_blend_equation == vk::TRUE
+            && eds3.extended_dynamic_state3_color_write_mask == vk::TRUE
+            && !metal2vulkan::env_vars::disable_eds3();
+        let priority = memory.memory_priority == vk::TRUE;
+
         let mut asked = vec![
             DeviceExtension::new(missing),
             DeviceExtension::new(floor::DEVICE_EXTENSIONS[0]),
@@ -671,8 +691,8 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
             ],
             ..DeviceOptions::default()
         };
-        let device =
-            Device::new(physical, options).unwrap_or_else(|error| panic!("{name}: {error}"));
+        let device = Device::new(physical, options.clone())
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
         let mut expected: Vec<&CStr> = floor::DEVICE_EXTENSIONS.to_vec();
         expected.extend(
             floor::OPTIONAL_EXTENSIONS
@@ -715,6 +735,9 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         if device.core().capabilities.depth_clip_control {
             expected.extend(floor::DEPTH_CLIP_CONTROL_EXTENSIONS);
         }
+        if device.core().capabilities.tile_image_color_read {
+            expected.extend(floor::TILE_IMAGE_EXTENSIONS);
+        }
         // Unified image layouts', where the device reports its feature.
         if unified {
             expected.extend(floor::UNIFIED_LAYOUT_EXTENSIONS);
@@ -722,6 +745,12 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         // The pipeline libraries' pair, where device creation took it.
         if device.core().capabilities.pipeline_libraries {
             expected.extend(floor::PIPELINE_LIBRARY_EXTENSIONS);
+        }
+        if blend {
+            expected.push(blend_name);
+        }
+        if priority {
+            expected.push(priority_name);
         }
         // The last provoking vertex's, where device creation took it.
         if device.core().capabilities.provoking_vertex_last {
@@ -761,6 +790,45 @@ fn every_device_of_the_cfgs_kind_enables_the_consumers_extensions_it_offers() {
         };
         assert_eq!(device.features(), granted, "{name}: the device's features");
         println!("features: {name}: {:?}", device.features());
+        let check = |device: &Device, blend, priority| {
+            let core = device.core();
+            crate::tests::floor::check_blend_and_priority(&core.capabilities, blend, priority);
+            assert_eq!(core.eds3.is_some(), blend, "{name}: EDS3 entry points");
+        };
+        check(&device, blend, priority);
+        drop(device);
+
+        // Hide one group at a time. All the other extensions, their order, and the
+        // consumer's feature request must survive.
+        for without in [
+            floor::DYNAMIC_COLOR_BLEND_EXTENSIONS,
+            floor::MEMORY_PRIORITY_EXTENSIONS,
+        ] {
+            if !expected.iter().any(|ext| without.contains(ext)) {
+                continue;
+            }
+            let device = Device::new(
+                physical,
+                DeviceOptions {
+                    without,
+                    ..options.clone()
+                },
+            )
+            .unwrap_or_else(|error| panic!("{name}: without {without:?}: {error}"));
+            let want: Vec<_> = expected
+                .iter()
+                .copied()
+                .filter(|ext| !without.contains(ext))
+                .collect();
+            let enabled: Vec<&CStr> = device.extensions().iter().map(|n| n.as_c_str()).collect();
+            assert_eq!(enabled, want, "{name}: without {without:?}");
+            assert_eq!(device.features(), granted, "{name}: consumer features");
+            check(
+                &device,
+                blend && !without.contains(&blend_name),
+                priority && !without.contains(&priority_name),
+            );
+        }
     }
 }
 

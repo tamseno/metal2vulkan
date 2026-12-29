@@ -1686,10 +1686,16 @@ fn a_group_is_enabled_whole_or_not_at_all() {
         };
         let name = group.1[0].member;
         assert_eq!(answer(&bare(), group), nothing(), "{name}: not offered");
-        let all = (
-            group.0.to_vec(),
-            group.1.iter().map(|feature| feature.member).collect(),
-        );
+        let all = if group.0 == DYNAMIC_COLOR_BLEND_EXTENSIONS
+            && metal2vulkan::env_vars::disable_eds3()
+        {
+            nothing()
+        } else {
+            (
+                group.0.to_vec(),
+                group.1.iter().map(|feature| feature.member).collect(),
+            )
+        };
         assert_eq!(answer(&whole(), group), all, "{name}: offered");
         for lacking in group.0 {
             let mut device = whole();
@@ -1702,6 +1708,75 @@ fn a_group_is_enabled_whole_or_not_at_all() {
             let answered = answer(&device, group);
             assert_eq!(answered, nothing(), "without {}", lacking.member);
         }
+    }
+}
+
+/// Check the chosen extension, capability and every feature bit handed to device creation.
+pub(super) fn check_blend_and_priority(
+    caps: &crate::floor::Capabilities,
+    blend: bool,
+    priority: bool,
+) {
+    let eds3 = &caps.features.extended_dynamic_state3;
+    let selected = |name| caps.extensions.contains(&name);
+    assert_eq!(selected(ash::ext::extended_dynamic_state3::NAME), blend);
+    assert_eq!(caps.dynamic_color_blend, blend);
+    assert_eq!(
+        [
+            eds3.extended_dynamic_state3_color_blend_enable,
+            eds3.extended_dynamic_state3_color_blend_equation,
+            eds3.extended_dynamic_state3_color_write_mask,
+        ],
+        [u32::from(blend); 3]
+    );
+    assert_eq!(eds3.extended_dynamic_state3_polygon_mode, vk::FALSE);
+    assert_eq!(selected(vk::EXT_MEMORY_PRIORITY_NAME), priority);
+    assert_eq!(caps.memory_priority, priority);
+    assert_eq!(
+        caps.features.memory_priority.memory_priority,
+        u32::from(priority)
+    );
+}
+
+/// Both extensions, three blend bits and the priority bit vary independently. In particular
+/// no subset of the three blend features enables any one of them.
+#[test]
+fn dynamic_blend_and_memory_priority_follow_independent_reports() {
+    use crate::floor::shader_enables;
+
+    let baseline = shader_enables(&decide(&at_the_floor()).expect("the floor"));
+    for report in 0..64_u32 {
+        let mut device = at_the_floor();
+        let blend_name = ash::ext::extended_dynamic_state3::NAME;
+        let priority_name = vk::EXT_MEMORY_PRIORITY_NAME;
+        let bit = |mask: u32| u32::from(report & mask != 0);
+        // Deliberately list these in the opposite order from device creation.
+        if report & 16 != 0 {
+            device.extensions.push(priority_name.to_owned());
+        }
+        if report & 1 != 0 {
+            device.extensions.push(blend_name.to_owned());
+        }
+        let eds3 = &mut device.features.extended_dynamic_state3;
+        eds3.extended_dynamic_state3_color_blend_enable = bit(2);
+        eds3.extended_dynamic_state3_color_blend_equation = bit(4);
+        eds3.extended_dynamic_state3_color_write_mask = bit(8);
+        eds3.extended_dynamic_state3_polygon_mode = vk::TRUE;
+        device.features.memory_priority.memory_priority = bit(32);
+
+        let blend = report & 15 == 15 && !metal2vulkan::env_vars::disable_eds3();
+        let priority = report & 48 == 48;
+        let mut expected = DEVICE_EXTENSIONS.to_vec();
+        if blend {
+            expected.push(blend_name);
+        }
+        if priority {
+            expected.push(priority_name);
+        }
+        let caps = decide(&device).expect("optional features never raise the floor");
+        assert_eq!(caps.extensions, expected, "report {report:06b}");
+        check_blend_and_priority(&caps, blend, priority);
+        assert_eq!(shader_enables(&caps), baseline, "report {report:06b}");
     }
 }
 
