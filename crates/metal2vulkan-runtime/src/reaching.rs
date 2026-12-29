@@ -98,6 +98,12 @@ impl Reaching {
         self.oldest.store(oldest, Ordering::SeqCst);
     }
 
+    /// Whether no committed command buffer can still reach an address past what it keeps.
+    /// Read the same mark as a release. Never wait for a command buffer to retire here.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.oldest.load(Ordering::SeqCst) == u64::MAX
+    }
+
     /// What a release noted now waits for: those committed so far.
     pub(crate) fn noted(&self) -> Wait {
         Wait(self.newest.load(Ordering::SeqCst))
@@ -133,9 +139,11 @@ mod tests {
     #[test]
     fn a_wait_is_over_once_what_was_committed_before_it_retired() {
         let reaching = Reaching::new();
+        assert!(reaching.is_empty());
         let none = reaching.noted();
         assert!(reaching.over(none) && none.place().is_none());
         reaching.committed(3);
+        assert!(!reaching.is_empty());
         assert!(reaching.over(none), "noted before it");
         reaching.committed(5);
         let both = reaching.noted();
@@ -147,8 +155,10 @@ mod tests {
         reaching.retired([5]);
         assert!(!reaching.over(both), "the first is in flight");
         reaching.retired([3]);
+        assert!(!reaching.is_empty());
         assert!(reaching.over(both) && !reaching.over(reaching.noted()));
         reaching.retired([8]);
+        assert!(reaching.is_empty());
         assert!(reaching.over(reaching.noted()));
         assert!(both > none && both == both.max(none));
     }

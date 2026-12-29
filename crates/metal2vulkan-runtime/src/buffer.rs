@@ -1132,7 +1132,9 @@ impl ModifiedRange<'_> {
         }
         // Lock-free direct ReBAR copy when the buffer is idle: no command buffer, texture, or
         // pending `CopyIn` holds another reference (`strong_count == 1`), no texture view lies
-        // over it, and `Changes` holds no older range for it (`!has_named()`).
+        // over it, and `Changes` holds no older range for it (`!has_named()`). An
+        // earlier command may also reach this copy by address without retaining it.
+        // Leave that update for the next naming commit, as for a retained copy.
         // Preserves Metal's two-copy semantics (CPU reads stay on cached RAM; GPU reads coherent
         // device-local VRAM; pending-CB fallbacks still use `Changes` + `vkCmdCopyBuffer`).
         let direct = copy
@@ -1143,6 +1145,7 @@ impl ModifiedRange<'_> {
                     && !copy.has_named()
                     && Arc::strong_count(self.buffer) == 1
                     && Arc::strong_count(copy) == 1
+                    && self.buffer.core.pool.reaching.is_empty()
                     && !self.buffer.core.closed()
             });
         if let Some((dst, src)) = direct {

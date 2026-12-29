@@ -709,6 +709,12 @@ fn a_short_pass_keeps_a_rebar_copy_until_its_address_read_retires() {
         let place = pool.reaching.noted().place().expect("address read");
         let lookup = |at| pool.reached(&core.spans, at).at(address, READ);
         let target = lookup(place);
+        // This reader holds only a numeric address, so it adds no Arc to either object.
+        // It cannot run before the event. A direct write now would replace its bytes.
+        crate::tests::managed::on_device::write(&managed, 0, &[0x3C; READ as usize]);
+        managed
+            .did_modify_range_only(0, READ)
+            .expect("name the replacement bytes");
         let allocation = copy.allocation;
         drop(managed);
         device.release_block(copy).expect("return device copy");
