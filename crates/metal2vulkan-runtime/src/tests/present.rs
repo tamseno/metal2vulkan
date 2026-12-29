@@ -399,13 +399,10 @@ mod on_device {
 
     /// Three frames into each of a render-target drawable and a shader-read one: each texel the
     /// stand-in present reads is the frame's, the second frame's those the first left; a
-    /// presenting command buffer is one submission and one pass, with three barriers (its
-    /// upload's two, one that moves the image home and the upload's end, and its own end's, which
-    /// moves the image to the present layout) where the pass renders at home, as it renders a
-    /// shader-read drawable too under unified image layouts
-    /// (`floor::Capabilities::unified_layouts`), and five where it moves the image to the
-    /// attachment layout and back: the second frame, which loads and draws nothing, begins no
-    /// rendering and moves none.
+    /// presenting command buffer is one submission and one pass. One barrier moves the
+    /// acquired image home, and one moves it to the present layout. A drawable requires
+    /// no zero fill or standalone host barrier. A shader-read drawable needs two more
+    /// moves for a clear outside unified layouts. The load-only frame draws nothing.
     /// The second frame presents from the command buffer's scheduled handler. The image is
     /// destroyed once the frames' command buffers completed and the texture is dropped, before
     /// its views go.
@@ -426,6 +423,8 @@ mod on_device {
             first.commit().expect("a commit");
             finished(name, &first);
             let read_render = TextureUsage::SHADER_READ | TextureUsage::RENDER_TARGET;
+            // Finish the raw Vulkan resources before reporting counter or pixel failures.
+            let mut frames = Vec::new();
             let first_clear = ClearColor::new(0.2, 0.6, 0.0, 1.0);
             let third_clear = ClearColor::new(1.0, 0.0, 0.4, 1.0);
             // `BGRA8Unorm`'s bytes: blue, green, red, alpha.
@@ -474,22 +473,16 @@ mod on_device {
                     let command_buffer = queue.command_buffer().expect("a command buffer");
                     presenting.frame(command_buffer, clear, from);
                     let after = counters.metrics();
-                    let barriers = 3 + if clear.is_some() { moves } else { 0 };
-                    assert_eq!(
-                        (
-                            after.submissions - before.submissions,
-                            after.barriers - before.barriers,
-                            after.passes - before.passes,
-                        ),
-                        (1, barriers, 1),
-                        "{name} {kind} {from:?}: submissions, barriers, passes of a presenting \
-                         command buffer"
+                    let barriers = 2 + if clear.is_some() { moves } else { 0 };
+                    let counts = (
+                        after.submissions - before.submissions,
+                        after.barriers - before.barriers,
+                        after.passes - before.passes,
+                        after.upload_barriers - before.upload_barriers,
+                        after.submit_barriers - before.submit_barriers,
+                        after.texture_clears - before.texture_clears,
                     );
-                    assert_eq!(
-                        &texels(&out),
-                        expected,
-                        "{name} {kind} {from:?}: the presented texels"
-                    );
+                    frames.push((kind, from, counts, barriers, texels(&out), expected));
                 }
                 // The swapchain's end, as the guide orders it: every command buffer that used the
                 // image has completed (each frame's, waited for), the texture is dropped, and the
@@ -504,6 +497,17 @@ mod on_device {
             }
             // SAFETY: every submission that signalled or waited on it has completed.
             unsafe { device.raw().device.destroy_semaphore(ready, None) };
+            for (kind, from, counts, barriers, pixels, expected) in frames {
+                assert_eq!(
+                    counts,
+                    (1, barriers, 1, 1, 1, 0),
+                    "{name} {kind} {from:?}: submissions, barriers, passes, uploads, submit barriers and zero fills"
+                );
+                assert_eq!(
+                    &pixels, expected,
+                    "{name} {kind} {from:?}: the presented texels"
+                );
+            }
             println!("{name}: three frames presented from each drawable, one from a handler");
         });
     }
