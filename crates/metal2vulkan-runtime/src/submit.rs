@@ -106,21 +106,16 @@ pub(crate) const GROUP: usize = 16;
 /// driver's job timeout may pass it summed in one job.
 pub(crate) const GROUP_RUN: u64 = 16_000_000;
 
-/// The bytes copied into Managed buffers' device copies ahead of a command buffer
-/// ([`Work::capture`]) that count as [`GROUP_RUN`] in its expected run, fewer in proportion
-/// ([`copied_run`]), as no GPU time tells what such a copy takes; and the most that one submission
-/// copies: a larger capture is cut into pieces of it (`crate::capture`), two of them in flight.
-/// The runtime's README names the measurement.
+/// Maximum size of a single Managed capture piece. Larger captures are split
+/// before the command buffer that consumes them (`crate::capture`).
 pub(crate) const COPY_RUN: u64 = 16 << 20;
 
-/// Realistic discrete-PCIe copy throughput budget per [`GROUP_RUN`] (`16 ms`) when
-/// [`compact_uploads`] is enabled (`128 MiB / 16 ms = 8 GiB/s`), preventing 0.5–1 MiB Managed
-/// buffer updates from inflating `expects()` past the short-queue threshold while keeping
-/// [`COPY_RUN`] (`16 MiB`) capture chunking unchanged.
+/// Bytes charged as one [`GROUP_RUN`] with compact uploads. At this rate a 1 MiB
+/// copy adds 125 microseconds to the queue estimate. Piece size stays unchanged.
 const COMPACT_COPY_RATE: u64 = 128 << 20;
 
-/// The GPU run, in nanoseconds, that `bytes` copied ahead of a command buffer add to its expected
-/// run ([`COPY_RUN`]).
+/// GPU time in nanoseconds charged for copies made ahead of a command buffer.
+/// Without compact uploads one full capture piece consumes the group budget.
 pub(crate) fn copied_run(bytes: u64) -> u64 {
     copied_run_for(bytes, compact_uploads)
 }

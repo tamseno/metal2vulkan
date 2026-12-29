@@ -161,19 +161,24 @@ fn a_stage_span_lands_in_its_power_of_two_bucket() {
     assert_eq!(stage_bucket(u64::MAX), STAGE_BUCKETS - 1);
 }
 
-/// Bytes copied ahead of a command buffer add to its expected run in proportion: [`COPY_RUN`] of
-/// them [`GROUP_RUN`], so no two copies whose bytes pass it go in one group.
+/// A capture is still cut at 16 MiB. The estimate for a piece depends on the upload
+/// policy. Check the join boundary at a full group's worth of estimated copy time.
 #[test]
 fn copied_bytes_count_as_a_run_in_proportion() {
+    assert_eq!(COPY_RUN, 16 << 20);
+    let bytes = if crate::submit::compact_uploads() {
+        assert_eq!(copied_run(COPY_RUN), 2_000_000);
+        128 << 20
+    } else {
+        assert_eq!(copied_run(COPY_RUN), GROUP_RUN);
+        COPY_RUN
+    };
     assert_eq!(copied_run(0), 0);
-    assert_eq!(copied_run(COPY_RUN), GROUP_RUN);
-    assert_eq!(copied_run(COPY_RUN / 4), GROUP_RUN / 4);
-    let half = copied_run(COPY_RUN / 2);
+    assert_eq!(copied_run(bytes), GROUP_RUN);
+    assert_eq!(copied_run(bytes / 4), GROUP_RUN / 4);
+    let half = copied_run(bytes / 2);
     assert!(joins(half, 1, Some(half)), "two halves");
-    assert!(
-        !joins(half, 1, Some(copied_run(COPY_RUN / 4 * 3))),
-        "past it"
-    );
+    assert!(!joins(half, 1, Some(copied_run(bytes / 4 * 3))), "past it");
     assert!(copied_run(u64::MAX) > GROUP_RUN, "no wrap");
 }
 
