@@ -114,6 +114,9 @@ impl KeyHasher {
         native_spirv: bool,
     ) -> KeyHasher {
         let mut h = Sha256::new();
+        // Upstream and this translator can share a semantics version and a cache directory.
+        // Give all four code generation modes their own namespace before hashing any inputs.
+        h.update(b"tamseno/metal2vulkan/v1\0");
         h.update(domain);
         h.update([0]);
         h.update(SEMANTICS_VERSION.to_le_bytes());
@@ -550,6 +553,24 @@ impl Words {
 #[cfg(test)]
 mod simplify_key_tests {
     use super::*;
+
+    #[test]
+    fn the_same_upstream_version_cannot_supply_a_fork_translation() {
+        let domain = b"metal2vulkan/function-compile-key/v2";
+        let mut upstream = Sha256::new();
+        upstream.update(domain);
+        upstream.update([0]);
+        upstream.update(SEMANTICS_VERSION.to_le_bytes());
+        let plain = KeyHasher(upstream).finish();
+        let mut seen = vec![plain];
+        for simplify in [true, false] {
+            for native in [true, false] {
+                let mode = KeyHasher::with_modes(domain, simplify, native).finish();
+                assert!(!seen.contains(&mode));
+                seen.push(mode);
+            }
+        }
+    }
 
     #[test]
     fn disabling_spirv_simplify_produces_distinct_cache_keys_without_changing_default() {
