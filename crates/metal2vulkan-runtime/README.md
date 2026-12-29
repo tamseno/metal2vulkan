@@ -3478,8 +3478,9 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
     texture takes them, and so does one into a texture over two planes, whose second plane it
     leaves as it is.
     A command that wrote the texture leaves it to go back to the buffer before the next
-    command of the segment that reaches the buffer, and at the segment's end, whose end barrier
-    then reaches the host. A draw that reads through an address outside its slots and declared
+    command of the segment that reaches the buffer, before one that writes a texture of the
+    buffer's heap whose bytes meet its own, and at the segment's end, whose end barrier then
+    reaches the host. A draw that reads through an address outside its slots and declared
     resources may reach any buffer, so it takes back every such texture, but for the attachments
     of its own pass: Metal orders its read after what earlier draws rendered only by a memory
     barrier, so it takes those back only after one. Where one command writes the texture and, by
@@ -9332,7 +9333,9 @@ cache is answered compile-required on both.
   still hold a clear to 0, clears it in a rendering of its own, which draws nothing, and then loads
   it in the one that draws: one barrier more (`Metrics::other_barriers`). Such a texture is a new
   one of one level and one layer, which the runtime zeroed, until the first command buffer with
-  such a pass commits, and one a pass of the program's cleared to 0, from then on. RADV (Mesa
+  such a pass is submitted, and one a pass of the program's cleared to 0, from that pass's encoding
+  on: a pass encoded before the program's first clear to 0 that runs behind it, held at an event or
+  committed later, clears in the one that draws. RADV (Mesa
   26.3.2) on a Radeon RX 550 (Polaris 12) codes the hierarchical depth of the clearing rendering's
   own draws one way and reads it another in a later rendering that loads it, whose draws then lost
   whole tiles; a rendering that begins after the clear is right. The form is the same on every

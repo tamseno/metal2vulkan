@@ -4514,7 +4514,7 @@ fn record_later<'a>(
     };
     let now = times::host_time();
     drop(state);
-    let ran = left.run(core);
+    let ran = (left.command_types(), left.run(core));
     let mut state = core.work.lock();
     state.busy = Some((now, By::Submission));
     if let Some((cb, pending)) = state.head_mut(index) {
@@ -5412,6 +5412,10 @@ fn submit(
     // completed handlers. What the submission leaves its textures and buffers is settled, so a
     // command buffer a handler commits finds it.
     if went {
+        let ran = (finished.iter()).filter(|(_, pending)| pending.withdrawn.is_none());
+        for image in ran.flat_map(|(_, pending)| &pending.gpu.depths_cleared) {
+            image.depth_cleared();
+        }
         run_submitted(&mut finished);
     }
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]

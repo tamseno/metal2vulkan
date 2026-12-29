@@ -22,7 +22,7 @@ use crate::fault::{Binds, DeviceFault};
 use crate::fence::Fences;
 use crate::handed::{Handed, Noted};
 use crate::hazard::{Access, Hazards, Marked};
-use crate::indirect::IndirectCommandBuffer;
+use crate::indirect::{IndirectCommandBuffer, IndirectCommandType};
 use crate::joined::{OpenPass, Uses};
 use crate::kept::{empty, ByKind, Handle, Lent, Uncounted, KEPT_BOUND};
 use crate::later::Later;
@@ -107,6 +107,20 @@ pub enum CommandBufferStatus {
     Completed,
     /// `MTLCommandBufferStatusError`, with [`CommandBuffer::error`].
     Error,
+}
+
+/// No Metal counterpart: an execution of an indirect command buffer's commands that was refused as it
+/// was recorded, behind its call, which had answered `Ok`
+/// ([`CommandBuffer::take_refused_executions`]).
+#[derive(Debug)]
+#[non_exhaustive]
+pub struct RefusedExecution {
+    /// The `commandTypes` of its indirect command buffer
+    /// ([`IndirectCommandBufferDescriptor::command_types`](crate::IndirectCommandBufferDescriptor::command_types)):
+    /// of draws, of mesh draws or of dispatches alone, as one buffer holds one of the three.
+    pub command_types: IndirectCommandType,
+    /// Why, as the call would have answered it.
+    pub error: Error,
 }
 
 /// `MTLCommandBufferError`, the part this runtime reports.
@@ -245,7 +259,7 @@ pub(crate) struct CbInner {
     /// The errors of the executions of dispatches left (`crate::deferred`) that were refused as
     /// they were recorded, in order, until [`CommandBuffer::take_refused_executions`] takes them:
     /// made at the first, so one with none allocates nothing and takes no lock for them.
-    refused_executions: OnceLock<Box<Mutex<Vec<Error>>>>,
+    refused_executions: OnceLock<Box<Mutex<Vec<RefusedExecution>>>>,
 }
 
 pub(crate) struct CbState {
@@ -530,9 +544,6 @@ pub(crate) struct Building {
     /// The executions of indirect command buffers its commit records, in order
     /// (`crate::deferred`).
     deferred: VecDeque<Deferred>,
-    /// The depth textures whose making's clear to 0 its passes clear past, until its commit
-    /// (`TextureInner::clears_depth_apart`).
-    pub(crate) depths_cleared: Vec<Texture>,
 }
 
 /// For the device tests: one thing a command buffer recorded that bears on the attachment feedback
@@ -757,6 +768,9 @@ pub(crate) struct Gpu {
     /// textures a `useHeap:` found not yet moved ([`Building::reads_unmoved`]), kept until the
     /// command buffer retires.
     pub(crate) images: Vec<Arc<Image>>,
+    /// The depth images whose making's clear to 0 its passes clear past, each in a rendering of its
+    /// own (`TextureInner::clears_depth_apart`): of a texture it keeps.
+    pub(crate) depths_cleared: Vec<Arc<Image>>,
     /// The fences its encoders wait on and update: the submit thread orders it after another
     /// queue's command buffer it holds that updates one it waits on (`crate::fence`).
     pub(crate) fences: Fences,
@@ -862,6 +876,7 @@ impl Gpu {
             managed_imaged,
             copy_in_only,
             images,
+            depths_cleared,
             fences,
             executed,
             queries,
@@ -881,6 +896,7 @@ impl Gpu {
         empty(managed_imaged, KEPT_BOUND);
         empty(unhomed_uses, KEPT_BOUND);
         empty(images, KEPT_BOUND);
+        empty(depths_cleared, KEPT_BOUND);
         fences.clear();
         empty(executed, EXECUTIONS_KEPT);
         kept.clear();
@@ -918,6 +934,7 @@ impl Gpu {
         };
         self.segments.splice(at..=at, part.segments.drain(..));
         self.managed_imaged.append(&mut part.managed_imaged);
+        self.depths_cleared.append(&mut part.depths_cleared);
         self.invalid_resource |= part.invalid_resource;
         self.writes_unbound |= part.writes_unbound;
         self.parts.push(*part);
@@ -1210,7 +1227,6 @@ impl CommandBuffer {
                         commands: Vec::new(),
                         chosen: Vec::new(),
                         deferred: VecDeque::new(),
-                        depths_cleared: Vec::new(),
                     })),
                     ended: None,
                     times: Times::default(),
@@ -1262,15 +1278,7 @@ impl CommandBuffer {
         building.wrote_named();
         core.counters.add(&mut building.tally);
         core.submit_calls.committed(building.gpu.recorder.is_some());
-        let Building {
-            gpu,
-            depths_cleared,
-            ..
-        } = *building;
-        for texture in &depths_cleared {
-            TextureObject::object(texture).depth_cleared();
-        }
-        Ok(Some(gpu))
+        Ok(Some(building.gpu))
     }
 
     fn state(&self) -> MutexGuard<'_, CbState> {
@@ -1737,30 +1745,33 @@ impl CommandBuffer {
         })
     }
 
-    /// Keeps `error`, which refused an execution of dispatches left (`crate::deferred`).
-    pub(crate) fn refused_execution(&self, error: Error) {
-        self.inner.refused_execution(error);
+    /// Keeps `refused`, an execution of dispatches left (`crate::deferred`).
+    pub(crate) fn refused_execution(&self, refused: RefusedExecution) {
+        self.inner.refused_execution(refused);
     }
 
-    /// No Metal counterpart: why each execution of dispatches was refused that was recorded behind
-    /// its call, with what its commands held by then
-    /// ([`Metrics::indirect_deferred_executions`](crate::Metrics::indirect_deferred_executions)), in
-    /// the order of the calls. The call had answered `Ok`. It is what the call would have answered
-    /// of the same commands
+    /// No Metal counterpart: each execution of an indirect command buffer's commands that was
+    /// refused as it was recorded behind its call, with what its commands held by then, and why: of
+    /// dispatches at the commit
+    /// ([`Metrics::indirect_deferred_executions`](crate::Metrics::indirect_deferred_executions)), and
+    /// of commands that only the GPU could name once it had written them
+    /// ([`Metrics::indirect_state_trips`](crate::Metrics::indirect_state_trips)). The call had answered
+    /// `Ok`. The error is what the call would have answered of the same commands
     /// ([`execute_commands_in_buffer`](crate::ComputeCommandEncoder::execute_commands_in_buffer)):
     /// what Metal refuses ([`Error::Refused`]), what the runtime or the device does not run
     /// ([`Error::Unsupported`], [`Error::Limit`]), or what the translator refuses
     /// ([`Error::Translation`]). None of such an execution's commands runs, and everything else of
-    /// the command buffer does.
+    /// the command buffer does: it completes, and its own error is not of them.
     ///
-    /// Read once [`commit`](Self::commit) returned, on any thread. Each error is answered once, so
-    /// a second call answers none. A consumer that never calls it loses nothing else: the command
+    /// Read on any thread, once the command buffer has completed: those refused at the commit are
+    /// there as [`commit`](Self::commit) returns, ahead of the others, which come as the GPU goes on.
+    /// Each is answered once, so a second call answers none. A consumer that never calls it loses nothing else: the command
     /// buffer runs, completes and is given back the same. The command buffer holds the errors, at
     /// most one for each such execution, until the call takes them or its last handle goes. The
     /// metrics count them too
     /// ([`Metrics::indirect_refused_executions`](crate::Metrics::indirect_refused_executions),
     /// [`Metrics::indirect_unsupported_executions`](crate::Metrics::indirect_unsupported_executions)).
-    pub fn take_refused_executions(&self) -> Vec<Error> {
+    pub fn take_refused_executions(&self) -> Vec<RefusedExecution> {
         (self.inner.refused_executions.get())
             .map_or_else(Vec::new, |errors| std::mem::take(&mut *lock(errors)))
     }
@@ -1906,7 +1917,6 @@ impl CommandBuffer {
             stamps,
             presents,
             acquires,
-            depths_cleared,
             ..
         } = *building;
         if started && stamps.is_none() {
@@ -1917,9 +1927,6 @@ impl CommandBuffer {
         // Its drawables are presented: the presentation engine's once it has run.
         for (drawable, _, generation) in &presents {
             drawable.presented(*generation);
-        }
-        for texture in &depths_cleared {
-            TextureObject::object(texture).depth_cleared();
         }
         let seq = work.seq();
         // What is given back from now waits for this command buffer where it may reach past what
@@ -1958,7 +1965,7 @@ impl CommandBuffer {
         drop(state);
         // The textures' handles of the device go while the command buffer's own lives, so none of
         // them is the last; the command buffer keeps the textures without one.
-        drop((presents, acquires, depths_cleared));
+        drop((presents, acquires));
         // Where it is the last handle, the device ends below, once no lock is held.
         let last = device.release();
         // One ended while enqueued retires behind its queue's work held or in flight. On a lost
@@ -3650,6 +3657,12 @@ impl Building {
         over
     }
 
+    /// A pass clears `image`'s depth past its making's clear to 0, in a rendering of its own
+    /// (`TextureInner::clears_depth_apart`); nothing where that clear is behind it.
+    pub(crate) fn clears_depth(&mut self, image: Option<&Arc<Image>>) {
+        self.gpu.depths_cleared.extend(image.cloned());
+    }
+
     /// Whether a heap placement of the device takes part (`crate::alias`): while none does, a
     /// command's uses look at no placement.
     pub(crate) fn aliased(&self) -> bool {
@@ -3700,7 +3713,27 @@ impl Building {
         if self.number() != number {
             self.heap_uses_moved(uses(declared));
         }
+        let copies = self.overs_taken(&linked, &moves);
+        self.record_overs(copies)?;
         self.record_moves(&moves)
+    }
+
+    /// The copies back of textures over heap buffers that go ahead of `moves`, those a command
+    /// whose uses of heap placements with links are `uses` owes in place
+    /// ([`alias_marks`](Self::alias_marks)): of those whose bytes a texture it writes takes
+    /// ([`Overs::taken`]). The caller records them ([`record_overs`](Self::record_overs)).
+    pub(crate) fn overs_taken(
+        &mut self,
+        uses: &[(&Arc<Placement>, Use)],
+        moves: &[vk::ImageMemoryBarrier2<'static>],
+    ) -> over::Copies {
+        if moves.is_empty() || !self.overs_ahead() {
+            return over::Copies::default();
+        }
+        let taken = (uses.iter())
+            .filter(|(_, how)| *how == Use::Write)
+            .filter_map(|(place, _)| place.texture_span());
+        self.last().overs.taken(taken)
     }
 
     /// Records `moves` ([`aliases`](Self::aliases)) before the next command, outside a rendering.
@@ -5339,8 +5372,8 @@ impl Building {
 
 impl CbInner {
     /// Keeps `error`, which refused an execution recorded behind its call.
-    pub(crate) fn refused_execution(&self, error: Error) {
-        lock(self.refused_executions.get_or_init(Box::default)).push(error);
+    pub(crate) fn refused_execution(&self, refused: RefusedExecution) {
+        lock(self.refused_executions.get_or_init(Box::default)).push(refused);
     }
 
     /// Its tag ([`CommandBuffer::set_tag`]).
