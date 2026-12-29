@@ -8,7 +8,7 @@
 //! A command buffer of many segments leaves its recorder with a command buffer for each;
 //! once the device is quiet the idle recorders keep `QUIET_SPARE` past their first ones, and the
 //! driver's memory behind the others goes back. A frame like the one before it makes no command
-//! buffer anew, in use or after a quiet second. A completed handler's own reads and uploads of
+//! buffer anew, in use or after a quiet interval. A completed handler's own reads and uploads of
 //! textures give back their recorders, and the textures it dropped their memory, while it runs.
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
@@ -214,14 +214,16 @@ pub(crate) mod on_device {
     /// The recorders nothing takes give their pools' memory back, and none that a take reaches
     /// within a window ([`WATCH_NANOS`]) does. A device in use takes 3 recorders at once each half
     /// second, and 20 every tenth time: none is released in four windows. Then never more than 3:
-    /// two windows later the other 17 are released, each once. Then nothing: a quiet second releases
+    /// two windows later the other 17 are released, each once. Then nothing: a quiet interval releases
     /// none, and two windows the 3. Each released pool was begun once there and then, so its next
     /// begin needs none of the driver's memory. A burst of 20 again makes no command buffer anew and
     /// no recorder.
     #[test]
     fn recorders_nothing_takes_release_their_memory() {
         const MOST: usize = 20;
-        const STEP: u64 = QUIET_NANOS / 2;
+        // Ten steps are half a recorder window. The allocator's quiet interval can
+        // change independently and must never stretch a burst past that window.
+        const STEP: u64 = WATCH_NANOS / 20;
         let steps = WATCH_NANOS / STEP;
         each_device(|name, _, device| {
             let core = device.core();
@@ -254,8 +256,8 @@ pub(crate) mod on_device {
                 "{name}: 3 at once through two windows"
             );
             clock.advance(QUIET_NANOS);
-            assert!(core.pool.is_quiet(), "{name}: a quiet second");
-            assert_eq!(releases(), left as u64, "{name}: a quiet second");
+            assert!(core.pool.is_quiet(), "{name}: a quiet interval");
+            assert_eq!(releases(), left as u64, "{name}: a quiet interval");
             for _ in 0..2 {
                 clock.advance(WATCH_NANOS);
             }
@@ -454,7 +456,7 @@ pub(crate) mod on_device {
     /// The budget of a frame's command buffers: frames of 8 command buffers of 1, 2 and 4 segments,
     /// 4 of 8 and 1 of 32, each encoded whole before its first commit, so as many recorders are out
     /// at once. After two frames of a shape, no frame like them has the driver make a command
-    /// buffer anew, neither one right behind another nor one after a quiet second.
+    /// buffer anew, neither one right behind another nor one after a quiet interval.
     #[test]
     fn a_frame_like_the_last_makes_no_command_buffer_anew() {
         each_device(|name, _, device| {
@@ -489,7 +491,7 @@ pub(crate) mod on_device {
                         let quiet = frame();
                         let in_use = frame();
                         clock.advance(QUIET_NANOS);
-                        assert!(core.pool.is_quiet(), "{name}: a quiet second");
+                        assert!(core.pool.is_quiet(), "{name}: a quiet interval");
                         [quiet, in_use]
                     })
                     .collect();
@@ -500,7 +502,7 @@ pub(crate) mod on_device {
                 assert_eq!(
                     after, [[0; 2]; 4],
                     "{name}: {count} command buffers of {segments} segments: made anew by a frame \
-                     after a quiet second and by the one behind it"
+                     after a quiet interval and by the one behind it"
                 );
             }
         });
