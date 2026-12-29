@@ -4037,6 +4037,15 @@ same colour with the larger mantissas.
   generations and no `Depth24Unorm_Stencil8` was run. No Vulkan query tells such a card, so nothing
   is refused and nothing stands in: a function that needs these levels there can read each through a
   texture view of its own.
+- On a Radeon RX 550 (Polaris 12, GFX8, RADV of Mesa 26.3.2) a draw can read some words of a buffer
+  in the wrong order: those an earlier draw of its pass read as texels of a texture over the buffer
+  (`Buffer::new_texture`). Nothing wrote them between. In a plain Vulkan program, 95 of 200 such
+  pairs exchanged the second 8 bytes of a 32-byte part with the third, in one 64-byte line. No pair
+  did with a barrier or another pass between the draws, as two dispatches, or with the texels read
+  behind the words. A Radeon 780M, an RX 7900 XTX and lavapipe read every word right there; no other
+  card of the RX 550's generation was run. No query tells such a card, and a barrier there would end
+  the pass on every card, so nothing stands in: a program that needs both reads there can make them
+  in two passes. The conformance case `words-read-behind-their-texels` shows it.
 - A multisample `Depth32Float_Stencil8` texture that is no render target, whose image takes the
   attachment usage for its zeroing (Memory blocks and buffers), holds the depth compression's
   metadata too on a device that then keeps some. At 4 samples and sizes from 16 x 16 to
@@ -7839,6 +7848,15 @@ cache is answered compile-required on both.
   translator writes a field of a literal, and a literal shifted down, in forms the driver does not
   misread; a number that becomes a literal of 16 bits only inside the driver, as a loop's
   index does where the driver unrolls the loop, still meets the fault.
+- On NVIDIA's driver a loop that only adds up 64-bit numbers which count up themselves takes one
+  32-bit addition more each turn (the driver-bug row `floor::DriverBug::CounterSums`), on cards that
+  would make the pipeline with the plain loop too. The row holds every version and every card: the
+  process ended on an RTX 5080 Laptop GPU at 615.71.09 and did not on an RTX 2080 at 620.85.02, and
+  whether the version or the card decides is not known. A loop of that shape alone pays. On that RTX
+  2080, in GPU time over 65,536 threads of 4,000 turns, one that does nothing else took 20% longer
+  (0.221 against 0.184 ms), and one with three shifts and three exclusive ors beside the sum 6%
+  longer (0.480 against 0.452 ms). A loop that adds up numbers read from memory, and one whose
+  sum has 32 bits, are as they were.
 - A state of a kernel whose function was specialized with a required function constant left
   without a value is refused (`Error::Translation`) where the translator's reading of that
   constant leaves a structure it cannot lower, and Metal makes and runs the state: a kernel whose
@@ -8182,7 +8200,12 @@ cache is answered compile-required on both.
   not Metal's; the round trip, equality, distances inside an object and its alignment are), and so do
   those of a threadgroup pointer, one that the kernel stores in memory its threads share too, but not
   a thread pointer's in a kernel whose recursion keeps its variables on a call stack
-  (`AccessCause::PointerInteger`).
+  (`AccessCause::PointerInteger`). Three more shapes are refused that Metal makes: a thread
+  pointer made of a number (`(thread uint *)~0ul`), a threadgroup pointer compared with one made of a
+  number, and a pointer to a variable of the thread's own that is kept in threadgroup memory.
+- A structure of more than 256 numbers that a function hands over whole is refused where the compiler
+  left the call (`Error::Translation`, `AccessCause::AccessType`), as it does without its
+  optimizations. Metal makes such a function.
 - A 64-bit texture atomic (`atomic_min` or `atomic_max` on a `ulong` texture), which Metal's
   feature set tables give the Apple8 family and later ("GPU devices in the Apple8 family support
   64-bit atomic minimum and maximum using ulong, on both buffers and textures, only on macOS"),
@@ -9783,10 +9806,11 @@ cache is answered compile-required on both.
   surface's plane, no import or export) and the pass rendered it as a colour attachment of its own.
   A later pass of the command buffer renders it there, and moves nothing where a draw reads it
   through the loop again (`Metrics::feedback_layouts_found`); one that samples it through its
-  functions' slots reads its second element. It goes home at the end of the first pass that drew
-  into it and read none of it through the loop, before a draw that may reach a texture past its
-  slots or writes it, before a pass that resolves, before the first command of any other encoder, and
-  always at its `VkCommandBuffer`'s end, so another command buffer finds it at home. A
+  functions' slots reads its second element. It goes home before the rendering of a pass that clears
+  it, or doesn't care what it held, and whose first draw reads none of it; at the end of the first
+  pass that drew into it and read none of it through the loop; before a draw that may reach a texture
+  past its slots or writes it; before a pass that resolves; before the first command of any other
+  encoder; and always at its `VkCommandBuffer`'s end, so another command buffer finds it at home. A
   command buffer leaves 16 images there at a time, and one more goes home at its pass's end: a safety
   limit on what each draw compares, not a measured crossover.
 - Beside what the pass renders, on a device without the feedback loop: a draw samples the image
@@ -10878,12 +10902,14 @@ cache is answered compile-required on both.
   not read, so whether it lists the extension, and how it renders an attachment at home in the
   general layout, are unknown. On every device, a pass that reads it through a texture moves the
   whole image to the feedback layout at its first reading draw, where no earlier pass left it there.
-  A pass that draws into it and reads none of it draws in that layout once, without the image's
-  compression on RADV, before it goes home. The moves' cost, measured in the harness (release;
-  Mesa 26.2.6, NVIDIA 620.70.06): a pass that clears a `BGRA8Unorm` target of shader-read and
-  render-target usage and draws over it once, the fragment function reading its own pixel of the
-  target, against the same pass reading another texture of the same size; GPU time a pass, the
-  median over four rounds of each round's median.
+  A pass that loads it, draws into it and reads none of it draws in that layout once, without the
+  image's compression on RADV, before it goes home: orders of passes made for it, each drawing over
+  the whole target, took up to 17 % more GPU time at one sample and 51 % at four on an RX 7900 XTX,
+  and 1 % on an RTX 2080, than with the image moved home at each pass's end. The moves' cost,
+  measured in the harness (release; Mesa 26.2.6, NVIDIA 620.70.06): a pass that clears a
+  `BGRA8Unorm` target of shader-read and render-target usage and draws over it once, the fragment
+  function reading its own pixel of the target, against the same pass reading another texture of the
+  same size; GPU time a pass, the median over four rounds of each round's median.
   The moves are timed alone by timestamps around their barriers: the move in, and how much more
   the pass's last barrier takes moving the image home from the feedback layout than from the
   attachment layout.
@@ -12353,6 +12379,13 @@ ended the process in the driver's compiler on a Tesla P4 at 528.24 and 536.25, o
 Max-Q at 581.29 made a guest desktop's pipelines with it. No version between was seen, nor any below
 528.24, and the row holds them all. Its cards with `shaderFloat16` hold the instruction in no
 module.
+
+A loop that only adds up 64-bit numbers which count up themselves (`s += i`), and which Metal's
+compiler left a loop, is the device's 64-bit addition on every driver but NVIDIA's. That one is one
+of the driver-bug row `floor::DriverBug::CounterSums` (`src/driver_bugs.rs`) at every version: there
+the translator adds the two halves of such a sum apart, to the same number, as making a pipeline with
+the plain loop ended the process in the driver's compiler on an RTX 5080 Laptop GPU at 615.71.09
+(Known gaps of pipeline states).
 
 `sparseBinding` (`VkPhysicalDeviceFeatures`) chooses no form: device creation enables it only
 where the device offers imports over several dma-bufs (`Device::import_dma_bufs`, Imported

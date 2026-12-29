@@ -164,10 +164,10 @@ use objc2_metal::{
     MTLIndirectCommandType, MTLIndirectComputeCommand, MTLIndirectRenderCommand, MTLLibrary,
     MTLLinkedFunctions, MTLLoadAction, MTLMeshRenderPipelineDescriptor,
     MTLMultisampleDepthResolveFilter, MTLMultisampleStencilResolveFilter, MTLMutability,
-    MTLObjectPayloadBinding, MTLOrigin, MTLPipelineBufferDescriptor,
-    MTLPipelineBufferDescriptorArray, MTLPipelineOption, MTLPixelFormat, MTLPointerType,
-    MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLPurgeableState, MTLRasterizationRateLayerArray,
-    MTLRasterizationRateLayerDescriptor, MTLRasterizationRateMap,
+    MTLObjectPayloadBinding, MTLOrigin, MTLParallelRenderCommandEncoder,
+    MTLPipelineBufferDescriptor, MTLPipelineBufferDescriptorArray, MTLPipelineOption,
+    MTLPixelFormat, MTLPointerType, MTLPrimitiveTopologyClass, MTLPrimitiveType, MTLPurgeableState,
+    MTLRasterizationRateLayerArray, MTLRasterizationRateLayerDescriptor, MTLRasterizationRateMap,
     MTLRasterizationRateMapDescriptor, MTLRasterizationRateSampleArray, MTLRegion,
     MTLRenderCommandEncoder, MTLRenderPassAttachmentDescriptor,
     MTLRenderPassColorAttachmentDescriptor, MTLRenderPassColorAttachmentDescriptorArray,
@@ -8582,6 +8582,7 @@ impl Side for MetalSide {
                 command_buffer.addScheduledHandler(block2::RcBlock::as_ptr(&held));
                 command_buffer.addCompletedHandler(block2::RcBlock::as_ptr(&finished));
             }
+            let before_the_commit = Status::read(status_word(command_buffer.status()));
             command_buffer.commit();
             let inside_the_handler = match entering.recv_timeout(ARRIVAL) {
                 Ok(word) => Status::read(word),
@@ -8616,6 +8617,7 @@ impl Side for MetalSide {
             };
             let handler_order = order.lock().map(|order| order.clone()).unwrap_or_default();
             Ok(ScheduledHandlerOrder {
+                before_the_commit,
                 inside_the_handler,
                 while_the_handler_ran,
                 wait_returned_while_the_handler_ran,
@@ -12439,6 +12441,9 @@ impl MetalSide {
                 descriptor.setSamplePositions_count(positions.as_ptr(), positions.len());
             }
         }
+        if !pass.children.is_empty() {
+            return self.encode_children(command_buffer, &descriptor, pass);
+        }
         let encoder = command_buffer
             .renderCommandEncoderWithDescriptor(&descriptor)
             .ok_or_else(|| Failure::named("RenderCommandEncoder", "returned nil".to_owned()))?;
@@ -12446,6 +12451,36 @@ impl MetalSide {
             self.encode_step_of(&encoder, step)?;
         }
         encoder.endEncoding();
+        Ok(())
+    }
+
+    /// Encode `pass` as the children of a parallel render encoder: all of them made first, in their
+    /// order, and the last one encoded first.
+    fn encode_children(
+        &self,
+        command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+        descriptor: &MTLRenderPassDescriptor,
+        pass: &crate::render::RenderPass,
+    ) -> Answer<()> {
+        let parallel = command_buffer
+            .parallelRenderCommandEncoderWithDescriptor(descriptor)
+            .ok_or_else(|| Failure::named("ParallelRenderCommandEncoder", "returned nil"))?;
+        let mut children = Vec::new();
+        let mut from = 0;
+        for &steps in &pass.children {
+            let child = parallel
+                .renderCommandEncoder()
+                .ok_or_else(|| Failure::named("RenderCommandEncoder", "returned nil"))?;
+            children.push((child, &pass.steps[from..from + steps]));
+            from += steps;
+        }
+        for (child, steps) in children.iter().rev() {
+            for step in *steps {
+                self.encode_step_of(child, step)?;
+            }
+            child.endEncoding();
+        }
+        parallel.endEncoding();
         Ok(())
     }
 

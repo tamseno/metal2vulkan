@@ -197,6 +197,7 @@ pub mod half_storage_writes;
 pub mod half_texel_nans;
 pub mod half_write_nans;
 pub mod handle_levels;
+pub mod handle_writes_by_commands;
 pub mod handler_probes;
 pub mod handler_waits;
 pub mod heap_facts;
@@ -224,6 +225,7 @@ pub mod indirect_ranges;
 pub mod int_attributes;
 pub mod integer_color_outputs;
 pub mod integer_storage_writes;
+pub mod interpolant_types;
 pub mod kernel_encoded_commands;
 pub mod kernel_encoded_dispatches;
 pub mod kernel_words;
@@ -271,6 +273,7 @@ pub mod mesh_simd_groups;
 pub mod meshes_by_lot;
 pub mod metadata_answers;
 pub mod metadata_draws;
+pub mod mixed_encoders_by_lot;
 pub mod multisample_reads;
 pub mod nan_integer_conversions;
 pub mod nearest_positions;
@@ -898,6 +901,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed([sparse_read_through::SparseReadThrough]),
         boxed([srgb_storage_fragment_writes::SrgbStorageFragmentWrites]),
         boxed([storage_alias_writes::StorageAliasWrites]),
+        boxed(handle_writes_by_commands::all()),
         boxed(norm_specials::all()),
         norm_storage_writes::NormStorageWrites::all(),
         texel_swizzle_stages::all(),
@@ -1003,6 +1007,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         views_by_lot::all(),
         boxed(attachments_by_lot::all()),
         boxed(primitives_by_lot::all()),
+        boxed(mixed_encoders_by_lot::all()),
         boxed(passes_by_lot::all()),
         boxed(viewport_ends::all()),
         boxed(left_out_samples::all()),
@@ -1027,6 +1032,7 @@ pub fn all() -> Vec<Box<dyn Case>> {
         boxed(once_set_bindings::all()),
         boxed(forms_some_devices_refuse::all()),
         boxed(updated_texels::all()),
+        boxed(interpolant_types::all()),
         viewport_cuts::all(),
         viewport_maps::all(),
     ];
