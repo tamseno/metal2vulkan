@@ -81,7 +81,9 @@ pub(crate) const CALIBRATED_TIMESTAMP_EXTENSIONS: [&CStr; 2] = [
 /// `extendedDynamicState` feature where the device reports it, which adds no form and no state of
 /// the runtime's, and `VK_EXT_sample_locations`, which has no feature, through which a render pass
 /// rasterizes at the sample positions its descriptor sets, where its properties hold them
-/// ([`Device::programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported)).
+/// ([`Device::programmable_sample_positions_supported`](crate::Device::programmable_sample_positions_supported)),
+/// and `VK_EXT_shader_image_atomic_int64`, with its `shaderImageInt64Atomics` feature where the
+/// device reports it, through which a texture atomic updates a `ulong` texel.
 pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     ash::khr::shader_maximal_reconvergence::NAME,
     ash::khr::shader_subgroup_uniform_control_flow::NAME,
@@ -105,6 +107,7 @@ pub const OPTIONAL_EXTENSIONS: &[&CStr] = &[
     MAINTENANCE8,
     ash::ext::extended_dynamic_state::NAME,
     ash::ext::sample_locations::NAME,
+    ash::ext::shader_image_atomic_int64::NAME,
 ];
 
 /// No Metal counterpart: `VK_KHR_maintenance8`, which ash 0.38 does not bind: one of
@@ -454,6 +457,8 @@ pub(crate) fn shader_extension(name: &CStr) -> Option<VkExtension> {
         Some(VkExtension::KhrVertexAttributeDivisor)
     } else if name == ash::ext::vertex_attribute_divisor::NAME {
         Some(VkExtension::ExtVertexAttributeDivisor)
+    } else if name == ash::ext::shader_image_atomic_int64::NAME {
+        Some(VkExtension::ExtShaderImageAtomicInt64)
     } else if name == MAINTENANCE8 {
         Some(VkExtension::KhrMaintenance8)
     } else if name == ash::ext::line_rasterization::NAME {
@@ -529,8 +534,9 @@ pub(crate) const SAMPLER_VARIANTS: u32 = 4000;
 /// The elements of each sampler array: the indices resource IDs reach, then the variants'.
 pub(crate) const SAMPLER_ELEMENTS: u32 = SAMPLERS + SAMPLER_VARIANTS;
 
-/// Sampler arrays: one per use of a sampler (plain, depth comparison, integer texture).
-pub(crate) const SAMPLER_ARRAYS: u32 = 3;
+/// Sampler arrays: one per use of a sampler (plain, depth comparison, integer texture, plain with
+/// another border colour).
+pub(crate) const SAMPLER_ARRAYS: u32 = 4;
 
 /// The sampler descriptors of set 1: each array's [`SAMPLER_ELEMENTS`] (`crate::arrays`).
 pub(crate) const SAMPLER_DESCRIPTORS: u32 = SAMPLER_ARRAYS * SAMPLER_ELEMENTS;
@@ -713,6 +719,9 @@ pub struct Features {
     /// `VkPhysicalDeviceMaintenance8FeaturesKHR`, of `VK_KHR_maintenance8` ([`MAINTENANCE8`]):
     /// read and enabled only where the device lists it, and then only `maintenance8`.
     pub maintenance8: Maintenance8Features,
+    /// `VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT`, of `VK_EXT_shader_image_atomic_int64`:
+    /// read where the device lists it, and `shaderImageInt64Atomics` alone enabled there.
+    pub image_atomic_int64: vk::PhysicalDeviceShaderImageAtomicInt64FeaturesEXT<'static>,
     /// `VkPhysicalDevicePipelineRobustnessFeaturesEXT`, of `VK_EXT_pipeline_robustness`: read and
     /// enabled only where the device lists it ([`OPTIONAL_EXTENSIONS`]).
     pub pipeline_robustness: vk::PhysicalDevicePipelineRobustnessFeaturesEXT<'static>,
@@ -795,6 +804,7 @@ impl Features {
             generated_commands,
             maintenance5,
             maintenance8,
+            image_atomic_int64,
             pipeline_robustness,
             extended_dynamic_state,
             mesh,
@@ -841,6 +851,7 @@ impl Features {
             generated_commands: crate::dgc::NAME;
             maintenance5: ash::khr::maintenance5::NAME;
             maintenance8: MAINTENANCE8;
+            image_atomic_int64: ash::ext::shader_image_atomic_int64::NAME;
             pipeline_robustness: ash::ext::pipeline_robustness::NAME;
             extended_dynamic_state: ash::ext::extended_dynamic_state::NAME;
             mesh: ash::ext::mesh_shader::NAME;
@@ -951,6 +962,9 @@ macro_rules! feature {
     };
     (@structure maintenance8) => {
         "VkPhysicalDeviceMaintenance8FeaturesKHR"
+    };
+    (@structure image_atomic_int64) => {
+        "VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT"
     };
     (@structure generated_commands) => {
         "VkPhysicalDeviceDeviceGeneratedCommandsFeaturesEXT"
@@ -1271,6 +1285,10 @@ pub(crate) const REPORTED: &[Feature] = &[
     // framebuffer fetch, a stencil output and a blend the function computes take the forms they
     // take without it, and no other feature of the extension is enabled.
     feature!(interlock.fragment_shader_pixel_interlock => FragmentShaderPixelInterlock),
+    // `VK_EXT_shader_image_atomic_int64`: a texture atomic updates a `ulong` texel, one 64-bit word
+    // of a view of its texture (`ImageAtomics`). The feature that asks it of sparse images stays off:
+    // the runtime makes none.
+    feature!(image_atomic_int64.shader_image_int64_atomics => ShaderImageInt64Atomics),
     // `VK_NV_linear_color_attachment`, which Vulkan requires of a device that lists it: an exported
     // surface's plane whose `LINEAR` format renders through
     // `VK_FORMAT_FEATURE_2_LINEAR_COLOR_ATTACHMENT_BIT_NV` alone lies in place, marked. The format
@@ -1781,6 +1799,21 @@ pub enum DriverBug {
     /// earlier draw of its command buffer takes a barrier, for which its rendering ends
     /// ([`Metrics::rendering_interrupts`](crate::Metrics::rendering_interrupts)).
     WordsBesideTexels,
+    /// Mesa's Intel driver (`VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA`), every version: a 64-bit image
+    /// atomic through a view of a level other than the image's first updates the texel of the first
+    /// level at the same place. The driver computes the texel's address in the shader and leaves the
+    /// view's level out, on every chip before Xe2. Measured on an Iris Xe at 26.2.6, and read in the
+    /// source of 26.2.6 and 26.3.3; the row holds every other version and Xe2 too, where the fault is
+    /// not measured. A texture view that starts at a later level is refused there where a function
+    /// updates its `ulong` texels by a texture atomic
+    /// ([`StorageElementCase::LowerLevelWords`](crate::StorageElementCase::LowerLevelWords)).
+    WordAtomicLevels,
+    /// Mesa's Intel driver (`VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA`), from 19.1: the compiler reads a
+    /// `bool` that a loop carries wrong in some shaders, its old value where the loop has set a new one
+    /// or the new one where the old is meant. The range is read in the driver's source; measured on
+    /// an Iris Xe at 26.2.6. The translator's modules keep each `bool` that a loop carries as a
+    /// 32-bit number there.
+    LoopBools,
 }
 
 /// No Metal counterpart: one item of the floor that a device lacks.
@@ -1909,6 +1942,10 @@ pub struct Capabilities {
     pub buffer_int64_atomics: bool,
     /// `shaderSharedInt64Atomics`: 64-bit integer atomics on threadgroup memory.
     pub shared_int64_atomics: bool,
+    /// `shaderImageInt64Atomics` (`VK_EXT_shader_image_atomic_int64`): a texture atomic's `min` and
+    /// `max` of a `ulong` texel, which Metal gives the Mac GPUs of the family `Apple8` and later.
+    /// Where it is false, a function that holds one is refused, the translator's `ImageAtomics`.
+    pub image_int64_atomics: bool,
     /// `shaderFloat64`: 64-bit floats.
     pub float64: bool,
     /// `shaderMaximalReconvergence`: SIMD groups reconverge maximally, as Metal's do.
@@ -2097,6 +2134,7 @@ impl std::fmt::Debug for Capabilities {
             storage_read_without_format,
             buffer_int64_atomics,
             shared_int64_atomics,
+            image_int64_atomics,
             float64,
             maximal_reconvergence,
             subgroup_uniform_control_flow,
@@ -2130,6 +2168,7 @@ impl std::fmt::Debug for Capabilities {
             .field("storage_read_without_format", storage_read_without_format)
             .field("buffer_int64_atomics", buffer_int64_atomics)
             .field("shared_int64_atomics", shared_int64_atomics)
+            .field("image_int64_atomics", image_int64_atomics)
             .field("float64", float64)
             .field("maximal_reconvergence", maximal_reconvergence)
             .field(
@@ -2391,6 +2430,7 @@ pub(crate) fn decide(device: &Queried) -> Result<Capabilities, BelowFloor> {
             == vk::TRUE,
         buffer_int64_atomics: features.vulkan12.shader_buffer_int64_atomics == vk::TRUE,
         shared_int64_atomics: features.vulkan12.shader_shared_int64_atomics == vk::TRUE,
+        image_int64_atomics: features.image_atomic_int64.shader_image_int64_atomics == vk::TRUE,
         float64: features.core.shader_float64 == vk::TRUE,
         maximal_reconvergence: features.maximal_reconvergence.shader_maximal_reconvergence
             == vk::TRUE,

@@ -2281,11 +2281,12 @@ fn join(core: &Arc<Core>, threads: Threads) {
 }
 
 /// The description of `raw` the translator is made of, with what device creation enables of
-/// `capabilities`: its Vulkan queries, and of the driver-bug rows the three the translator works
+/// `capabilities`: its Vulkan queries, and of the driver-bug rows the four the translator works
 /// around ([`DriverBug::QuantizeToF16`], [`DriverBug::CounterSums`],
-/// [`DriverBug::IntegerBounds`]); no other driver or GPU identity, and no fact measured on one,
-/// applies. `Device::from_queries` makes the translator of it: a buffer argument is the guest's
-/// address of the buffer, a push field, and a texture or a sampler its resource ID.
+/// [`DriverBug::IntegerBounds`], [`DriverBug::LoopBools`]); no other driver or GPU identity, and no
+/// fact measured on one, applies. `Device::from_queries` makes the translator of it: a buffer
+/// argument is the guest's address of the buffer, a push field, and a texture or a sampler its
+/// resource ID.
 ///
 /// # Safety
 ///
@@ -2307,6 +2308,8 @@ unsafe fn description(
                 (capabilities.driver_bugs).contains(&DriverBug::CounterSums);
             description.integer_bounds_misread =
                 (capabilities.driver_bugs).contains(&DriverBug::IntegerBounds);
+            description.loop_bools_misread =
+                (capabilities.driver_bugs).contains(&DriverBug::LoopBools);
             description
         })
         .map_err(Error::translation)
@@ -3024,6 +3027,7 @@ impl Drop for Core {
         // SAFETY: the device is idle; nothing reads the ring.
         let ring_blocks = unsafe { self.ring.destroy(&self.device) };
         let mut owned: Vec<_> = self.arrays.tables.take().collect();
+        let tables = owned.len();
         owned.extend(self.zero_source.take());
         // SAFETY: the device is idle, and nothing made from it is left but these objects.
         let owned = unsafe {
@@ -3044,7 +3048,7 @@ impl Drop for Core {
             self.device.destroy_device(None);
             owned
         };
-        // The ring's, the zero source's and the swizzle table's gauges fall last, once the `VkDevice` is destroyed:
+        // The ring's, the zero source's and the tables' gauges fall last, once the `VkDevice` is destroyed:
         // where the block-maker thread made them, every gauge reads zero only when the teardown
         // has made its last Vulkan call, so a consumer whose last handle dropped in a handler can
         // wait for that before it exits.
@@ -3052,6 +3056,7 @@ impl Drop for Core {
             self.counters.fall(Gauge::Blocks);
         }
         self.counters.fall_by(Gauge::RingBlocks, ring_blocks as u64);
+        self.counters.fall_by(Gauge::IndexTables, tables as u64);
     }
 }
 

@@ -496,6 +496,44 @@ const ROWS: &[Row] = rows! {
         versions: 0..,
         repro: "crates/metal2vulkan-devtools/examples/words_beside_texels_repro/main.rs",
     },
+    // Mesa's Intel driver (ANV): a chip before Xe2 has no 64-bit atomic of a typed surface, so the
+    // driver turns each into one of plain memory at an address the shader computes
+    // (`brw_nir_lower_texel_address`): from the image's address, its pitches, the texel's place and
+    // the view's first layer. The view's level is not among them, so an update through a view of a
+    // later level reaches the first level's texel at the same place, and the later level keeps what it
+    // held. Measured on an Iris Xe of RPL-P at 26.2.6 by the repro: a view of level 0 of a later layer
+    // is right, each view of level 1 wrong; reads and writes that are no atomic keep the level. By the
+    // source 26.3.3 does the same. No other form of the update reaches the texel: an image atomic names
+    // no level of its own, and Vulkan gives no address of an optimal image's texel. So the texture is
+    // refused where a function would update it so.
+    DriverBug {
+        bug: DriverBug::WordAtomicLevels,
+        driver: vk::DriverId::INTEL_OPEN_SOURCE_MESA,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/word_atomic_level_repro.rs",
+    },
+    // Mesa's Intel driver (ANV): its compiler reads a `bool` that a loop carries wrong in two ways,
+    // each on every run. In `brw_opt_cse_defs` a comparison that writes only the flag register is
+    // dropped as a repeat of the last one, and whether the register it compares was written between
+    // is not looked at: a flag used as a condition, worked out anew and used again goes by its old
+    // value the second time (found by others,
+    // https://gitlab.freedesktop.org/mesa/mesa/-/issues/17463). In `brw_from_nir.cpp` the `not` of
+    // an `and`, `or` or `xor` (`nir_op_inot`) reads the inner instruction's sources again at the
+    // place of the `not`: of `c = !a && b; b = a && b; a = !c` the second reads the new `b`.
+    // Measured on an Iris Xe of RPL-P at 26.2.6, each of the repro's two shaders: 4 of 32 words.
+    // The range by reading the source alone: the second stands in 19.1.0, 20.0, 22.0, 23.0, 24.0.9,
+    // 24.2.8, 25.0.7, 26.2.6, 26.3.2 and `main` of 2026-12-28 and not in 19.0.0; the first from
+    // 24.2 on. No fixed driver exists. There every `bool` a loop carries is a 32-bit number
+    // (`DeviceDescription::loop_bools_misread`), which no comparison repeats and no `not` reads
+    // again. By that compiler it takes 0.2 % more instructions, where a Radeon's throughput falls
+    // by 4 to 5 % by RADV's own estimate, so the form is this row's alone.
+    DriverBug {
+        bug: DriverBug::LoopBools,
+        driver: vk::DriverId::INTEL_OPEN_SOURCE_MESA,
+        versions: 0x04c0_1000..,
+        repro: "crates/metal2vulkan-devtools/examples/loop_bools_repro/main.rs",
+        report: "https://gitlab.freedesktop.org/mesa/mesa/-/issues/17463",
+    },
 };
 
 /// The bugs of the rows that apply to a driver of ID `driver` at version `version`, in the table's

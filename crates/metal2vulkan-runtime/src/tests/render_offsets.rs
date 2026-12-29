@@ -105,7 +105,11 @@ mod on_device {
                 &mut full,
                 &mut [Vec::new(), Vec::new(), Vec::new(), Vec::new()],
             ),
-            (&encoder.tables, encoder.facts.nil, [0; 3]),
+            (
+                &encoder.tables,
+                (encoder.facts.nil, &encoder.core.arrays.tables),
+                [0; 3],
+            ),
             [
                 encoder.alpha_test,
                 encoder.viewports.len() as u32,
@@ -114,8 +118,8 @@ mod on_device {
                 encoder.patch_control_points,
             ],
             (
-                || depth_range(&encoder.viewports[0], encoder.raster.clip.clamps()),
-                || [0.0; 4],
+                |at| depth_range(&encoder.viewports[at], encoder.raster.clip.clamps()),
+                |_| [0.0; 4],
             ),
             (&encoder.pass, Some(&encoder.elsewhere())),
             state,

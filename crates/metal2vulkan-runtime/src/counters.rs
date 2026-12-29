@@ -883,6 +883,20 @@ struct Atomics {
     twin_runs: AtomicU64,
 }
 
+/// The gauges [`Gauge::AskingTextures`] sums: a texture one of them counted alone would be read
+/// through a handle by a content made for none of its kind.
+const ASKING: [Gauge; 9] = [
+    Gauge::ChromaTextures,
+    Gauge::TwoPlaneTextures,
+    Gauge::SrgbPlaneTextures,
+    Gauge::ExtendedPlaneTextures,
+    Gauge::XrSrgbTextures,
+    Gauge::CodedTextures,
+    Gauge::SwizzledTextureBuffers,
+    Gauge::R10X6Textures,
+    Gauge::Rg10X12Textures,
+];
+
 impl Counters {
     /// Counters at zero, for a new device.
     pub(crate) fn new() -> Counters {
@@ -1778,8 +1792,10 @@ impl Counters {
         self.atomics.twin_runs.load(Relaxed)
     }
 
-    /// One more live resource of `gauge`'s kind.
+    /// One more live resource of `gauge`'s kind, none of which asks
+    /// ([`rise_asking`](Self::rise_asking)).
     pub(crate) fn rise(&self, gauge: Gauge) {
+        debug_assert!(!ASKING.contains(&gauge), "`rise_asking` counts these");
         self.atomics.gauges[gauge].fetch_add(1, Relaxed);
     }
 
@@ -1809,7 +1825,24 @@ impl Counters {
 
     /// One fewer live resource of `gauge`'s kind.
     pub(crate) fn fall(&self, gauge: Gauge) {
+        debug_assert!(!ASKING.contains(&gauge), "`fall_asking` counts these");
         self.atomics.gauges[gauge].fetch_sub(1, Relaxed);
+    }
+
+    /// One more live texture that `gauge` counts, of a kind only a content made for it reads as
+    /// Metal does, where a function may reach it through a handle: [`Gauge::AskingTextures`]
+    /// counts it too.
+    pub(crate) fn rise_asking(&self, gauge: Gauge) {
+        debug_assert!(ASKING.contains(&gauge), "a kind that asks");
+        self.rise(Gauge::AskingTextures);
+        self.atomics.gauges[gauge].fetch_add(1, Relaxed);
+    }
+
+    /// One fewer that [`rise_asking`](Self::rise_asking) counted.
+    pub(crate) fn fall_asking(&self, gauge: Gauge) {
+        debug_assert!(ASKING.contains(&gauge), "a kind that asks");
+        self.atomics.gauges[gauge].fetch_sub(1, Relaxed);
+        self.fall(Gauge::AskingTextures);
     }
 
     /// `amount` more of `gauge`'s kind: bytes, for [`Gauge::SpilledBytes`] and the idle bytes.
@@ -3514,15 +3547,14 @@ counted! {
     /// Dispatches and draws that ran a content lowered for a 4:2:2 texture
     /// ([`chroma_contents`](Self::chroma_contents)). No Metal counterpart.
     chroma_launches: u64 = ChromaLaunches,
-    /// Contents lowered for a texture of a format Metal holds in two planes (`YCBCR10_420_2P`,
-    /// `RGB10_420_2P`, `YCBCR8_420_2P`, `RGB8_420_2P`, `RGB8_444_2P`, `YCBCR8_444_2P`,
-    /// `RGB10A8_2P_XR10`), whose second plane is its element of set 2: a compute or render
-    /// state's content made at the first dispatch or draw that binds one at a slot its functions
-    /// read, or that may reach one through a handle while one lives on the device
-    /// (`LoweringInputs::two_plane_slots`, `LoweringInputs::two_plane_handles`), each a
-    /// translation and its pipelines' compiles at encode, counted also in
-    /// [`translations_at_encode`](Self::translations_at_encode). No Metal counterpart: Metal's
-    /// functions read the format's planes directly.
+    /// Contents lowered for a texture of a format Metal holds in two planes (the formats
+    /// `metal::format::plane_formats` holds as their planes and `RGB10A8_2P_XR10`), whose second
+    /// plane is its element of set 2: a compute or render state's content made at the first
+    /// dispatch or draw that binds one at a slot its functions read, or that may reach one through
+    /// a handle while one lives on the device (`LoweringInputs::two_plane_slots`,
+    /// `LoweringInputs::two_plane_handles`), each a translation and its pipelines' compiles at
+    /// encode, counted also in [`translations_at_encode`](Self::translations_at_encode). No Metal
+    /// counterpart: Metal's functions read the format's planes directly.
     two_plane_contents: u64 = TwoPlaneContents,
     /// Dispatches and draws that ran a content lowered for a texture held in two planes
     /// ([`two_plane_contents`](Self::two_plane_contents)). No Metal counterpart.
@@ -4285,6 +4317,11 @@ counted! {
     /// is released and its work retired: at most 4,096 of textures of 9 to 15 levels, and 32,760 of
     /// textures of two ([`Limit::LevelElements`](crate::Limit::LevelElements)).
     level_elements: u64 = LevelElements,
+    /// The device's tables by the index of a resource ID, 256 KiB each: the texture buffers'
+    /// swizzles, the textures' levels and the `RG32Uint` textures' 64-bit views, each made at the
+    /// first launch of a function that looks one up, or with the first texture buffer read through a
+    /// swizzle, and living as long as the device. No Metal counterpart.
+    index_tables: u64 = IndexTables,
     /// `VkPipeline`s.
     pipelines: u64 = Pipelines,
     /// Compiled kernels: each the translation of one compute pipeline content (its descriptor's
@@ -4738,6 +4775,22 @@ counted! {
     /// crate alone: while any lives, a draw or dispatch of a stage that reaches a `float`
     /// colour texture through a handle runs such a content (`Kinds::maps`).
     () => CodedTextures,
+    /// The textures and views of `RGB10A8_2P_XR10` held in two planes that shaders may read through
+    /// an index of their own, read inside the crate alone: they, [`CodedTextures`](Self::CodedTextures)
+    /// and [`XrSrgbTextures`](Self::XrSrgbTextures) are those past whose edge the device blends a
+    /// border in as a code.
+    () => ExtendedPlaneTextures,
+    /// The textures of every kind that asks a content of its own of a function that reaches one
+    /// through a handle, once for each kind: 4:2:2 ones, those held in two planes, of an `_sRGB`
+    /// format or of extended-range codes there, `XrSrgbTextures`, `CodedTextures`, the padded 10-bit
+    /// planes and the texture buffers with a swizzle. Read inside the crate alone: while none lives,
+    /// a draw or dispatch looks at none of their gauges (`Kinds::asked`).
+    () => AskingTextures,
+    /// The sampler states with an address mode that reads the border, read inside the crate alone:
+    /// while one lives beside a texture of the three kinds above, a draw or dispatch of a stage
+    /// that may sample through a handle's sampler (`PipelineInterface::handle_samplers`) runs the
+    /// content lowered under `LoweringInputs::extended_borders`.
+    () => BorderSamplers,
     /// The textures over Managed buffers' device copies in images of their own, live or
     /// released with a copy back owed (`crate::over::ManagedOvers`'s entries), read inside the
     /// crate alone: while there are none, a draw that reaches a Managed buffer looks at no

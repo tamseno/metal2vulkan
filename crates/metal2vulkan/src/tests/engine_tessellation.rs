@@ -278,8 +278,7 @@ fn control_points_and_patch_inputs_are_pulled() {
 /// A function that states no count of control points (the owned fixture
 /// `engine/patch_control_point_open`, `[[patch(quad)]]`) has the draw's: its interface states none,
 /// it reads the count and the elements the control stage hands, and its own push fields start past
-/// that stage's. Made for indirect command buffers, whose commands' records hold no count, it is
-/// refused.
+/// that stage's. Made for indirect command buffers it has its command's, and the same interface.
 #[test]
 fn a_patch_without_a_count_has_the_draw_s() {
     const ENTRY: &str = "patch_control_point_open";
@@ -328,17 +327,11 @@ fn a_patch_without_a_count_has_the_draw_s() {
             &mut meter(),
             SPIRV_WORDS,
         );
-        match commands {
-            Err(Error::Unsupported(u)) => assert_eq!(
-                (u.feature, u.cause),
-                (
-                    Feature::Tessellation,
-                    Some(Cause::Tessellation(TessellationCause::UncountedPatch))
-                ),
-                "{stem}"
-            ),
-            other => panic!("{stem}: {:?}", other.map(|_| ())),
-        }
+        let commands = commands.unwrap_or_else(|e| panic!("{stem}: for commands: {e}"));
+        assert_eq!(
+            commands.interface.tessellation, a.interface.tessellation,
+            "{stem}: for commands"
+        );
     }
 }
 
@@ -479,8 +472,7 @@ fn a_control_point_attribute_on_a_constant_layout_reads_its_one_element() {
 
 /// A post-tessellation attribute whose step its input has no element for is refused by that
 /// structure: `tess_triangle_points` with its control points' layout stepping per patch, or its
-/// patch's `tint` layout stepping per vertex, is `AttributeStep`, and with the tint's layout
-/// stepping per instance at a rate of 2, `InstanceStepRate`.
+/// patch's `tint` layout stepping per vertex, is `AttributeStep`.
 #[test]
 fn a_patch_attribute_s_step_its_input_does_not_take_names_its_cause() {
     let bc = fixture();
@@ -504,12 +496,6 @@ fn a_patch_attribute_s_step_its_input_does_not_take_names_its_cause() {
             1,
             TessellationCause::AttributeStep,
         ),
-        (
-            1,
-            VertexStepFunction::PerInstance,
-            2,
-            TessellationCause::InstanceStepRate,
-        ),
     ] {
         let mut d = descriptor();
         let l = d.layouts.get_mut(&layout).expect("layout");
@@ -530,6 +516,37 @@ fn a_patch_attribute_s_step_its_input_does_not_take_names_its_cause() {
                 other => panic!("{stem}: layout {layout} {step:?}: {:?}", other.map(|_| ())),
             }
         }
+    }
+}
+
+/// A patch attribute whose layout steps per instance reads element `base + (instance - base) /
+/// rate`: `tess_triangle_points` with its patch's `tint` layout so stepping at a rate of 3 divides
+/// by it and reads the base instance the control stage hands on, at a rate of 1 does neither, and
+/// passes L3 at both.
+#[test]
+fn a_patch_attribute_steps_by_instance_at_any_rate() {
+    let bc = fixture();
+    let classes = BTreeMap::from([
+        (0, IoNumeric::Float),
+        (1, IoNumeric::Float),
+        (2, IoNumeric::Uint),
+        (5, IoNumeric::Float),
+    ]);
+    let (with, _) = profiles();
+    for (stem, p) in &with {
+        let divisions = [1, 3].map(|rate| {
+            let mut d = descriptor();
+            let l = d.layouts.get_mut(&1).expect("layout");
+            l.step_function = VertexStepFunction::PerInstance;
+            l.step_rate = rate;
+            let proj = patch_fetch_projection(Some(&d), &classes).expect("projection");
+            let a = compile(&bc, "tess_triangle_points", p, Some(proj))
+                .unwrap_or_else(|e| panic!("{stem}: rate {rate}: {e}"));
+            let (_, words) =
+                link_and_validate(&a, p).unwrap_or_else(|e| panic!("{stem}: rate {rate}: {e}"));
+            instructions(&words, crate::spv::Op::UDiv).len()
+        });
+        assert_eq!(divisions[1], divisions[0] + 1, "{stem}");
     }
 }
 

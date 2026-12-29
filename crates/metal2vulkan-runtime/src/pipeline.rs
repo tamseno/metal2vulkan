@@ -73,6 +73,7 @@ use crate::encoder::{
 use crate::error::{Error, Gap, KernelInputKind, Refusal};
 use crate::fault::{Held, HeldKernel, PipelinePart};
 use crate::hazard::Access;
+use crate::index_tables::IndexTable;
 use crate::kernel_map::{
     bound_slots, under_bindings, Chroma, Handles, KernelKey, MadeFor, MEMO_ENTRIES,
 };
@@ -80,7 +81,7 @@ use crate::last_used::{take_idle, LastUsed};
 use crate::made::Made;
 use crate::reaper::{Free, Job};
 use crate::ring::CHUNK;
-use crate::sampler::{canonical, constexpr_notes, hold_constexpr, release_constexpr};
+use crate::sampler::{canonical, constexpr_notes, hold_constexpr, release_constexpr, Uses};
 use crate::stage::{Create, Heavy};
 use crate::state_ids::{self, PipelineStateId, PipelineStateIdRefused, StateId};
 use crate::times::host_time;
@@ -360,6 +361,9 @@ pub(crate) fn writes_no_more<S: PartialEq>(
         })
 }
 
+/// The border sampler array, of a plain use's samplers with another border colour.
+const BORDER_ARRAY: usize = 3;
+
 /// The sampler array of a constexpr sampler's use: 0 plain, 1 comparison, 2 integer texture.
 fn sampler_array(sampler: &CombinedSampler) -> usize {
     match (sampler.compare, sampler.integer) {
@@ -435,14 +439,19 @@ fn constexpr_uses(
     uses: &[(usize, CombinedSampler)],
     at: usize,
     gap: fn() -> Error,
-) -> Result<[Option<metal2vulkan::vk::SamplerDesc>; 3], Error> {
-    let mut held = [None; 3];
+) -> Result<Uses<metal2vulkan::vk::SamplerDesc>, Error> {
+    let mut held = Uses::default();
     for (_, sampler) in uses.iter().filter(|(place, _)| *place == at) {
         let desc = sampler
             .constexpr_sampler(profile)
             .map_err(Error::translation)?
             .ok_or_else(gap)?;
         held[sampler_array(sampler)] = Some(canonical(desc));
+        // Beside a plain use's, the sampler of another border colour at the same index.
+        let border = (sampler.constexpr_border_sampler(profile)).map_err(Error::translation)?;
+        if let Some(border) = border {
+            held[BORDER_ARRAY] = Some(canonical(border));
+        }
     }
     Ok(held)
 }
@@ -1030,6 +1039,11 @@ pub(crate) struct Interface {
     /// (`PipelineInterface::handle_texel_reads`): while one that reads through a swizzle lives on
     /// the device, a dispatch runs the content lowered under `LoweringInputs::texel_swizzles`.
     pub(crate) handle_texel_reads: bool,
+    /// Whether the kernel may sample a colour texture through a sampler it reaches through a handle
+    /// (`PipelineInterface::handle_samplers`): while a sampler state that reads a border lives
+    /// beside an extended-range texture, a dispatch runs the content lowered under
+    /// `LoweringInputs::extended_borders`.
+    pub(crate) handle_samplers: bool,
     /// Whether the kernel reads set 1, the texture and sampler arrays ([`reads_arrays`]): its
     /// pipeline's bind binds set 1 first where its command buffer has not.
     pub(crate) arrays: bool,
@@ -1080,6 +1094,9 @@ pub(crate) struct Interface {
     /// Those of them that ask something of a bound texture beside its ID and its format's word
     /// ([`of_textures`]).
     pub(crate) texture_fields: Vec<Field>,
+    /// The device's tables whose addresses are among them, a bit each (`IndexTable::bit`,
+    /// [`tables_of`]).
+    pub(crate) tables: u8,
     /// The bytes of each invocation's slot in the kernel's private arena
     /// (`RuntimeFact::PrivateArena`), where its private memory passes the translator's floor: a
     /// dispatch of it takes the runtime's arena (`crate::arena`, [`FieldValue::PrivateArena`]).
@@ -1123,6 +1140,8 @@ impl Interface {
             reads: self.handle_float_images,
             writes: self.handle_float_writes,
             texels: self.handle_texel_reads,
+            samplers: self.handle_samplers,
+            border: true,
         }
     }
 }
@@ -1307,6 +1326,14 @@ pub(crate) enum FieldValue {
     /// levels of the texture bound at the slot, 0 where none is (`PushField::TextureLevelBase`);
     /// the dispatch or the draw holds the texture's run first.
     TextureLevelBase(u32),
+    /// A `u32`: the first element of the run of the same array that holds the 64-bit views of the
+    /// levels of the `RG32Uint` texture bound at the slot, 0 where none is
+    /// (`PushField::TextureWordBase`): a slot whose `ulong` texels a texture atomic updates, held
+    /// likewise.
+    TextureWordBase(u32),
+    /// Four `u32`s: the address of the first texel of the texture buffer bound at the slot, its
+    /// width in texels and 0; zeros where none is (`PushField::TexelBufferMemory`).
+    TexelBufferMemory(u32),
     /// A `u32`: the sampler index the consumer gave the constexpr sampler at this place of the
     /// state's numbered samplers (a render state's: the vertex function's, then the fragment
     /// function's).
@@ -1347,8 +1374,9 @@ pub(crate) enum FieldValue {
     /// the control stage of a state with `tessellationFactorScaleEnabled` reads it
     /// (`metal2vulkan::bind::tessellation_factor_scale`).
     TessellationFactorScale,
-    /// An `f32`: a patch command's own factor scale, as the control stage of a state made for
-    /// indirect command buffers reads it: a direct draw's is 1.
+    /// A `u32`: the word of a patch command's own factor scale and count of control points
+    /// (`IndirectDrawLayout::patch_word`), as the control stage of a state made for indirect command
+    /// buffers reads it: a direct draw's scale is 1.
     CommandFactorScale,
     /// A `u32`: a patch draw's `numberOfPatchControlPoints`, from 1 to 32, which the control stage
     /// of a post-tessellation vertex function that states no count of control points reads.
@@ -1397,6 +1425,9 @@ pub(crate) enum FieldValue {
     /// `PushField::HandleLevels`); the dispatch or the draw names in it first the levels of each
     /// texture the function may reach through a handle (`TextureObject::name_levels`).
     HandleLevels,
+    /// A `u64`: the address of the device's table of the 64-bit views of the textures' levels
+    /// (`crate::index_tables`, `PushField::HandleWords`), in which those views are named likewise.
+    HandleWords,
     /// A `u32`: the viewports the render encoder set (`setViewports:count:`, at least 1), at or
     /// past which a vertex function's `[[viewport_array_index]]` stores `ViewportIndex` 0
     /// (`PushField::ViewportCount`).
@@ -1409,6 +1440,10 @@ pub(crate) enum FieldValue {
     /// that of the one the draw records, which a viewport twin's vertex function folds into its
     /// position (`PushField::ViewportFold`, `crate::RenderPipelineState::folded`).
     ViewportFold,
+    /// Those of every viewport the encoder set, 32 bytes each, `[DepthRangeFold, ViewportFold]`,
+    /// for a twin's vertex function that writes `[[viewport_array_index]]`
+    /// (`PushField::ViewportFolds`), in its parameter block.
+    ViewportFolds,
     /// A `u64`: the address of the execution range the vertex function of a state made for
     /// indirect command buffers tests its command against (`PushField::IndirectRange`): the
     /// ring's range of every command (`Ring::whole`) for a direct draw and an execution over a
@@ -2414,6 +2449,7 @@ pub(crate) fn interface(
                 }
                 (PushField::TexelSwizzles, _) => FieldValue::TexelSwizzles,
                 (PushField::HandleLevels, _) => FieldValue::HandleLevels,
+                (PushField::HandleWords, _) => FieldValue::HandleWords,
                 (
                     PushField::TextureRows(SlotRef {
                         stage: Stage::Kernel,
@@ -2426,6 +2462,9 @@ pub(crate) fn interface(
             };
             fields.push(Field { place, value });
         }
+    }
+    for (slot, asked) in &mut usages {
+        *asked |= updates((fields.iter()).map(|field| field.value), *slot);
     }
     // A command's kernel reaches its buffers at the addresses its record holds.
     let records = (fields.iter()).any(|field| matches!(field.value, FieldValue::IndirectRecords));
@@ -2541,6 +2580,7 @@ pub(crate) fn interface(
         handle_float_images: translated.handle_float_images,
         handle_float_writes: translated.handle_float_writes,
         handle_texel_reads: translated.handle_texel_reads,
+        handle_samplers: translated.handle_samplers,
         arrays: reads_arrays(&pipeline.layout.sets),
         planes: reads_second_planes(&pipeline.layout.sets),
         writes_unbound: translated.writes_unbound_resources || writes_records,
@@ -2563,6 +2603,7 @@ pub(crate) fn interface(
         stage_in_region: (fields.iter())
             .any(|field| matches!(field.value, FieldValue::StageInRegion)),
         texture_fields: of_textures(&fields),
+        tables: tables_of(fields.iter().map(|field| field.value)),
         fields,
         constants,
         words,
@@ -2604,6 +2645,17 @@ pub(crate) fn masks_of(fields: &[Field], uniforms: &[(u32, u64)]) -> Vec<(u32, u
     masks
 }
 
+/// The device's tables whose addresses are among `values`, the values of a function's or a state's
+/// pushed words: a bit each (`IndexTable::bit`).
+pub(crate) fn tables_of(values: impl Iterator<Item = FieldValue>) -> u8 {
+    values.fold(0, |tables, value| match value {
+        FieldValue::TexelSwizzles => tables | IndexTable::TexelSwizzles.bit(),
+        FieldValue::HandleLevels => tables | IndexTable::HandleLevels.bit(),
+        FieldValue::HandleWords => tables | IndexTable::HandleWords.bit(),
+        _ => tables,
+    })
+}
+
 /// Those of `fields` a dispatch looks at a bound texture for before it runs: a bicubic sample's
 /// word, whose texture may be refused, and the levels and the run of level elements, of a slot's
 /// texture and of those it may reach through a handle.
@@ -2614,7 +2666,9 @@ pub(crate) fn of_textures(fields: &[Field]) -> Vec<Field> {
             FieldValue::BicubicTexels(_)
                 | FieldValue::TextureLevels(_)
                 | FieldValue::TextureLevelBase(_)
+                | FieldValue::TextureWordBase(_)
                 | FieldValue::HandleLevels
+                | FieldValue::HandleWords
         )
     };
     fields.iter().filter(asks).copied().collect()
@@ -2772,6 +2826,10 @@ pub(crate) fn slot_value(
         PushField::TextureLevelBase(slot) => {
             (slot, SlotClass::Texture, FieldValue::TextureLevelBase)
         }
+        PushField::TextureWordBase(slot) => (slot, SlotClass::Texture, FieldValue::TextureWordBase),
+        PushField::TexelBufferMemory(slot) => {
+            (slot, SlotClass::Texture, FieldValue::TexelBufferMemory)
+        }
         _ => return None,
     };
     (slot.class == class).then(|| (slot.stage, value(slot.index)))
@@ -2800,6 +2858,19 @@ pub(crate) fn slot_usage(slot: &TextureSlot) -> TextureUsage {
         (false, _) => TextureUsage::SHADER_READ,
         (true, false) => TextureUsage::SHADER_WRITE,
         (true, true) => TextureUsage::SHADER_READ | TextureUsage::SHADER_WRITE,
+    }
+}
+
+/// The usage the texture at slot `slot` takes beside [`slot_usage`]'s where a function whose pushed
+/// words are `fields` updates its `ulong` texels: `ShaderAtomic`, which alone gives a texture the
+/// 64-bit views a texture atomic reaches them through. A texture buffer's are updated in its buffer's
+/// memory and ask none, as Metal takes them.
+pub(crate) fn updates(fields: impl Iterator<Item = FieldValue>, slot: u32) -> TextureUsage {
+    let mut held =
+        fields.filter(|field| matches!(field, FieldValue::TextureWordBase(of) if *of == slot));
+    match held.next() {
+        Some(_) => TextureUsage::SHADER_ATOMIC,
+        None => TextureUsage::empty(),
     }
 }
 

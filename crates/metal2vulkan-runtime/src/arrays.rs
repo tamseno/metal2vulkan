@@ -68,9 +68,10 @@ pub(crate) type Sampled = (vk::ImageView, vk::ImageLayout);
 pub(crate) const SAMPLED_BINDING: u32 = 0;
 /// The binding of the storage-texture array.
 pub(crate) const STORAGE_BINDING: u32 = 1;
-/// The binding of the first sampler array; the plain, comparison and integer-texture arrays
-/// follow in that order.
-pub(crate) const FIRST_SAMPLER_BINDING: u32 = 2;
+/// The binding of each sampler array: the plain, the comparison, the integer-texture and the
+/// border one, whose elements are the plain ones with another border colour
+/// (`SamplerUse::with_other_border`).
+pub(crate) const SAMPLER_BINDINGS: [u32; SAMPLER_ARRAYS as usize] = [2, 3, 4, 7];
 /// The binding of the uniform texel-buffer array: the texture buffers shaders read.
 pub(crate) const UNIFORM_TEXELS_BINDING: u32 = 5;
 /// The binding of the storage texel-buffer array: the texture buffers shaders write.
@@ -92,27 +93,19 @@ pub(crate) const PLANE_NULL: u32 = 0;
 
 /// The element list of an index's every element at its array's default.
 const DEFAULTS: [(usize, Option<vk::Sampler>); SAMPLER_ARRAYS as usize] =
-    [(0, None), (1, None), (2, None)];
+    [(0, None), (1, None), (2, None), (3, None)];
 
 /// Set 1's bindings, each its binding, descriptor type and count: the arrays a kernel's layout
 /// names under the identity domains, which every pipeline's layout takes from this set. Shaders
 /// declare the arrays unsized, and the set's layout holds [`layout_counts`] elements: more in the
 /// sampled-texture array with the second elements, in the storage-texture array its level
 /// elements, and in each sampler array its variants'.
-pub(crate) const BINDINGS: [(u32, vk::DescriptorType, u32); 7] = [
+pub(crate) const BINDINGS: [(u32, vk::DescriptorType, u32); 8] = [
     (SAMPLED_BINDING, vk::DescriptorType::SAMPLED_IMAGE, TEXTURES),
     (STORAGE_BINDING, vk::DescriptorType::STORAGE_IMAGE, TEXTURES),
-    (FIRST_SAMPLER_BINDING, vk::DescriptorType::SAMPLER, SAMPLERS),
-    (
-        FIRST_SAMPLER_BINDING + 1,
-        vk::DescriptorType::SAMPLER,
-        SAMPLERS,
-    ),
-    (
-        FIRST_SAMPLER_BINDING + 2,
-        vk::DescriptorType::SAMPLER,
-        SAMPLERS,
-    ),
+    (SAMPLER_BINDINGS[0], vk::DescriptorType::SAMPLER, SAMPLERS),
+    (SAMPLER_BINDINGS[1], vk::DescriptorType::SAMPLER, SAMPLERS),
+    (SAMPLER_BINDINGS[2], vk::DescriptorType::SAMPLER, SAMPLERS),
     (
         UNIFORM_TEXELS_BINDING,
         vk::DescriptorType::UNIFORM_TEXEL_BUFFER,
@@ -123,6 +116,7 @@ pub(crate) const BINDINGS: [(u32, vk::DescriptorType, u32); 7] = [
         vk::DescriptorType::STORAGE_TEXEL_BUFFER,
         TEXTURES,
     ),
+    (SAMPLER_BINDINGS[3], vk::DescriptorType::SAMPLER, SAMPLERS),
 ];
 
 /// No Metal counterpart: the class of a texture or sampler index, which sets the range its grants
@@ -643,7 +637,7 @@ impl Arrays {
                 _ => None,
             };
             if displaced {
-                (self.tables).write(IndexTable::HandleLevels, index, 0);
+                self.unname(index);
             }
             elements.texels = texels.or(displaced.then_some([vk::BufferView::null(); 2]));
             // SAFETY: the caller's contract; the texture owns the index, and the lock is held.
@@ -684,7 +678,7 @@ impl Arrays {
             let null = vk::ImageView::null();
             elements = Elements::texture(None, Some(null), Some(NULL_SAMPLED));
             elements.plane = self.plane_set().map(|set| (set, NULL_SAMPLED));
-            (self.tables).write(IndexTable::HandleLevels, index, 0);
+            self.unname(index);
         }
         elements.texels = Some(views);
         (self.tables).write(IndexTable::TexelSwizzles, index, swizzle.0);
@@ -777,7 +771,7 @@ impl Arrays {
             let mut elements = Elements::texture(None, Some(null), second.then_some(NULL_SAMPLED));
             elements.plane = self.plane_set().map(|set| (set, NULL_SAMPLED));
             elements.texels = texels.then_some([vk::BufferView::null(); 2]);
-            (self.tables).write(IndexTable::HandleLevels, index, 0);
+            self.unname(index);
             // SAFETY: the caller's contract; the lock is held, so no object is placed there
             // before its elements are null.
             unsafe { self.write(device, index, &elements) };
@@ -1163,18 +1157,31 @@ impl Arrays {
         }
     }
 
-    /// Names the run of level elements of the texture of `owner` at `index` in the textures' level
-    /// table, as `entry`, where the texture still owns the index. The entry goes as the texture
-    /// vacates the index, or as another object displaces it there.
+    /// Names a run of level elements of the texture of `owner` at `index` in `table`, the textures'
+    /// level table or that of their 64-bit views, as `entry`, where the texture still owns the
+    /// index. The entry goes as the texture vacates the index, or as another object displaces it
+    /// there.
     ///
     /// The run stays the texture's until then, and no pending work reads the entry but by a level
     /// of a texture no program declared: the texture takes its entry at the first launch that may
     /// read it.
-    pub(crate) fn name_levels(&self, (index, owner): (u32, Owner), entry: HandleLevels) {
+    pub(crate) fn name_levels(
+        &self,
+        table: IndexTable,
+        (index, owner): (u32, Owner),
+        entry: HandleLevels,
+    ) {
         let grants = lock(&self.grants);
         if grants.owns(IndexClass::Texture, index, owner) {
-            (self.tables).write(IndexTable::HandleLevels, index, entry.0);
+            (self.tables).write(table, index, entry.0);
         }
+    }
+
+    /// Clears what [`name_levels`](Self::name_levels) wrote of `index`, whose texture leaves it. The
+    /// caller holds the grants' lock.
+    fn unname(&self, index: u32) {
+        (self.tables).write(IndexTable::HandleLevels, index, 0);
+        (self.tables).write(IndexTable::HandleWords, index, 0);
     }
 
     /// The texture of `levels` levels whose run is at `first` goes: each of its elements is null
@@ -1337,11 +1344,11 @@ impl Arrays {
     }
 
     /// Writes elements at `index` of the sampler arrays, each `(array, sampler)`, an array listed
-    /// once at most, the array 0 plain, 1 comparison and 2 integer texture: the array's default
-    /// where the sampler is `None`. An element that holds that sampler already is not written: an
-    /// equal sampler state, whose create infos share the device's `VkSampler`s, placed at the index
-    /// of one that pending work still reads writes nothing. The elements not listed are left as
-    /// they are.
+    /// once at most, the array 0 plain, 1 comparison, 2 integer texture and 3 border: the array's
+    /// default where the sampler is `None`. An element that holds that sampler already is not
+    /// written: an equal sampler state, whose create infos share the device's `VkSampler`s, placed
+    /// at the index of one that pending work still reads writes nothing. The elements not listed
+    /// are left as they are.
     ///
     /// # Safety
     ///
@@ -1355,7 +1362,7 @@ impl Arrays {
         index: u32,
         elements: &[(usize, Option<vk::Sampler>)],
     ) {
-        let defaults = [self.plain, self.compare, self.plain];
+        let defaults = [self.plain, self.compare, self.plain, self.plain];
         let mut all = lock(&self.samplers);
         let held = &mut all[index as usize];
         let mut infos = [[vk::DescriptorImageInfo::default(); 1]; SAMPLER_ARRAYS as usize];
@@ -1379,7 +1386,7 @@ impl Arrays {
         for ((slot, array), info) in writes.iter_mut().zip(arrays).zip(&infos) {
             *slot = write(
                 self.set,
-                FIRST_SAMPLER_BINDING + array,
+                SAMPLER_BINDINGS[array as usize],
                 vk::DescriptorType::SAMPLER,
                 info,
             )
@@ -1526,7 +1533,7 @@ impl Made {
         }
         // Each binding's elements: Vulkan adds up the sizes of one type.
         let counts = layout_counts(fetch_elements);
-        let sizes: [_; 7] = std::array::from_fn(|index| vk::DescriptorPoolSize {
+        let sizes: [_; BINDINGS.len()] = std::array::from_fn(|index| vk::DescriptorPoolSize {
             ty: BINDINGS[index].1,
             descriptor_count: counts[index],
         });
@@ -1587,7 +1594,7 @@ impl Made {
             grants: Mutex::new(grants),
             tables: IndexTables::default(),
             samplers: Mutex::new(
-                vec![[plain, compare, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
+                vec![[plain, compare, plain, plain]; SAMPLER_ELEMENTS as usize].into_boxed_slice(),
             ),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             calls: Mutex::new(Vec::new()),
@@ -1650,10 +1657,10 @@ pub(crate) fn buffer_bindings(count: u32) -> Vec<vk::DescriptorSetLayoutBinding<
 
 /// Runs `f` with set 1's layout, `counts` elements in each binding of [`BINDINGS`].
 pub(crate) fn with_arrays_layout<R>(
-    counts: [u32; 7],
+    counts: [u32; 8],
     f: impl FnOnce(&vk::DescriptorSetLayoutCreateInfo) -> R,
 ) -> R {
-    let bindings: [_; 7] = std::array::from_fn(|index| {
+    let bindings: [_; 8] = std::array::from_fn(|index| {
         let (binding, ty, _) = BINDINGS[index];
         vk::DescriptorSetLayoutBinding::default()
             .binding(binding)
@@ -1811,20 +1818,20 @@ const NULL_SAMPLED: Sampled = (
 /// array's [`SAMPLED_ELEMENTS`] and its `fetch` elements past them, the storage-texture array's level elements past its textures,
 /// each sampler array's [`SAMPLER_ELEMENTS`], its variant elements past the [`SAMPLERS`] a
 /// pipeline's layout names.
-pub(crate) fn layout_counts(fetch: u32) -> [u32; 7] {
+pub(crate) fn layout_counts(fetch: u32) -> [u32; 8] {
     let mut counts = BINDINGS.map(|(_, _, count)| count);
     counts[SAMPLED_BINDING as usize] = SAMPLED_ELEMENTS + fetch;
     counts[STORAGE_BINDING as usize] = TEXTURES + LEVEL_ELEMENTS;
-    for array in 0..SAMPLER_ARRAYS {
-        counts[(FIRST_SAMPLER_BINDING + array) as usize] = SAMPLER_ELEMENTS;
+    for binding in SAMPLER_BINDINGS {
+        counts[binding as usize] = SAMPLER_ELEMENTS;
     }
     counts
 }
 
 /// Writes every element of `set` its default: a null descriptor in each texture and texel-buffer
 /// array, the sampled-texture array's second elements and the storage-texture array's level
-/// elements among them, `plain` in the plain and integer-texture sampler arrays and `compare` in
-/// the comparison array.
+/// elements among them, `plain` in the plain, integer-texture and border sampler arrays and
+/// `compare` in the comparison array.
 ///
 /// # Safety
 ///
@@ -1866,19 +1873,25 @@ unsafe fn fill(
         ),
         write(
             set,
-            FIRST_SAMPLER_BINDING,
+            SAMPLER_BINDINGS[0],
             vk::DescriptorType::SAMPLER,
             &plains,
         ),
         write(
             set,
-            FIRST_SAMPLER_BINDING + 1,
+            SAMPLER_BINDINGS[1],
             vk::DescriptorType::SAMPLER,
             &compares,
         ),
         write(
             set,
-            FIRST_SAMPLER_BINDING + 2,
+            SAMPLER_BINDINGS[2],
+            vk::DescriptorType::SAMPLER,
+            &plains,
+        ),
+        write(
+            set,
+            SAMPLER_BINDINGS[3],
             vk::DescriptorType::SAMPLER,
             &plains,
         ),

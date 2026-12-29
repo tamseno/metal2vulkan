@@ -8,7 +8,7 @@
 //! dispatch, the addresses of its buffers, its threadgroup memory lengths and its stage-in region,
 //! and the word of its pipeline state. What they do not hold is the CPU's
 //! (`crate::command_states`): a command's barrier, and of a dispatch its strides and its
-//! imageblock's size; and that a function gives a dispatch a barrier is known of the buffer's
+//! imageblock's size; and that a function gives a command a barrier is known of the buffer's
 //! commands together (`crate::command_functions`). The [`CommandRecords`] keeps all of it as it was
 //! when the copy was encoded.
 
@@ -74,7 +74,8 @@ pub struct CommandRecord {
     /// function gave the command an ID the program kept past its state, or one of an earlier
     /// process. The record keeps such a number until the command is given another state or reset.
     pub render_pipeline_state_id: u64,
-    /// `setBarrier`.
+    /// `setBarrier`. Which command a function gave one only the GPU knew, so every command of a
+    /// buffer that such a function may have written has one.
     pub barrier: bool,
 }
 
@@ -113,12 +114,14 @@ pub enum RecordedDraw {
         /// `baseInstance`.
         base_instance: u32,
     },
-    /// `drawPatches:...` or `drawIndexedPatches:...`. A record holds neither the control points per
-    /// patch nor the factors' instance stride. The factor scale a function encoded is not reported;
+    /// `drawPatches:...` or `drawIndexedPatches:...`. A record does not hold the factors' instance
+    /// stride. The factor scale a function encoded is not reported;
     /// a draw whose scale draws no patch holds no instances. Of a buffer that holds both kinds of
     /// patch draw it does not hold which this is either: `control_point_indices` is then what an
     /// indexed patch draw last wrote there.
     Patches {
+        /// `numberOfPatchControlPoints`, from 1 to 32.
+        number_of_patch_control_points: u32,
         /// `patchStart`.
         patch_start: u32,
         /// `patchCount`.
@@ -476,7 +479,9 @@ impl CommandRecords {
             });
         }
         let indexed = self.draws.holds(CommandDraw::IndexedPatches);
+        let points = IndirectDrawLayout::patch_points(word(record, layout.factor_scale()));
         Some(RecordedDraw::Patches {
+            number_of_patch_control_points: points,
             patch_start: word(record, draw + 8),
             patch_count: count,
             instance_count: word(record, draw + 4),

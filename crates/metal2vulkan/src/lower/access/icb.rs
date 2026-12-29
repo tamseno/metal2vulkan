@@ -52,11 +52,11 @@
 //!   draw's, and, in the index token's place, the
 //!   tessellation factors' Metal address and the patch indices' (0 for the null pointer), which an
 //!   execution pushes where the pipeline's control stage reads them, each patch one control point
-//!   of a patch list as a direct patch draw's. The control-point count is not read: the function's
-//!   own `[[patch(_, N)]]` count is what Metal draws, and a function that states none is made for no
-//!   indirect command buffer (`TessellationCause::UncountedPatch`). Neither is the factors' instance stride, read
-//!   only under a per-instance factor step function, which the runtime refuses at the pipeline
-//!   state. The factor scale, which Metal multiplies the factors by whatever the pipeline state's
+//!   of a patch list as a direct patch draw's. The control-point count lies in the word of the factor
+//!   scale (`Records::patch_word`), where the control stage of a function that states none reads it;
+//!   any other's own `[[patch(_, N)]]` count is what Metal draws. The factors' instance stride is
+//!   not read: it counts only under a per-instance factor step function, which the runtime refuses
+//!   at the pipeline state. The factor scale, which Metal multiplies the factors by whatever the pipeline state's
 //!   `tessellationFactorScaleEnabled`, is written as the control stage takes it
 //!   (`bind::tessellation_factor_scale`): folded where it is a constant, else rounded to `half` by
 //!   integer operations. Under a scale Metal draws no patch by (0, one that rounds to it, a negative
@@ -90,9 +90,12 @@
 //! (`RuntimeFact::EncodedDispatchState`). A `set_render_pipeline_state` does the same in the bytes of
 //! the command past the last one ([`Records::state`], `RuntimeFact::EncodedDrawState`).
 //!
+//! A `set_barrier` of a render command writes nothing: the function states it
+//! (`RuntimeFact::EncodedDrawBarrier`), and a `clear_barrier` is nothing, as a consumer that orders a
+//! command no program ordered draws it right.
+//!
 //! Every other indirect-command operation (a render command's render state setters, a
-//! dispatch's imageblock size, a render command's barrier, and a compute command of a vertex or
-//! fragment function) is
+//! dispatch's imageblock size, and a compute command of a vertex or fragment function) is
 //! `Unsupported{GpuEncodedIndirectCommands, NotImplemented}`. A vertex or fragment function on a
 //! device without its stage's store feature, and a device without device addresses, refuse every
 //! operation, naming what they lack.
@@ -165,12 +168,13 @@ pub enum Write {
         instances: ValueId,
         base_instance: ValueId,
     },
-    /// A patch draw: `count` patches from `start`, their factors at `factors`, their patch
+    /// A patch draw: `count` patches from `start` of `points` control points each, their factors at `factors`, their patch
     /// indices at `patch_indices` and, for an indexed patch draw, their control-point indices at
     /// `control_points`.
     Patches {
         start: ValueId,
         count: ValueId,
+        points: ValueId,
         patch_indices: Addr,
         control_points: Option<Addr>,
         instances: ValueId,
@@ -203,7 +207,7 @@ pub enum Write {
     DispatchState { state: Addr },
     /// A draw's pipeline state, by its word.
     DrawState { state: Addr },
-    /// Nothing: the kernel's facts state it ([`dispatch`]).
+    /// Nothing: the function's facts state it.
     Stated,
     /// A copy of command `index` (`i32`, read as unsigned) of the buffer of word `records`: a
     /// dispatch where `dispatch`, else a draw.
@@ -509,13 +513,13 @@ pub fn select(cx: &mut SelectCx<'_>, inst: &Inst, m: &mut Meter) -> Result<Optio
                 base_instance: value(cx, arg(6)?)?,
             }
         }
-        // The control points (operand 2) and the factors' instance stride (9) are not read (the
-        // module's doc).
+        // The factors' instance stride (operand 9) is not read (the module's doc).
         IndirectCommand::DrawPatches { .. } => {
             needs(cx)?;
             Write::Patches {
                 start: value(cx, arg(3)?)?,
                 count: value(cx, arg(4)?)?,
+                points: value(cx, arg(2)?)?,
                 patch_indices: metal_address(cx, arg(5)?, m)?,
                 control_points: None,
                 instances: value(cx, arg(6)?)?,
@@ -530,6 +534,7 @@ pub fn select(cx: &mut SelectCx<'_>, inst: &Inst, m: &mut Meter) -> Result<Optio
             Write::Patches {
                 start: value(cx, arg(3)?)?,
                 count: value(cx, arg(4)?)?,
+                points: value(cx, arg(2)?)?,
                 patch_indices: metal_address(cx, arg(5)?, m)?,
                 control_points: Some(metal_address(cx, arg(6)?, m)?),
                 instances: value(cx, arg(7)?)?,
@@ -579,6 +584,12 @@ pub fn select(cx: &mut SelectCx<'_>, inst: &Inst, m: &mut Meter) -> Result<Optio
         IndirectCommand::ComputeBarrier { enabled } if kernel => {
             if enabled {
                 cx.facts.insert(RuntimeFact::EncodedBarrier);
+            }
+            Write::Stated
+        }
+        IndirectCommand::RenderBarrier { enabled } => {
+            if enabled {
+                cx.facts.insert(RuntimeFact::EncodedDrawBarrier);
             }
             Write::Stated
         }
@@ -1187,6 +1198,7 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
         Write::Patches {
             start,
             count,
+            points,
             patch_indices,
             control_points,
             instances,
@@ -1214,12 +1226,12 @@ pub fn emit(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: &Command) -> B
                     scaled_instances(fb, scale, instances)?
                 }
             };
-            put(
-                fb,
-                &mut stores,
-                Records::FACTOR_SCALE_PAST_SLOTS,
-                (scale, 4),
-            )?;
+            // `Records::patch_word`.
+            let mask = fb.u32_value(Records::PATCH_POINTS)?;
+            let points = cx.operand(fb, *points)?;
+            let points = fb.binary(BinOp::BitwiseAnd, points, mask)?;
+            let word = fb.binary(BinOp::BitwiseOr, scale, points)?;
+            put(fb, &mut stores, Records::FACTOR_SCALE_PAST_SLOTS, (word, 4))?;
             let draw = [
                 cx.operand(fb, *count)?,
                 instances,

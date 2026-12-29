@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::metal;
+use crate::metal::format::{YCbCrMatrix, YCbCrRange};
 use crate::metal::resource_word::TextureWord;
 use crate::metal::sampler::SamplerWord;
 use crate::metal::VertexStepFunction;
@@ -557,10 +558,10 @@ pub struct LoweringInputs {
     /// fragment function reads Metal's `[[position]].z`, and the depth stored and tested is that
     /// clamped to `[0, 1]`, as Metal's (an Apple M3 Max). The two clip distances count against
     /// `maxClipDistances` and `maxCombinedClipAndCullDistances` with the function's own
-    /// (`Unsupported` with `Feature::ClipDistance` past them). It reads one range: a consumer runs
-    /// a function that writes `[[viewport_array_index]]` under it only where every viewport set has
-    /// that range. A function that stores no position compiles as without it; so does any other
-    /// stage.
+    /// (`Unsupported` with `Feature::ClipDistance` past them). A function that writes
+    /// `[[viewport_array_index]]` reads the range of the viewport it selects, from
+    /// `PushField::ViewportFolds`. A function that stores no position compiles as without it; so
+    /// does any other stage.
     #[cfg_attr(feature = "serde", serde(default))]
     pub depth_range_fold: bool,
     /// The vertex function folds the map of the draw's viewport into its position
@@ -569,10 +570,9 @@ pub struct LoweringInputs {
     /// stores its position's x and y as `sx * x + tx * w` and `sy * y + ty * w`, `[sx, tx, sy, ty]`
     /// read from `PushField::ViewportFold`, and its z and w as it returned them: the consumer draws
     /// it through a viewport Vulkan takes, with the scale and offset that carry clip space from the
-    /// one to the other. It reads one map, as [`depth_range_fold`](Self::depth_range_fold) reads
-    /// one range: a consumer runs a function that writes `[[viewport_array_index]]` under it only
-    /// where every viewport set has that map. A function that stores no position compiles as
-    /// without it; so does any other stage.
+    /// one to the other. A function that writes `[[viewport_array_index]]` reads the map of the
+    /// viewport it selects, from `PushField::ViewportFolds`. A function that stores no position
+    /// compiles as without it; so does any other stage.
     #[cfg_attr(feature = "serde", serde(default))]
     pub viewport_fold: bool,
     /// Where a fragment function's push fields start on `Device::from_queries`' profile, whose
@@ -692,11 +692,11 @@ pub struct LoweringInputs {
     pub two_plane_handles: bool,
     /// A texture of [`two_plane_slots`](Self::two_plane_slots), or one the function may reach
     /// under [`two_plane_handles`](Self::two_plane_handles), may be of an `_sRGB` two-plane format
-    /// (`YCBCR8_420_2P_sRGB`, `YCBCR8_444_2P_sRGB`, `YCBCR10_420_2P_sRGB`), whose texels are the
-    /// converted colours through the sRGB curve: each access that reads a two-plane texture's
-    /// texels tells such a format too and decodes it, and a sample that may filter linearly filters
-    /// four of its decoded texels. Without it such a texture reads as one held in one plane, and
-    /// without either of the two it changes nothing.
+    /// (the twins `metal::format::plane_formats` holds as their planes: 4:2:0, 4:2:2 and 4:4:4, of
+    /// 8 and of 10 bits, unpacked), whose texels are the converted colours through the sRGB curve:
+    /// each access that reads a two-plane texture's texels tells such a format too and decodes it,
+    /// and a sample that may filter linearly filters four of its decoded texels. Without it such a
+    /// texture reads as one held in one plane, and without either of the two it changes nothing.
     #[cfg_attr(feature = "serde", serde(default))]
     pub two_plane_srgb: bool,
     /// Texture slots bound to a texture of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`, whose image holds
@@ -769,6 +769,18 @@ pub struct LoweringInputs {
     /// it changes nothing: such a function maps every one.
     #[cfg_attr(feature = "serde", serde(default))]
     pub no_extended_handles: bool,
+    /// Whether the function's samples and gathers map the border a sampler reads past the edge of a
+    /// texture whose fields it maps ([`no_extended_slots`](Self::no_extended_slots),
+    /// [`xr_srgb_slots`](Self::xr_srgb_slots), [`no_extended_handles`](Self::no_extended_handles)
+    /// and [`xr_srgb_handles`](Self::xr_srgb_handles) say which): the device blends its border
+    /// colour's 0 or 1 in as a code, where Metal blends the colour's value. Under it such a sample
+    /// takes a second value through the sampler of another border colour
+    /// (`SamplerUse::with_other_border`), whose difference is the border's weight
+    /// (`lower::sampler::border`). A consumer sets it for a function whose texture of such a format
+    /// a sampler that reads its border may sample; without it that border reads as the device's
+    /// code.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub extended_borders: bool,
     /// The colour attachments a fragment function's render pass object takes as input attachments
     /// of their own index (`VariantKey::input_attachments`), each with the numeric class its image
     /// reads as: those below [`IN_PLACE_COLORS`](crate::pipeline::IN_PLACE_COLORS) whose image is
@@ -1383,6 +1395,30 @@ pub enum StorageImageClass {
     /// `m` (0 where all are 0), and each mantissa the clamped channel times `2^(24 - e)` truncated.
     /// The slot is declared `R32ui`; it takes no atomic.
     SharedExponentBits,
+    /// A texture of a 4:4:4 two-plane format held as its planes (`metal::format::plane_formats`),
+    /// at a 2D slot a function writes and never reads: the run of level elements the slot's
+    /// `PushField::TextureLevelBase` names holds the luma plane's storage view and then the chroma
+    /// plane's, and the shader writes each texel's luma code through the first and its Cb and Cr
+    /// codes through the second, the codes [`PlaneStore`] names.
+    Planes(PlaneStore),
+}
+
+/// The codes a write of a texture held as its two planes stores ([`StorageImageClass::Planes`]),
+/// each written as its value over 255, which the device converts into the plane's code
+/// (`PrecisionNote::DeviceColorConversion`). No Metal counterpart: the texture's pixel format and
+/// its IOSurface say them.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum PlaneStore {
+    /// `RGB8_444_2P`: the texel's green is its luma code, its blue its Cb code and its red its Cr
+    /// code.
+    Codes,
+    /// `YCBCR8_444_2P`: the texel's colour converted by the surface's range and matrix as Metal
+    /// stores a pass's texel, in integers (`OwnKernel::YCbCrStore`).
+    Converted(YCbCrRange, YCbCrMatrix),
+    /// `YCBCR8_444_2P_sRGB`: the same of the colour encoded by Metal's sRGB curve.
+    Encoded(YCbCrRange, YCbCrMatrix),
 }
 
 /// The alias view of a storage image created with `MUTABLE_FORMAT`.

@@ -1999,10 +1999,9 @@ impl CommandBuffer {
         // lock that found the device not closed, so ahead of any stop: a stopped submit thread
         // ends what it holds before it stops the completion thread, which retires it.
         work.commit(&self.inner, pending);
-        drop(work);
+        core.work.wake(work);
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         crate::encoded::at(&core.work.commit_let_go);
-        core.work.wake();
         drop(core);
         drop(last);
         Ok(())
@@ -2671,7 +2670,6 @@ impl Building {
         self.last().command = Some(command);
         // The barrier that ended the command buffer before it ordered every earlier command.
         self.unordered.begin();
-        self.beside.begin();
         self.forget_bindings();
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         self.loop_log.push(LoopEvent::Begin);
@@ -3831,16 +3829,28 @@ impl Building {
         self.beside.looks()
     }
 
+    /// A draw may read `texels` of a linear image over a buffer from here on (`crate::beside`).
+    pub(crate) fn holds_beside(&mut self, texels: Span) {
+        let kept = &self.gpu.kept.buffers;
+        let over = |lines: Span| kept.iter().any(|buffer| lines.meets(buffer.span()));
+        self.beside.hold(texels, over);
+    }
+
+    /// Whether a draw that reads `words` of buffers, and texels of linear images over others, needs
+    /// no barrier for it and leaves nothing to note (`crate::beside`).
+    #[inline]
+    pub(crate) fn apart_beside(&self, words: impl Iterator<Item = Span>) -> bool {
+        self.beside.apart(words)
+    }
+
     /// A draw reads `texels` of linear images over buffers and `words` of buffers: whether a
     /// barrier goes before it (`crate::beside`).
     pub(crate) fn reads_beside(
         &mut self,
         texels: impl Iterator<Item = Span>,
-        words: impl Iterator<Item = Span>,
+        words: impl Iterator<Item = Span> + Clone,
     ) -> bool {
-        let kept = &self.gpu.kept.buffers;
-        let over = |lines: Span| kept.iter().any(|buffer| lines.meets(buffer.span()));
-        self.beside.read(texels, words, over)
+        !self.beside.apart(words.clone()) && self.beside.read(texels, words)
     }
 
     /// The images its passes left in the feedback layout.
@@ -4706,6 +4716,10 @@ impl Building {
     /// Shared type is not host-coherent (`TextureObject::shared_range`, `crate::coherence`). A
     /// texture with no Shared block takes nothing: it has no such range either.
     pub(crate) fn wrote_texture(&mut self, texture: &impl TextureObject) {
+        // The chroma plane a function's write of it stores into lies elsewhere in the same buffer.
+        if let Some(plane) = texture.object().stored_plane() {
+            self.wrote_texture(plane);
+        }
         if let Some(copy) = texture.over_buffer().and_then(|over| over.held().1) {
             copy.note_written();
         }
@@ -5284,8 +5298,12 @@ impl Building {
     /// A command writes `texture`: where it is over a Managed buffer's device copy in an image of
     /// its own, it owes its copy back to the later commands of the command buffer that reach the
     /// buffer before it signals an event, and from the segment's submission, where none of them
-    /// took it, to the readers submitted after (`crate::over::ManagedOvers`).
+    /// took it, to the readers submitted after (`crate::over::ManagedOvers`). So does the chroma
+    /// plane a function's write of it stores into (`TextureInner::stored_plane`).
     pub(crate) fn wrote_texture_managed(&mut self, texture: &impl TextureObject) {
+        if let Some(plane) = texture.object().stored_plane() {
+            self.wrote_texture_managed(plane);
+        }
         let (Some(buffer), Some((_, copy))) = (texture.managed_over(), texture.copied_over())
         else {
             return;

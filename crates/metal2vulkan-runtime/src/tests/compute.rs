@@ -84,6 +84,7 @@ pub(crate) mod on_device {
             handle_float_images: false,
             handle_float_writes: false,
             handle_texel_reads: false,
+            handle_samplers: false,
             arrays: false,
             planes: false,
             writes_unbound: false,
@@ -101,6 +102,7 @@ pub(crate) mod on_device {
             stage_in_region: (fields.iter())
                 .any(|field| matches!(field.value, FieldValue::StageInRegion)),
             texture_fields: crate::pipeline::of_textures(&fields),
+            tables: crate::pipeline::tables_of(fields.iter().map(|field| field.value)),
             fields,
             private_arena: None,
             imageblock: None,

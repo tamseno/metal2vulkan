@@ -85,7 +85,7 @@ use crate::reaper::{Free, Job};
 use crate::ring::CHUNK;
 use crate::sampler::constexpr_notes;
 use crate::state_ids::{self, PipelineStateId, PipelineStateIdRefused, StateId};
-use crate::texture::TextureObject;
+use crate::texture::{LevelViews, TextureObject};
 use crate::times::host_time;
 use crate::unordered::Early;
 use ash::vk;
@@ -409,6 +409,8 @@ impl IdLayout {
                 | FieldValue::TextureLevels(slot)
                 | FieldValue::TextureSize(slot)
                 | FieldValue::TextureLevelBase(slot)
+                | FieldValue::TextureWordBase(slot)
+                | FieldValue::TexelBufferMemory(slot)
                 | FieldValue::TextureRows(slot) => (slot, Self::NOWHERE),
                 FieldValue::SamplerId(slot) => {
                     if let Some(held) = Self::slot_mut(&mut layout.samplers, table, slot) {
@@ -535,22 +537,28 @@ pub(crate) struct Addresses {
     pub(crate) zero: bool,
     /// A field is [`FieldValue::IndirectRange`].
     pub(crate) whole: bool,
-    /// A field is [`FieldValue::TexelSwizzles`].
-    pub(crate) texels: bool,
-    /// A field is [`FieldValue::HandleLevels`].
-    pub(crate) levels: bool,
+    /// The device's tables whose addresses are among the fields, a bit each (`IndexTable::bit`):
+    /// those a draw makes first. `levels` says of the same fields which runs it names in them.
+    pub(crate) tables: u8,
+    /// A field is [`FieldValue::HandleLevels`], and one is [`FieldValue::HandleWords`]: a bit each,
+    /// [`LevelViews`]'s.
+    pub(crate) levels: u8,
 }
 
 impl Addresses {
     pub(crate) fn of(fields: &[(DrawPlace, usize, FieldValue)]) -> Addresses {
-        let mut of = Addresses::default();
+        let tables = crate::pipeline::tables_of(fields.iter().map(|&(_, _, value)| value));
+        let mut of = Addresses {
+            tables,
+            ..Addresses::default()
+        };
         for &(_, table, value) in fields {
             match value {
                 FieldValue::BufferAddress { slot, mask } => of.slots.push((table, slot, mask)),
                 FieldValue::ZeroAddress => of.zero = true,
                 FieldValue::IndirectRange => of.whole = true,
-                FieldValue::TexelSwizzles => of.texels = true,
-                FieldValue::HandleLevels => of.levels = true,
+                FieldValue::HandleLevels => of.levels |= 1 << LevelViews::Own as u8,
+                FieldValue::HandleWords => of.levels |= 1 << LevelViews::Words as u8,
                 _ => {}
             }
         }
@@ -626,11 +634,12 @@ pub(crate) struct Draws {
     /// and whose texture a draw's checks refuse where the filter's treatment of its format is not
     /// established (`Gap::BicubicTexels`). Empty for every other content.
     pub(crate) bicubic: Vec<(usize, u32)>,
-    /// Each texture slot a function writes or reads at a level other than the constant 0, with its
-    /// function: the slots whose `PushField::TextureLevelBase` a draw writes, the first element
-    /// of the bound texture's run of level elements, which a draw's checks hold first. Empty for
-    /// every other content.
-    pub(crate) levels: Vec<(usize, u32)>,
+    /// Each texture slot a function writes or reads at a level other than the constant 0, or updates
+    /// `ulong` texels of, with its function: the slots whose `PushField::TextureLevelBase` or
+    /// `PushField::TextureWordBase` a draw writes, the first element of the bound texture's run of
+    /// level elements of those views, which a draw's checks hold first. Empty for every other
+    /// content.
+    pub(crate) levels: Vec<(usize, u32, LevelViews)>,
     /// Each fixed-function vertex binding: its binding, the vertex buffer index it reads, and its
     /// stride.
     pub(crate) bindings: Vec<DrawBinding>,
@@ -674,6 +683,11 @@ pub(crate) struct Draws {
     /// (`PipelineInterface::handle_texel_reads`): while one that reads through a swizzle lives on
     /// the device, a draw runs the content lowered under `LoweringInputs::texel_swizzles`.
     pub(crate) handle_texel_reads: bool,
+    /// Whether a function may sample a colour texture through a sampler it reaches through a handle
+    /// (`PipelineInterface::handle_samplers`): while a sampler state that reads a border lives
+    /// beside an extended-range texture, a draw runs the content lowered under
+    /// `LoweringInputs::extended_borders`.
+    pub(crate) handle_samplers: bool,
     /// Whether each table's function looks up the swizzle of a texture buffer it reads
     /// (`PushField::TexelSwizzles`).
     pub(crate) texel_swizzles: [bool; TABLES],
@@ -774,6 +788,13 @@ pub(crate) struct Draws {
 }
 
 impl Draws {
+    /// Whether the vertex function reads a fold of its position that `pushed` names, or every
+    /// viewport's of each fold it was lowered for ([`FieldValue::ViewportFolds`]).
+    fn folds(&self, pushed: impl Fn(FieldValue) -> bool) -> bool {
+        (self.fields.iter())
+            .any(|&(_, _, value)| pushed(value) || matches!(value, FieldValue::ViewportFolds))
+    }
+
     /// Whether every image its functions may read or write, but the pass's own attachments, is at a
     /// slot of [`textures`](Self::textures), which they read alone, and no function writes memory:
     /// what a draw touches is then what its slots hold ([`slots_alone`](Self::slots_alone)).
@@ -793,6 +814,7 @@ impl Draws {
             handle_float_images,
             handle_float_writes,
             handle_texel_reads,
+            handle_samplers,
             // What a draw reads of buffers: a write of one orders itself (`crate::unordered`).
             constant_data: _,
             buffers: _,
@@ -849,7 +871,8 @@ impl Draws {
             && encodes.is_empty()
             && !(*reads_unbound || *writes_unbound || *unbound_storage || *reaches_unbound)
             && !(*writes_memory || *copies_commands)
-            && !(*handle_float_images || *handle_float_writes || *handle_texel_reads)
+            && !(*handle_float_images || *handle_float_writes)
+            && !(*handle_texel_reads || *handle_samplers)
     }
 
     /// What its functions may reach through a handle that only a content lowered for it reads or
@@ -859,6 +882,8 @@ impl Draws {
             reads: self.handle_float_images,
             writes: self.handle_float_writes,
             texels: self.handle_texel_reads,
+            samplers: self.handle_samplers,
+            border: true,
         }
     }
 }
@@ -2205,7 +2230,8 @@ struct Fixed {
     depth: vk::Format,
     stencil: vk::Format,
     /// Whether the vertex function folds the viewport's depth range into its position
-    /// (`PushField::DepthRangeFold`): its clip distances clip what Metal's clip volume clips,
+    /// (`PushField::DepthRangeFold`, or its viewport's of `PushField::ViewportFolds`): its clip
+    /// distances clip what Metal's clip volume clips,
     /// and every `VkPipeline` of the content takes `depthClampEnable`, which clamps the depth to
     /// the viewport's `[0, 1]` as Metal stores it, in place of the depth clip.
     fold: bool,
@@ -2965,7 +2991,12 @@ fn draws(
                 let of = table(stage)?;
                 match value {
                     FieldValue::BicubicTexels(slot) => bicubic.push((of, slot)),
-                    FieldValue::TextureLevelBase(slot) => levels.push((of, slot)),
+                    FieldValue::TextureLevelBase(slot) => {
+                        levels.push((of, slot, LevelViews::Own));
+                    }
+                    FieldValue::TextureWordBase(slot) => {
+                        levels.push((of, slot, LevelViews::Words));
+                    }
                     _ => {}
                 }
                 fields.push((offset, of, value));
@@ -3026,6 +3057,7 @@ fn draws(
                     FieldValue::TexelSwizzles
                 }
                 PushField::HandleLevels => FieldValue::HandleLevels,
+                PushField::HandleWords => FieldValue::HandleWords,
                 PushField::TessellationFactorAddress => FieldValue::TessellationFactors,
                 PushField::TessellationFactorInstanceStride => FieldValue::TessellationFactorStride,
                 PushField::TessellationFactorScale => {
@@ -3067,6 +3099,8 @@ fn draws(
                 PushField::DepthRangeFold if at == VERTEX => FieldValue::DepthRangeFold,
                 // The map of a viewport Vulkan takes no form of, which a viewport twin's folds.
                 PushField::ViewportFold if at == VERTEX => FieldValue::ViewportFold,
+                // Both of each viewport, for one that selects its viewport.
+                PushField::ViewportFolds if at == VERTEX => FieldValue::ViewportFolds,
                 // An object or mesh function's region: its draw's threadgroup size, and the object
                 // function's threads per grid and partial flag where its draw states them.
                 PushField::DispatchRegion if at == OBJECT || at == MESH => {
@@ -3156,6 +3190,10 @@ fn draws(
     fetched.dedup();
     planes_fetched.sort_unstable();
     planes_fetched.dedup();
+    for (table, slot, asked) in &mut usages {
+        let of = (fields.iter()).filter(|(_, of, _)| *of == *table);
+        *asked |= crate::pipeline::updates(of.map(|&(_, _, value)| value), *slot);
+    }
     let read = |&(table, slot, access): &(usize, u32, Access)| {
         let asked = (usages.iter()).find(|&&(of, at, _)| (of, at) == (table, slot));
         access == Access::Read
@@ -3169,7 +3207,9 @@ fn draws(
     let pushes_levels = (fields.iter()).any(|&(_, _, value)| {
         matches!(
             value,
-            FieldValue::TextureLevels(_) | FieldValue::TextureLevelBase(_)
+            FieldValue::TextureLevels(_)
+                | FieldValue::TextureLevelBase(_)
+                | FieldValue::TextureWordBase(_)
         )
     });
     let addresses = Addresses::of(&fields);
@@ -3221,6 +3261,7 @@ fn draws(
         handle_float_images: translated.handle_float_images,
         handle_float_writes: translated.handle_float_writes,
         handle_texel_reads: translated.handle_texel_reads,
+        handle_samplers: translated.handle_samplers,
         texel_swizzles,
         planes: reads_second_planes(&pipeline.layout.sets),
         inputs: reads_input_attachments(&pipeline.layout.sets),
@@ -3466,8 +3507,9 @@ impl Fixed {
         }
     }
 
-    /// The fixed-function state the translator states for `pipeline`.
-    fn of(pipeline: &RenderPipeline) -> Fixed {
+    /// The fixed-function state the translator states for `pipeline`, whose vertex function folds
+    /// the depth range where `fold`.
+    fn of(pipeline: &RenderPipeline, fold: bool) -> Fixed {
         let g = &pipeline.graphics;
         let bindings = (pipeline.vertex_input.bindings.iter())
             .map(|binding| vk::VertexInputBindingDescription {
@@ -3560,9 +3602,7 @@ impl Fixed {
             written: 0,
             depth: format(g.depth_format),
             stencil: format(g.stencil_format),
-            fold: (pipeline.interface.push.iter())
-                .flat_map(|stage| &stage.fields)
-                .any(|field| field.field == PushField::DepthRangeFold),
+            fold,
         }
     }
 }
@@ -4053,11 +4093,13 @@ impl RenderCompiled {
             _ => None,
         };
         let planes = metal2vulkan::metal::format::second_plane_attachments(&content.colors);
+        let folds = content.made_for.fold.depth()
+            && draws.folds(|value| matches!(value, FieldValue::DepthRangeFold));
         let fixed = Fixed {
             planes: planes.len(),
             imageless: imageless_colors(&content.colors),
             written: written_colors(pipeline, &planes),
-            ..Fixed::of(pipeline)
+            ..Fixed::of(pipeline, folds)
         };
         let mut own = FormSets {
             pass: None,
@@ -4388,9 +4430,10 @@ impl RenderCompiled {
     }
 
     /// Whether a draw through handles still runs this content, of the kinds `held`, and its plain
-    /// `VkPipeline`: what lives on the device now and a heap declared (`heaps`) ask nothing else.
-    pub(crate) fn stands(&self, held: Kinds, heaps: bool) -> bool {
-        let through = self.draws.through_handles();
+    /// `VkPipeline`: what lives on the device now and a heap declared (`heaps`) ask nothing else,
+    /// with `border` as the encoder last found it ([`Handles::borders`]).
+    pub(crate) fn stands(&self, held: Kinds, border: bool, heaps: bool) -> bool {
+        let through = self.draws.through_handles().at_border(border);
         let words = self.word_handles && self.own.words.is_some();
         Kinds::reached(&self.core.counters, through, false).reads_under(held)
             && WordsRun::of(&self.core, false, words, heaps) == WordsRun::Plain
@@ -5830,8 +5873,8 @@ impl RenderPipelineState {
                 Err(error) => return Err(error),
             };
             let twin = &state.inner.compiled;
-            let mapped = (twin.draws.fields.iter())
-                .any(|(_, _, value)| matches!(value, FieldValue::ViewportFold));
+            let mapped = fold.viewport()
+                && (twin.draws).folds(|value| matches!(value, FieldValue::ViewportFold));
             // A function that stores no position rasterizes nothing: it has nothing to fold.
             if (twin.fixed.fold, mapped) != (fold.depth(), fold.viewport()) && !twin.fixed.discard {
                 return Err(refused());

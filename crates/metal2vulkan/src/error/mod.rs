@@ -912,8 +912,6 @@ pub enum TessellationCause {
     /// A post-tessellation vertex function's control-point input used other than as the operand of
     /// a call to its control-point function, or that function called on another pointer.
     ControlPointInput,
-    /// A patch attribute that steps per instance at a rate above 1.
-    InstanceStepRate,
     /// A patch input (a patch's or its control points' stage input) or a patch builtin (the
     /// position in the patch, the patch's index) of a function that is not a post-tessellation
     /// vertex function.
@@ -922,9 +920,6 @@ pub enum TessellationCause {
     /// vertex function that is not a post-tessellation one, in fixed-function input or by a fetch
     /// in the shader: only a post-tessellation function has a patch to step by.
     PatchStep,
-    /// A function made for indirect command buffers whose patch states no control-point count
-    /// (`[[patch(kind)]]`, a patch of the draw's count): no command's record holds the count.
-    UncountedPatch,
     /// An attribute outside the patch input of a post-tessellation vertex function: a vertex
     /// input, which is not a post-tessellation input Metal defines.
     VertexInput,
@@ -1040,9 +1035,6 @@ pub enum FormatCause {
     /// A fragment function reads (`[[color(n)]]`) such an attachment, whose texels its view gives
     /// in the image's order.
     RotatedRead,
-    /// A fragment function reads (`[[color(n)]]`) an attachment held as the unsigned integer words
-    /// of its texels (`metal::format::WordAttachment`), of which the read decodes none.
-    WordRead,
     /// A fragment function reads (`[[color(n)]]`) an attachment of a YCbCr format or of a packed
     /// 10-bit one (`R10Unorm_PACKED`, `RG10Unorm_PACKED`).
     VideoRead,
@@ -1306,7 +1298,8 @@ pub enum DescriptorError {
     VertexAttribute { attribute: u32 },
     /// A vertex descriptor's buffer `layout` whose layout and attributes disagree as Metal stops
     /// at: a set attribute names it and it has no layout, or it has a layout of a nonzero or
-    /// dynamic stride and no set attribute names it.
+    /// dynamic stride and no set attribute names it, where the descriptor sets some attribute. One
+    /// that sets none makes the pipeline whatever its layouts state.
     VertexLayout { layout: u32 },
     /// Color attachment `index` and the pipeline's function or blend disagree, and Metal refuses
     /// the pipeline. `metal` is how, as plain Metal answers each case on an Apple M3 Max under
@@ -1378,7 +1371,8 @@ pub enum DescriptorError {
     StageInputAttribute { attribute: u32 },
     /// A stage-input descriptor's buffer `layout` whose layout and attributes disagree, as for
     /// [`DescriptorError::VertexLayout`]: a set attribute names it and the descriptor lacks its
-    /// layout, or its layout has a nonzero or dynamic stride and no set attribute names it.
+    /// layout, or its layout has a nonzero or dynamic stride and no set attribute names it, where
+    /// the descriptor sets some attribute.
     StageInputLayout { layout: u32 },
     /// A stage-input buffer layout that steps by thread position in the grid with a step rate of
     /// 0: no element is every 0th thread; or, but for Metal's unset layout, a constant step at a
