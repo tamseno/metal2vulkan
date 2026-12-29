@@ -455,8 +455,8 @@ impl BlitCommandEncoder {
         let full_overwrite = !same
             && !Arc::ptr_eq(source.object().imaged(), destination.object().imaged())
             && chroma.1.is_none()
-            // attach_copied may load depth before the transfer writes it.
-            && !destination.object().renders_depth()
+            // attach_copied may load depth or stencil before the transfer writes it.
+            && !destination.object().renders_depth_or_stencil()
             && destination.object().writes_whole(&copy.to, copy.aspect);
         let unhomed = self.building().unhomed_mark();
         if full_overwrite {
@@ -1421,7 +1421,7 @@ impl BlitCommandEncoder {
         };
         let unhomed = building.unhomed_mark();
         if into_image
-            && !texture.object().renders_depth()
+            && !texture.object().renders_depth_or_stencil()
             && texture
                 .object()
                 .writes_whole(&copy.placed, copy.unit.aspect)
