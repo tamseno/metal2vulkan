@@ -1868,7 +1868,7 @@ pub(crate) enum Cause {
     /// memory again.
     Spilled,
     /// The store's idle long allocations held more than [`IDLE_LONG_BYTES`]: the oldest of them
-    /// but the newest, whatever its age.
+    /// but the newest, whatever its age. Also an excess idle ReBAR slab.
     OverBound,
 }
 
@@ -1979,6 +1979,7 @@ struct State {
     /// Dedicated ReBAR (`RING_MEMORY`, persistently mapped) slabs exclusively for pure-buffer
     /// Managed device copies; never used for `VkImage` placement or `MemoryClass::Private` takes.
     rebar: Vec<Allocation>,
+    rebar_idle: RebarIdle,
     /// Imported and exported blocks given back, with the imports' releases, for the block-maker
     /// thread to free, each with its [`Wait`].
     owned: VecDeque<(Given, Wait)>,
@@ -2282,6 +2283,7 @@ impl Pool {
                 private_unit_len: ALLOCATION_LEN,
                 allocations: Default::default(),
                 rebar: Vec::new(),
+                rebar_idle: RebarIdle::default(),
                 owned: VecDeque::new(),
                 loose: VecDeque::new(),
                 releases: VecDeque::new(),
@@ -2912,6 +2914,22 @@ impl Pool {
         Ok((len, base_align(len, self.alignment, self.granule)))
     }
 
+    /// Tests only: verify the separate pool and the idle accounting agree.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn rebar_slabs(&self) -> Vec<(AllocationId, u64, usize)> {
+        let state = self.lock();
+        let mut idle = RebarIdle::default();
+        for slab in &state.rebar {
+            if slab.live == 0 {
+                assert_eq!(slab.placed, 0);
+                idle.returned(slab.len);
+            }
+        }
+        assert_eq!(idle.count, state.rebar_idle.count);
+        assert_eq!(idle.bytes, state.rebar_idle.bytes);
+        state.rebar.iter().map(|a| (a.id, a.len, a.live)).collect()
+    }
+
     /// Whether the dedicated ReBAR buffer-only pool is enabled and backed by a wide
     /// `DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT` heap.
     pub(crate) fn supports_rebar(&self) -> bool {
@@ -2944,11 +2962,18 @@ impl Pool {
                 return Err(Error::Quiesced);
             }
             let id = number(&mut state);
+            if self.take_event(started) {
+                self.wake(&mut state);
+            }
             for a in &mut state.rebar {
                 if let Some(base) = a.take(want, ALLOCATION_LEN) {
                     a.live += 1;
                     a.placed += len;
                     let carve = a.carve(base);
+                    if a.live == 1 {
+                        let slab_len = a.len;
+                        state.rebar_idle.took(slab_len);
+                    }
                     drop(state);
                     let mem = carve.block(id, MemoryClass::Private, len, true);
                     return Ok(Some(self.took(mem, started, false)));
@@ -2966,7 +2991,6 @@ impl Pool {
         allocation.live = 1;
         allocation.placed = len;
         let carve = allocation.carve(base);
-        let mut reclaim = Vec::new();
         {
             let mut state = self.lock();
             if state.stop {
@@ -2975,22 +2999,6 @@ impl Pool {
                 return Err(Error::Quiesced);
             }
             state.rebar.push(allocation);
-            let idle_count = state.rebar.iter().filter(|a| a.live == 0).count();
-            if idle_count > MAX_IDLE_REBAR_SLABS {
-                let mut to_drop = idle_count - MAX_IDLE_REBAR_SLABS;
-                let mut idx = 0;
-                while idx < state.rebar.len() && to_drop > 0 {
-                    if state.rebar[idx].live == 0 && self.reaching.over(state.rebar[idx].wait) {
-                        reclaim.push(state.rebar.remove(idx));
-                        to_drop -= 1;
-                    } else {
-                        idx += 1;
-                    }
-                }
-            }
-        }
-        for old in reclaim {
-            free_allocation(core, old);
         }
         let mem = carve.block(block_id, MemoryClass::Private, len, true);
         Ok(Some(self.took(mem, started, true)))
@@ -3052,6 +3060,16 @@ impl Pool {
         memory
     }
 
+    /// The event of a pool take, with the pool lock already held.
+    /// Whether to wake the block-maker to see it.
+    fn take_event(&self, started: u64) -> bool {
+        (self.last_event).fetch_max(self.clock_at(started), Ordering::SeqCst);
+        let events = self.events.fetch_add(1, Ordering::SeqCst) + 1;
+        let due = events >= self.due_events.load(Ordering::SeqCst);
+        let quiet = self.quiet.swap(false, Ordering::SeqCst);
+        due || quiet
+    }
+
     /// The part of [`take`](Self::take) that needs no device: the block `want` asks for, landed in
     /// the first free range that fits; else, where none does, what the rest of the take needs of
     /// it.
@@ -3075,16 +3093,7 @@ impl Pool {
         if state.stop {
             return Err(Error::Quiesced);
         }
-        // One of the device's events ([`Pool::event`]), at the time the take began, counted under
-        // the lock: the block-maker thread, which this take wakes where it is owed below, weighs
-        // it, and makes ahead again if it was quiet.
-        (self.last_event).fetch_max(self.clock_at(started), Ordering::SeqCst);
-        let events = self.events.fetch_add(1, Ordering::SeqCst) + 1;
-        let due = events >= self.due_events.load(Ordering::SeqCst);
-        let quiet = self.quiet.swap(false, Ordering::SeqCst);
-        // The block-maker thread looks where a failed store tries again, the events reached the
-        // count the thread waits for, or the device was quiet.
-        let owed = cleared || due || quiet;
+        let owed = self.take_event(started) || cleared;
         let Some(fit) = state.fit(store, want) else {
             return Ok(Err(Missed { block: id, owed }));
         };
@@ -3766,6 +3775,11 @@ impl Pool {
                 if allocation.live == 0 {
                     allocation.idle_since = self.stamp();
                     allocation.wait = self.reaching.noted();
+                    let len = allocation.len;
+                    state.rebar_idle.returned(len);
+                    if state.rebar_idle.over() || self.quiet.load(Ordering::SeqCst) {
+                        self.wake(&mut state);
+                    }
                 }
             }
             return;
@@ -4605,11 +4619,17 @@ pub(crate) fn run(core: Arc<Core>) {
             Pass::At(_) if state.short_asked => Pass::Short,
             pass => pass,
         };
+        let rebar;
+        (state, rebar) = rebar_step(&core, state, pass, calm, &mut held);
+        let rebar = match rebar {
+            Idle::Freed => continue,
+            Idle::Wake(wake) => wake,
+        };
         let step;
         (state, step) = idle_step(&core, state, pass, &mut held);
         let mut wake = match step {
             Idle::Freed => continue,
-            Idle::Wake(wake) => wake,
+            Idle::Wake(wake) => wake.min(rebar),
         };
         if let Some(at) = waiting {
             wake = wake.min(Wake {
@@ -4781,6 +4801,126 @@ fn oldest_over(
     state.set_behind(slot, behind as u64);
     *held |= waits.is_some();
     oldest.is_some() && waits.is_none()
+}
+
+/// Whole, reusable allocations in the separate ReBAR list. No new
+/// allocation or return of a subrange scans that list to trim it.
+#[derive(Default)]
+struct RebarIdle {
+    count: usize,
+    bytes: u64,
+    /// A short pass on another thread signalled the maker.
+    short: bool,
+}
+
+impl RebarIdle {
+    fn returned(&mut self, len: u64) {
+        self.count += 1;
+        self.bytes += len;
+    }
+
+    /// Reused or removed under the pool lock. Do not carry a shortage
+    /// over to unrelated returns after every idle slab was taken.
+    fn took(&mut self, len: u64) {
+        self.count -= 1;
+        self.bytes -= len;
+        self.short &= self.count != 0;
+    }
+
+    fn over(&self) -> bool {
+        self.count > MAX_IDLE_REBAR_SLABS || self.bytes > IDLE_LONG_BYTES
+    }
+
+    fn cause(&self, pass: Pass) -> Option<Cause> {
+        if self.count == 0 {
+            return None;
+        }
+        match pass {
+            Pass::Short => Some(Cause::Short),
+            Pass::Quiet => Some(Cause::Quiet),
+            Pass::At(_) if self.short => Some(Cause::Short),
+            Pass::At(_) if self.over() => Some(Cause::OverBound),
+            Pass::At(_) => None,
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rebar_pressure_counts_whole_slabs_and_expires_on_reuse() {
+    let mut idle = RebarIdle::default();
+    let active = Pass::At(Stamp::default());
+    for _ in 0..MAX_IDLE_REBAR_SLABS {
+        idle.returned(ALLOCATION_LEN);
+    }
+    assert_eq!(idle.cause(active), None);
+    idle.returned(ALLOCATION_LEN);
+    assert_eq!(idle.cause(active), Some(Cause::OverBound));
+    idle.took(ALLOCATION_LEN);
+    assert_eq!(idle.cause(Pass::Short), Some(Cause::Short));
+    assert_eq!(idle.cause(Pass::Quiet), Some(Cause::Quiet));
+    idle.short = true;
+    assert_eq!(idle.cause(active), Some(Cause::Short));
+    for _ in 0..MAX_IDLE_REBAR_SLABS {
+        idle.took(ALLOCATION_LEN);
+    }
+    assert!(!idle.short);
+    idle.returned(IDLE_LONG_BYTES);
+    assert_eq!(idle.cause(active), None);
+    idle.returned(ALLOCATION_LEN);
+    assert_eq!(idle.cause(active), Some(Cause::OverBound));
+}
+
+/// The block-maker's own pass only. A call in need of memory also runs
+/// idle_step on its own thread, which can be the submit thread. It wakes
+/// this thread instead of retiring ReBAR allocations there.
+fn rebar_step<'a>(
+    core: &'a Core,
+    mut state: MutexGuard<'a, State>,
+    pass: Pass,
+    calm: u64,
+    held: &mut bool,
+) -> (MutexGuard<'a, State>, Idle) {
+    let pool = &core.pool;
+    let keep = Idle::Wake(Wake::default());
+    let Some(cause) = state.rebar_idle.cause(pass) else {
+        return (state, keep);
+    };
+    let oldest = state
+        .rebar
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.live == 0)
+        .min_by_key(|(_, a)| (a.idle_since.at, a.idle_since.events, a.wait));
+    let Some((index, slab)) = oldest else {
+        return (state, keep);
+    };
+    // Let a burst reuse a count surplus before calling the driver. A
+    // byte surplus, shortage or quiet pass never waits for this pause.
+    if cause == Cause::OverBound && state.rebar_idle.bytes <= IDLE_LONG_BYTES {
+        if let Pass::At(now) = pass {
+            let at = calm
+                .saturating_add(50_000_000)
+                .min(slab.idle_since.at.saturating_add(IDLE_AGE_NANOS));
+            if at > now.at {
+                return (state, Idle::Wake(Wake::of(Due::At(at))));
+            }
+        }
+    }
+    // Arm the retirement wake before observing the wait, as in idle_step.
+    // Lookup, readiness and removal share the same lock as every take.
+    pool.awaiting.store(true, Ordering::SeqCst);
+    if !pool.reaching.over(slab.wait) {
+        *held = true;
+        return (state, keep);
+    }
+    let allocation = state.rebar.remove(index);
+    state.rebar_idle.took(allocation.len);
+    let free = Freeing::begin(pool, &mut state);
+    drop(state);
+    free_idle(core, allocation, cause);
+    free.ended();
+    (pool.lock(), Idle::Freed)
 }
 
 /// What a step of the idle rule did ([`idle_step`]).
@@ -5078,6 +5218,10 @@ pub(crate) fn free_ahead_of_retry(core: &Core) {
 fn free_idle_inline(core: &Core) {
     let _paced = Paced::here(core);
     let mut state = core.pool.lock();
+    if !state.stop && state.rebar_idle.count != 0 && !state.rebar_idle.short {
+        state.rebar_idle.short = true;
+        core.pool.wake(&mut state);
+    }
     let mut held = false;
     while !state.stop {
         let freed;
@@ -6314,7 +6458,12 @@ fn free_idle(core: &Core, allocation: Allocation, cause: Cause) {
     if let Err(panicked) = panic::catch_unwind(AssertUnwindSafe(|| core.pool.unmap(id))) {
         let mut state = core.pool.lock();
         state.stop = true;
-        state.push(allocation);
+        if allocation.rebar {
+            state.rebar_idle.returned(allocation.len);
+            state.rebar.push(allocation);
+        } else {
+            state.push(allocation);
+        }
         drop(state);
         panic::resume_unwind(panicked);
     }
@@ -6488,6 +6637,7 @@ pub(crate) fn free_all(core: &mut Core) {
             state.moved(store, all, Share::default());
         }
         allocations.append(&mut state.rebar);
+        state.rebar_idle = RebarIdle::default();
         core.pool.age(&state);
     }
     // The blocks still taken, texture blocks among them, go with their allocations.

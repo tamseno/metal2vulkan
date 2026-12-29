@@ -4187,6 +4187,7 @@ pub struct IdleFrees {
     /// A long allocation, made for a take longer than 16 MiB, freed whatever its age, once the
     /// work committed before it went idle retired, while its class's idle long allocations held
     /// more than 256 MiB: the oldest of them, never the newest.
+    /// Also a whole idle ReBAR slab past that separate pool's count or byte bound.
     pub over_bound: u64,
 }
 

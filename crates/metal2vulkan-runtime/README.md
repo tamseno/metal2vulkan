@@ -616,6 +616,12 @@ in its memory.
   A block idle for 10.75 seconds gets no further deferral. The ordinary expiry conditions
   and the wait for earlier work still apply. Shortage, quiet, spill, over-budget and
   replay passes have no added delay.
+  The separate mapped pool for Managed buffer copies counts only wholly idle slabs.
+  While active it keeps up to four of them totalling at most 256 MiB. For a surplus
+  in count alone, the maker looks for a 50 ms pause or a slab idle for two seconds.
+  A byte surplus, a shortage or a quiet device skips that pause. Earlier GPU reads
+  by address still have to retire. The maker releases memory outside the pool lock.
+  An inline retry can request this work without waiting for it to finish.
   `Metrics::allocations_freed` counts the frees,
   `Metrics::idle_frees_by_age` their idle times and `Metrics::idle_frees_by_cause` why each went
   (passed over, quiet, short of memory, a spilled allocation that emptied, or over the long

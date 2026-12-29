@@ -595,3 +595,140 @@ fn kept_past_an_early_end(
         println!("free windows: {name}: the allocation kept until the part completed");
     });
 }
+
+/// Idle ReBAR slabs are weighed on their last return, with no later
+/// allocation required. A take inside the pause cancels that slab's expiry.
+#[test]
+fn a_rebar_burst_reuses_before_trimming_and_yields_to_short_and_quiet() {
+    each_device(|name, _, device| {
+        if !device.supports_rebar_buffers() {
+            println!("{name}: no separate ReBAR pool");
+            return;
+        }
+        let core = device.core();
+        let pool = &core.pool;
+        let stock = stocked(core);
+        let counters = device.counters();
+        let take = |len| {
+            device
+                .take_rebar_block(len)
+                .expect("ReBAR take")
+                .expect("ReBAR available")
+        };
+        let release = |block| device.release_block(block).expect("return ReBAR block");
+        let idle = || pool.rebar_slabs().iter().filter(|a| a.2 == 0).count();
+        const SLAB: u64 = 24 << 20;
+        let six = std::array::from_fn::<_, 6, _>(|_| take(SLAB));
+        assert_eq!(pool.rebar_slabs().len(), 6, "{name}: separate allocations");
+        let made = counters.metrics().blocks_made;
+        let live = counters.gauges().private_allocation_bytes;
+        let first = counters.metrics().idle_frees_by_cause.over_bound;
+        for block in six {
+            release(block);
+        }
+        within("six idle ReBAR slabs", || idle() == 6);
+        stock.clock.advance(49_999_999);
+        let active = [take(SLAB), take(SLAB)];
+        stock.clock.advance(1);
+        assert_eq!(idle(), 4);
+        assert_eq!(pool.rebar_slabs().len(), 6);
+        assert_eq!(counters.metrics().blocks_made, made, "{name}: missed reuse");
+        for block in active {
+            release(block);
+        }
+        within("two ReBAR slabs returned", || idle() == 6);
+        stock.clock.advance(50_000_000);
+        assert_eq!(idle(), 4);
+        assert_eq!(pool.rebar_slabs().len(), 4);
+        assert_eq!(counters.gauges().private_allocation_bytes, live - 2 * SLAB);
+        assert_eq!(counters.metrics().idle_frees_by_cause.over_bound, first + 2);
+        let short = counters.metrics().idle_frees_by_cause.short_of_memory;
+        assert!(pool.free_idle_now(Instant::now() + PATIENCE));
+        assert!(pool.rebar_slabs().is_empty());
+        assert_eq!(
+            counters.metrics().idle_frees_by_cause.short_of_memory,
+            short + 4
+        );
+        assert_eq!(counters.gauges().private_allocation_bytes, live - 6 * SLAB);
+
+        let (a, b) = (take(4096), take(4096));
+        assert_eq!(a.allocation, b.allocation, "{name}: shared slab");
+        release(a);
+        within("only one ReBAR subrange live", || {
+            pool.rebar_slabs()[0].2 == 1
+        });
+        assert!(pool.free_idle_now(Instant::now() + PATIENCE));
+        assert_eq!(pool.rebar_slabs()[0].2, 1);
+        release(b);
+        within("last ReBAR subrange returned", || idle() == 1);
+        stock.clock.advance(crate::memory::QUIET_NANOS);
+        assert!(
+            pool.rebar_slabs().is_empty(),
+            "{name}: not trimmed when quiet"
+        );
+    });
+}
+
+/// Only the GPU address names the Managed device copy. A shortage asks
+/// the maker to retire it, but the earlier unbound read must finish first.
+#[test]
+fn a_short_pass_keeps_a_rebar_copy_until_its_address_read_retires() {
+    let library = fixture("ab_pointers");
+    each_device(|name, _, device| {
+        if !device.supports_rebar_buffers() {
+            println!("{name}: no separate ReBAR pool");
+            return;
+        }
+        let read = state(name, &device, &library, "ab_address");
+        let core = device.core();
+        let pool = &core.pool;
+        let _stock = stocked(core);
+        let cpu = device
+            .take_block(MemoryClass::Shared, READ)
+            .expect("host block");
+        let copy = device
+            .take_rebar_block(READ)
+            .expect("ReBAR take")
+            .expect("ReBAR available");
+        let managed = device
+            .new_managed_buffer((cpu.id, 0), Some((copy.id, 0)), READ, 0)
+            .expect("Managed buffer");
+        let pattern = [0xA5; READ as usize];
+        crate::tests::managed::on_device::write(&managed, 0, &pattern);
+        managed.did_modify_range(0, READ).expect("copy to ReBAR");
+        let queue = device.new_command_queue(1).expect("a queue");
+        let _abandon = Abandon(&queue);
+        let event = shared_event(&device);
+        let cmd = queue.command_buffer().expect("a command buffer");
+        cmd.encode_wait_for_event(event.as_event(), 1)
+            .expect("a wait");
+        let out = read_through(name, &device, &read, &cmd, managed.gpu_address());
+        cmd.commit().expect("a commit");
+        assert_eq!(pool.reaching.in_flight(), 1);
+        let allocation = copy.allocation;
+        drop(managed);
+        device.release_block(copy).expect("return device copy");
+        device.release_block(cpu).expect("return host block");
+        let waiting = || {
+            pool.rebar_slabs()
+                .iter()
+                .any(|a| a.0 == allocation && a.2 == 0)
+        };
+        within("returned ReBAR copy", waiting);
+        crate::memory::free_ahead_of_retry(core);
+        pool.await_pass();
+        assert!(waiting(), "{name}: released under the address read");
+        event.set_signaled_value(1);
+        finished(name, &cmd);
+        assert_eq!(cmd.error(), None, "{name}: reading by address");
+        let data = out.contents().expect("Shared output");
+        // SAFETY: ab_address wrote READ bytes to this Shared buffer and retired.
+        let bytes = unsafe { std::slice::from_raw_parts(data.as_ptr(), READ as usize) };
+        assert_eq!(bytes, &pattern, "{name}: device copy contents");
+        within("retired ReBAR copy returned to driver", || {
+            pool.rebar_slabs().is_empty()
+        });
+        pool.await_pass();
+        assert!(device.loss().is_none(), "{name}: device lost");
+    });
+}
