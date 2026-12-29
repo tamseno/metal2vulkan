@@ -4153,17 +4153,14 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
 
     /// A draw reads, through a texture, the attachment its own pass renders, as Metal reads a
     /// render target: after a memory barrier, what an earlier draw of the pass rendered, at the
-    /// fragment's own pixel and at another pixel. Through the feedback loop, the read at the own
-    /// pixel waits on one by-region barrier inside the rendering, and the read at another pixel on
-    /// the rendering ended and begun again around one barrier; the pass's first such draw moves the
-    /// image to the feedback layout, a barrier of its own. Through a copy, on a device without the
-    /// loop, the pass's first such draw, the pass's first draw, clears the image's shadow to the
-    /// pass's clear colour, and the one after the memory barrier copies what it reads into the
-    /// shadow, each between two barriers of their own, and the memory barrier records nothing. The
-    /// rendering ends and begins again through the loop around the move, and around the barrier for
-    /// the read at another pixel, and once through a copy, whose clear of the shadow goes before
-    /// the rendering begins (`Metrics::rendering_interrupts`). In place, on a device without the
-    /// loop whose target takes the input usage, the read at the fragment's own pixel goes through
+    /// fragment's own pixel and at another pixel. The feedback loop orders the first read after
+    /// the clear. An early move to the feedback layout uses a by-region barrier after a local
+    /// clear, or a transfer clear before rendering for a nonlocal read. Otherwise the move itself
+    /// orders the clear, ending and restarting the rendering. The read after the blue draw waits
+    /// on one by-region barrier at its own pixel and one rendering restart at another pixel.
+    /// Through a copy, the first draw clears the shadow and the second reading draw copies the
+    /// result into it. Only the copy restarts rendering. On a device without the loop whose target
+    /// takes the input usage, the read at the fragment's own pixel goes through
     /// the pass's input attachment: nothing ends the rendering or is copied, and one barrier inside
     /// the subpass orders the clear before the first read and one what the memory barrier orders
     /// before the second, but where the reading pipeline orders its reads after earlier draws
@@ -4219,6 +4216,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 settled(&device);
                 let before = counters.metrics();
                 let seen = (home_moves(handle), feedback_moves(handle));
+                let recorded = crate::tests::layouts::barriers(handle);
                 let command_buffer = queue.command_buffer().expect("a command buffer");
                 let mut encoder = (command_buffer.render_command_encoder(&pass(&color, None)))
                     .unwrap_or_else(|error| panic!("{name}: {error}"));
@@ -4241,8 +4239,12 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 ran(name, &command_buffer);
                 let after = counters.metrics();
                 let shadows = counters.gauges();
-                // Through the loop: the pass's first, the move, the memory barrier's, the segment's
-                // end, which moves the image home. Through a copy: the pass's two, two around the shadow's clear and two
+                // Through the loop the early clear records two barriers before the first draw:
+                // a move followed by a by-region dependency on the clear, or a pair around a
+                // transfer clear. Neither needs a separate pass start. Otherwise a pass start
+                // where layouts differ precedes the move. Both paths then order the blue draw
+                // and move the image home at the segment's end.
+                // Through a copy: the pass's two, two around the shadow's clear and two
                 // around the copy, the segment's end, and the upload's two, which the submission
                 // records ahead of the pass: the one that moves the new shadow home, from
                 // undefined to shader-read-only, where the copies' barriers take it from, and the
@@ -4250,9 +4252,10 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 // for the memory barrier (the pipeline's own order in place of the second, where it
                 // has one), the segment's end. Under unified image layouts the pass's
                 // start and end record nothing.
+                let early_clear = looped && !metal2vulkan::env_vars::disable_transfer_clear();
                 let barriers = match (looped, in_place, unified) {
-                    (true, _, false) => 4,
-                    (true, _, true) => 3,
+                    (true, _, true) if !early_clear => 3,
+                    (true, _, _) => 4,
                     (false, true, false) => 5 - ordered,
                     (false, true, true) => 3 - ordered,
                     (false, false, false) => 9,
@@ -4265,6 +4268,11 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                     ),
                     (barriers, 1),
                     "{name} {case}: barriers, passes"
+                );
+                assert_eq!(
+                    crate::tests::layouts::barriers(handle) - recorded,
+                    barriers,
+                    "{name} {case}: vkCmdPipelineBarrier2 calls"
                 );
                 // By cause: the pass's start and its move home, which through the loop the segment's
                 // end makes, and that end; the rest inside the pass, but the upload's two.
@@ -4283,10 +4291,10 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                     .zip(causes(&before))
                     .map(|(after, before)| after - before)
                     .collect();
-                let start = u64::from(!unified);
+                let start = u64::from(!unified && !early_clear);
                 let home = u64::from(!unified && !looped);
                 let expected = match (looped, in_place) {
-                    (true, _) => [start, home, 0, 0, 1, 0, 2],
+                    (true, _) => [start, home, 0, 0, 1, 0, 2 + u64::from(early_clear)],
                     (false, true) => [start, home, 0, 0, 1, 0, 2 - ordered],
                     (false, false) => [start, home, 0, 0, 1, 2, 4],
                 };
@@ -4322,21 +4330,23 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                 // read, of the clear, waits on one too, and the second on none where its pipeline
                 // orders it.
                 let own_pixel = case == "own pixel";
+                let inside = match (looped, own_pixel) {
+                    (true, true) => 1 + u64::from(early_clear),
+                    (true, false) => 0,
+                    (false, _) => 2 * u64::from(in_place) - ordered,
+                };
                 assert_eq!(
                     after.in_pass_barriers - before.in_pass_barriers,
-                    2 * u64::from(in_place) - ordered + u64::from(looped && own_pixel),
+                    inside,
                     "{name} {case}: barriers inside the rendering"
                 );
-                // The rendering ended and began again inside the one pass: through the loop, around
-                // the move (the rendering begins before it, for the clear the read sees), and
-                // around the memory barrier's barrier where the read is not at the fragment's own
-                // pixel; through a copy, once, around its copy, the shadow's clear going before
-                // the rendering begins. In place, never.
-                let interrupts = match (looped, in_place, own_pixel) {
-                    (_, true, _) => 0,
-                    (true, false, true) => 1,
-                    (true, false, false) => 2,
-                    (false, false, _) => 1,
+                // The feedback move restarts rendering only without the early clear. The
+                // nonlocal read after the blue draw always needs its own restart. A shadow
+                // copy restarts rendering once and an input attachment needs no restart.
+                let interrupts = match (looped, in_place) {
+                    (true, _) => u64::from(!early_clear) + u64::from(!own_pixel),
+                    (false, true) => 0,
+                    (false, false) => 1,
                 };
                 assert_eq!(
                     after.rendering_interrupts - before.rendering_interrupts,
@@ -4771,8 +4781,9 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
     /// input usage, a clear of the image's shadow to the pass's clear colour stands for the copy of
     /// a cleared target, which no copy counts; after a load, or after one draw of the pass, of a
     /// pipeline that reads no texture, the reading draw copies the whole target. Through the
-    /// feedback loop nothing copies, and the move to the feedback layout orders the clear, so no
-    /// barrier goes inside the rendering.
+    /// feedback loop nothing copies. When the first draw reads a clear, the early move to the
+    /// feedback layout needs a by-region barrier after the clear. Otherwise a move that follows
+    /// the clear orders the read and interrupts the rendering.
     #[test]
     fn every_device_reads_its_cleared_attachment_at_its_pass_first_draw() {
         use crate::{HostBytes, LoadAction};
@@ -4871,6 +4882,17 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                         .core()
                         .has_bug(crate::floor::DriverBug::InputAttachmentReads)
                         && drawn;
+                    let local_clear = looped
+                        && clears
+                        && !drawn
+                        && !metal2vulkan::env_vars::disable_transfer_clear();
+                    if looped {
+                        assert_eq!(
+                            after.rendering_interrupts - before.rendering_interrupts,
+                            u64::from(drawn || (clears && !local_clear)),
+                            "{name} {case}: rendering restarts for the feedback move"
+                        );
+                    }
                     if in_place {
                         assert_eq!(
                             after.rendering_interrupts - before.rendering_interrupts,
@@ -4885,7 +4907,7 @@ define internal void @_GLOBAL__sub_I_() section "air.static_init" {
                         ),
                         (
                             u64::from(in_place),
-                            u64::from(in_place && clears && !switched)
+                            u64::from(local_clear || (in_place && clears && !switched))
                         ),
                         "{name} {case}: the draw's read in place, and the barriers inside the \
                          rendering, one after a clear in the same rendering"
