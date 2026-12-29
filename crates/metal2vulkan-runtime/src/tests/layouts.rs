@@ -2568,8 +2568,8 @@ mod on_device {
     /// moves them home, zeroing them, and ends the upload, so every barrier of theirs is its own,
     /// and the blit's and the segment's end are recorded at the calls. Then, over those textures,
     /// home now: a replace, a blit, a pass and a read. The read's and the command buffer's barriers
-    /// are recorded at the calls; the two around the replace's copy, its upload's last, and each
-    /// upload's end on the submit thread, with no zeroing. Counted against the barrier commands the device's table saw on each thread.
+    /// are recorded at the calls. A terminal replacement can fold the host dependency into
+    /// the second barrier around its copy. Check both paths against the device's dispatch table.
     #[test]
     fn the_submit_thread_s_barriers_are_counted_apart() {
         let _recording = Recording::start();
@@ -2620,8 +2620,11 @@ mod on_device {
                 clears >= 1,
                 "{name}: the textures' zeroing, a barrier after it"
             );
-            // At least the textures' move home and the upload's end.
-            assert!(submit >= 2, "{name}: {submit} submit barriers");
+            // The zeroing transition reaches the host. Only the original upload path
+            // records a separate global barrier after it.
+            let trailing = u64::from(!crate::submit::compact_uploads());
+            assert_eq!(submit, 1 + trailing, "{name}: home and upload end");
+            assert_eq!(clears, 1, "{name}: one transition after the clears");
             assert_eq!(
                 (all, submit + clears),
                 (recorded, on_submit),
@@ -2652,9 +2655,9 @@ mod on_device {
                  thread; counted {all}, {submit} at submission, {clears} after clears"
             );
             assert_eq!(clears, 0, "{name}: no texture zeroed");
-            // At least two for the replace, the last copy of its upload, that upload's end and the
-            // read's.
-            assert!(submit >= 4, "{name}: {submit} submit barriers");
+            // Two around the replace, a separate host barrier only on the original
+            // path, and the end of the read's upload on either path.
+            assert_eq!(submit, 3 + trailing, "{name}: replace and read");
             // At least two for the blit, two for the pass (none under unified image layouts, where
             // the target moves nothing), the segment's end and two for the read.
             let least = if device.core().capabilities.unified_layouts {

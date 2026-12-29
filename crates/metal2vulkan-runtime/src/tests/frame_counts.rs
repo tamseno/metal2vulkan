@@ -59,7 +59,7 @@ mod on_device {
         submissions, runtime_command_buffers, passes, barriers, upload_barriers, submit_barriers,
         rendering_interrupts, home_moves, bytes_copied, managed_bytes_captured, over_copies,
         over_copy_bytes, attachment_read_copies, attachment_read_copy_bytes, resolve_copies,
-        texture_clears, ring_writes, pushes, buffer_sets_written, buffer_sets_held,
+        texture_clears, texture_clear_barriers, ring_writes, pushes, buffer_sets_written, buffer_sets_held,
         synchronizations, synchronizations_spared, pipelines_created, renderings_joined,
         copies_ahead,
     }
@@ -500,16 +500,21 @@ mod on_device {
                     ("pushes", 2),
                 ]
             }
-            // The zeros go in an upload ahead of the blit, copied on every device.
-            _ => vec![
-                ("runtime_command_buffers", 1),
-                ("passes", 1),
-                ("barriers", 5 + moves),
-                ("upload_barriers", 3),
-                ("submit_barriers", 2),
-                ("home_moves", 3 * moves),
-                ("texture_clears", 1),
-            ],
+            // In the lone upload the zeroing's final image barrier reaches the host.
+            // Compact uploads omit the trailing global barrier, never the image barrier.
+            _ => {
+                let trailing = u64::from(!crate::submit::compact_uploads());
+                vec![
+                    ("runtime_command_buffers", 1),
+                    ("passes", 1),
+                    ("barriers", 4 + moves + trailing),
+                    ("upload_barriers", 2 + trailing),
+                    ("submit_barriers", 1 + trailing),
+                    ("home_moves", 3 * moves),
+                    ("texture_clears", 1),
+                    ("texture_clear_barriers", 1),
+                ]
+            }
         };
         counts.push(("submissions", 1));
         counts
