@@ -456,24 +456,26 @@ the runtime's, the command line's, the compile worker's and every validation too
   runs back into it, is a plain access of the argument buffer's memory there, reading or writing
   that word, as Metal's Tier 2 argument buffer is laid out as the equivalent C structure. A
   command's `set_vertex_buffer`, with an attribute stride or without, and `set_fragment_buffer`, its
-  `draw_primitives` of any primitive type and `draw_indexed_primitives` of a constant one that is no
-  strip (each at a place of its own, with a word of 1 for the type it names and of 0 for each other,
-  `IndirectDrawLayout::draws`),
+  `draw_primitives` and `draw_indexed_primitives` of any primitive type (each at a place of its own,
+  with a word of 1 for the type it names and of 0 for each other, `IndirectDrawLayout::draws`),
   its `draw_patches` (a plain draw's arguments of patches, the factors' and the patch
   indices' addresses in the index token's place, and the factor scale rounded to `half`), its `draw_indexed_patches` (the same, and the
   control-point indices' address past that place), its `reset` and its `copy_command` (another
   command's record, where both buffers' commands hold the same slots) write them, each only where
   the command's index is below the buffer's capacity (a copy's source too); a function that copies
   states `RuntimeFact::CommandCopies`, as a record names its pipeline state by a number alone, and one
-  that draws states each type it names, or that it finds one as it runs (`RuntimeFact::EncodedDraw`),
-  as a pipeline draws one topology. A kernel's
+  that draws states each type it names, or that it finds one as it runs, and whether of an indexed
+  draw (`RuntimeFact::EncodedDraw`), as a pipeline draws one topology, and the index buffer that says
+  where a strip restarts is one the consumer binds. A kernel's
   `compute_command`, its `set_kernel_buffer`, `set_threadgroup_memory_length`,
   `concurrent_dispatch_threadgroups`, `concurrent_dispatch_threads`, `set_stage_in_region`,
   `set_barrier`, `clear_barrier`, `set_compute_pipeline_state`, `copy_command` and `reset` write the
   records `pipeline::IndirectDispatchLayout` states, and what a pipeline or the command stream holds of them
   the module states: each threadgroup size (`RuntimeFact::EncodedDispatch`), each threadgroup memory
   length (`RuntimeFact::EncodedThreadgroupMemory`), none where the kernel finds it as it runs, and a
-  barrier (`RuntimeFact::EncodedBarrier`). A command's pipeline state is the low word of the 8 bytes
+  barrier (`RuntimeFact::EncodedBarrier`). The record holds the size and, in a layout of
+  `IndirectDispatchLayout::with_lengths`, the lengths, `IndirectDispatchLayout::length` each, whether
+  or not the module names them. A command's pipeline state is the low word of the 8 bytes
   a `compute_pipeline_state` member holds, written at `IndirectDispatchLayout::state`: a number the
   consumer gives each state, never 0, of which it finds the pipeline. A kernel that writes one
   states `RuntimeFact::EncodedDispatchState`. A kernel that copies dispatches states
@@ -2301,9 +2303,10 @@ category, and says what makes an operation carry the note and what may differ. E
   `BlitCommandEncoder::GENERATE_MIPMAPS_NOTE` on every device: each level is the device's linear
   filter of the one above at the scaled texel centres, its blit chain (`vkCmdBlitImage` with
   `VK_FILTER_LINEAR`), or, of a view in another format than its image's or a format the device
-  renders but its blits do not filter, or of `BGR10_XR_sRGB` or `BGRA10_XR_sRGB`, a draw that weighs
-  the same four texels in the fragment stage; one neither makes is `Gap::MipmapFilter`. The device's filter is not Apple's datapath,
-  whose answers also differ between Apple's GPUs (an M3 Max's and an M4's by up to a unit in the
+  renders, as itself or through its word, but its blits do not filter, or of `BGR10_XR_sRGB` or
+  `BGRA10_XR_sRGB`, a draw that weighs the same four texels in the fragment stage; one neither makes
+  is `Gap::MipmapFilter`, which names the texture's usage, type, size and levels. The device's
+  filter is not Apple's datapath, whose answers also differ between Apple's GPUs (an M3 Max's and an M4's by up to a unit in the
   last place). Against the M3 Max, 2 bytes of the four levels of an 8x8 `RGBA8Unorm` differ, each by
   1, on every device compared (the conformance case `blit-generated-mipmaps`: the Radeon 780M, the
   RX 7900 XTX, the RX 550, the Iris Xe and llvmpipe). The levels of a 64x64 `BGR10_XR` and of a

@@ -3915,6 +3915,7 @@ impl Kernel {
         if let Ok(pipeline) = variants.in_cells(key) {
             return Ok(pipeline);
         }
+        crate::submit::hand_over();
         let began = host_time();
         let waited = |core: &Core| {
             let ended = host_time();

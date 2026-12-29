@@ -16,7 +16,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::ops::Index;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 /// The slots of [`Gauges::threads`]: as many as a device runs threads while no handler stays, its
 /// reaper, cache, block-maker, submit, completion and host threads.
@@ -819,6 +819,9 @@ struct Atomics {
     gauges: Kinds<GAUGES>,
     /// [`Gauges::threads`]: each slot a running thread's id, 0 where none holds it.
     threads: [AtomicU64; THREADS],
+    /// The ids of the running threads that found every slot of `threads` held as they started
+    /// ([`Counters::thread_started`]).
+    slotless: Mutex<Vec<u64>>,
     /// Each [`Stage`]'s histogram, at its index.
     stages: [[AtomicU64; STAGE_BUCKETS]; 4],
     handler_steps_nanos: [AtomicU64; HANDLER_STEPS],
@@ -1989,19 +1992,23 @@ impl Counters {
     }
 
     /// Holds a slot of [`Gauges::threads`] for the calling thread, a thread the runtime started,
-    /// until the guard drops as it ends.
+    /// until the guard drops as it ends. One that finds none free takes that of the next thread to
+    /// end, so the threads that stay are the ones listed.
     pub(crate) fn thread_started(&self) -> ThreadSlot {
         let id = os_thread_id();
-        self.slot_of(0, id);
+        let mut slotless = self.slotless();
+        if !self.slot_of(0, id) {
+            slotless.push(id);
+        }
+        drop(slotless);
         ThreadSlot {
             counters: self.clone(),
             id,
         }
     }
 
-    /// Whether the thread `id` holds a slot of [`Gauges::threads`].
-    pub(crate) fn has_slot(&self, id: u64) -> bool {
-        (self.atomics.threads.iter()).any(|slot| slot.load(Relaxed) == id)
+    fn slotless(&self) -> MutexGuard<'_, Vec<u64>> {
+        (self.atomics.slotless.lock()).unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Gives the first slot of [`Gauges::threads`] that holds `from`, 0 for a free one, to the thread
@@ -3855,11 +3862,17 @@ counted! {
     indirect_state_runs: u64 = IndirectStateRuns,
     /// The times a command buffer waits for its own part so far, for the CPU to read which pipeline
     /// states a function gave the draws it executes next
-    /// ([`RenderCommandEncoder::execute_commands_in_buffer`](crate::RenderCommandEncoder::execute_commands_in_buffer)):
-    /// one for all executions with no write of their commands in between, and none for commands whose
-    /// states the CPU set. Metal counts none.
+    /// ([`RenderCommandEncoder::execute_commands_in_buffer`](crate::RenderCommandEncoder::execute_commands_in_buffer)),
+    /// or where the indices of the indexed strips lie that one encoded or copied, or which states a
+    /// kernel gave the dispatches, where the program asked many for their ID, or which threadgroup
+    /// sizes and threadgroup memory lengths a kernel gave them that it found as it ran:
+    /// one for all executions with no write of their commands in between, one for each of commands of
+    /// such sizes while a texture over a buffer in an image of its own, or a heap placement whose bytes
+    /// another shares, lives on the device, and none for commands whose states the CPU set. Metal
+    /// counts none.
     indirect_state_trips: u64 = IndirectStateTrips,
-    /// Those of dispatches whose range held a command with no dispatch yet, left to be recorded as
+    /// Those of dispatches whose range held a command with no dispatch yet, or one a kernel may have
+    /// given its pipeline state, or a size it found as it ran, left to be recorded as
     /// their command buffer commits, or ahead of a copy over their commands, with what each command
     /// holds then: each in a `VkCommandBuffer` of its own. Metal counts none.
     indirect_deferred_executions: u64 = IndirectDeferredExecutions,
@@ -4188,7 +4201,8 @@ pub struct LenMakes {
     pub bytes: u64,
 }
 
-/// A thread's slot in [`Gauges::threads`], where it holds one, given back as it drops.
+/// A thread's slot in [`Gauges::threads`], where it holds one, which goes as it drops to a thread
+/// that runs without one.
 pub(crate) struct ThreadSlot {
     counters: Counters,
     id: u64,
@@ -4196,7 +4210,16 @@ pub(crate) struct ThreadSlot {
 
 impl Drop for ThreadSlot {
     fn drop(&mut self) {
-        self.counters.slot_of(self.id, 0);
+        let mut slotless = self.counters.slotless();
+        match slotless.iter().position(|&other| other == self.id) {
+            Some(at) => {
+                slotless.swap_remove(at);
+            }
+            None => {
+                let next = slotless.pop().unwrap_or(0);
+                self.counters.slot_of(self.id, next);
+            }
+        }
     }
 }
 
@@ -4232,8 +4255,9 @@ counted! {
     Gauges, Gauge, GAUGES;
 
     /// The OS id of each thread the device runs (its reaper, cache, block-maker, submit, completion
-    /// and host threads, and as many of the threads started for handlers that stay as there are
-    /// slots left, one without a slot taking that of the next to end), in no order, 0 in a slot no
+    /// and host threads, and as many of the threads started for handlers that stay, or in the submit
+    /// thread's place, as there are slots left, one without a slot taking that of the next to end),
+    /// in no order, 0 in a slot no
     /// thread holds; all 0 on an OS whose thread ids the runtime does not read. The harness tells
     /// the runtime's own threads from the driver's by them.
     threads: [u64; THREADS],

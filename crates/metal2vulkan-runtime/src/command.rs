@@ -3,6 +3,7 @@
 
 use crate::agreed::Late;
 use crate::alias::{Aliased, Marks, Placement, Use};
+use crate::beside::Beside;
 use crate::blit::CopyRun;
 use crate::bound::Size;
 use crate::buffer::{Buffer, BufferInner, BufferObject};
@@ -28,7 +29,7 @@ use crate::kept::{empty, ByKind, Handle, Lent, Uncounted, KEPT_BOUND};
 use crate::later::Later;
 use crate::loops::Loops;
 use crate::memory::{Block, BlockId};
-use crate::over::{self, Outside, Overs, Reached, Through};
+use crate::over::{self, Outside, Overs, Reached, Span, Through};
 use crate::pipeline::{Compiled, ComputePipelineState, Listed, PUSH_STAGES};
 use crate::queue::QueueInner;
 use crate::record::{self, Reach, Recorder};
@@ -435,6 +436,9 @@ pub(crate) struct Building {
     /// The images its passes left in the feedback layout: none once a command buffer ends
     /// ([`close`](Self::close)).
     loops: Loops,
+    /// What its draws read as words and as texels of the same bytes, on a driver that mixes the two
+    /// up (`crate::beside`).
+    beside: Beside,
     /// The compute pipeline bound in the current segment's command buffer
     /// ([`bind_compute`](Self::bind_compute)).
     pub(crate) bound: Option<vk::Pipeline>,
@@ -1085,6 +1089,9 @@ pub(crate) struct Pending {
     /// Scheduled while its queue held it, not staged, for room (`WorkState::hold`), numbered in
     /// the order of those holds: its staging schedules it no more.
     pub(crate) held: Option<u64>,
+    /// Its next segment is being recorded by a thread that gave up its place as the submit thread for
+    /// it (`submit::hand_over`).
+    pub(crate) out: bool,
     /// The host time at its commit ([`host_time`](crate::host_time)).
     pub(crate) committed: u64,
     /// What names the cause of its wait to be scheduled, set as it is committed
@@ -1203,6 +1210,7 @@ impl CommandBuffer {
                         owed: None,
                         unordered: Unordered::default(),
                         loops: Loops::default(),
+                        beside: Beside::default(),
                         bound: None,
                         sized: None,
                         arrays: false,
@@ -1960,6 +1968,7 @@ impl CommandBuffer {
             withdrawn: None,
             error: state.ended,
             held: None,
+            out: false,
             committed: state.times.kernel_start,
             since: Since::default(),
             uncommitted,
@@ -2662,6 +2671,7 @@ impl Building {
         self.last().command = Some(command);
         // The barrier that ended the command buffer before it ordered every earlier command.
         self.unordered.begin();
+        self.beside.begin();
         self.forget_bindings();
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         self.loop_log.push(LoopEvent::Begin);
@@ -2971,6 +2981,16 @@ impl Building {
         Ok(left)
     }
 
+    /// Leaves one empty after the segment [`leaves_segment`](Self::leaves_segment) left, before any
+    /// command goes behind it: its place is the next.
+    ///
+    /// Err: as [`leaves_segment`](Self::leaves_segment).
+    pub(crate) fn leaves_another(&mut self) -> Result<(), Error> {
+        self.split()?;
+        self.last().continues = true;
+        Ok(())
+    }
+
     /// Ends the segment here, where it has commands and executions were left, for them to be
     /// recorded ahead of the next command, which goes in a new one.
     ///
@@ -3044,7 +3064,7 @@ impl Building {
 
     /// Whether an execution of `commands` was left.
     pub(crate) fn defers(&self, commands: &IndirectCommandBuffer) -> bool {
-        (self.deferred.iter()).any(|left| left.commands.is(commands))
+        (self.deferred.iter()).any(|left| left.execution.commands.is(commands))
     }
 
     /// Lists what each segment hands over of memory another API shares ([`Segment::handed`])
@@ -3599,6 +3619,12 @@ impl Building {
         ([self.segment, self.number], marks)
     }
 
+    /// For the device tests: how many buffers its command buffer keeps.
+    #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+    pub(crate) fn buffers_kept_for_test(&self) -> usize {
+        self.gpu.kept.buffers.len()
+    }
+
     /// The number the current segment began with, and its next command's ([`number`](Self::number)).
     pub(crate) fn numbers(&mut self) -> [u64; 2] {
         let number = self.number();
@@ -3798,6 +3824,23 @@ impl Building {
         self.order(command, moves, Metric::OtherBarriers);
         self.count_by(Metric::HomeMoves, home_moves(moves));
         Ok(())
+    }
+
+    /// Whether each of its draws says what it reads (`crate::beside`).
+    pub(crate) fn looks_beside(&self) -> bool {
+        self.beside.looks()
+    }
+
+    /// A draw reads `texels` of linear images over buffers and `words` of buffers: whether a
+    /// barrier goes before it (`crate::beside`).
+    pub(crate) fn reads_beside(
+        &mut self,
+        texels: impl Iterator<Item = Span>,
+        words: impl Iterator<Item = Span>,
+    ) -> bool {
+        let kept = &self.gpu.kept.buffers;
+        let over = |lines: Span| kept.iter().any(|buffer| lines.meets(buffer.span()));
+        self.beside.read(texels, words, over)
     }
 
     /// The images its passes left in the feedback layout.

@@ -182,7 +182,8 @@ them over this crate's items:
 
 ### Teardown
 
-The runtime runs six threads per device, and more only while handlers that stay hold some: the
+The runtime runs six threads per device, and more only while handlers that stay hold some or a
+pipeline is made for what the submit thread records (Queues, command buffers and events): the
 block-maker, which makes the pool's allocations ahead of need and the runtime's fixed-size internals
 off every caller's thread (Memory blocks and buffers) and frees device memory, the submit thread,
 the completion thread, the host thread, which runs the completion thread's rounds for what the host
@@ -955,9 +956,7 @@ enables it (Chosen by a query, "Capture and replay"):
   is at its address, where the consumer gives each command that sets its own state that state again
   before the commit that puts the bytes back, one made with the number it had
   (`CommandRecords::commands` names the state of each, whoever set it, and tells the number of one
-  that is gone; `CommandRecords::dispatches` the same of a dispatch. That order is the contract for
-  both, though a dispatch runs alike in the other, as setting its state writes the number its bytes
-  hold), and the device's indirect command zeros are at theirs, which a slot nothing is
+  that is gone), and the device's indirect command zeros are at theirs, which a slot nothing is
   bound to and a command that reads no index name. `Device::indirect_command_zeros` answers the
   capture of the zeros (`None` for a device that made no indirect command buffer, which makes
   nothing), and `Device::replay_indirect_command_zeros(capture, identity)` takes them again, with
@@ -3886,7 +3885,7 @@ that may reach one through a handle (`Metrics::two_plane_contents`,
   declares a read of such a target until the target goes (`Gauges::two_plane_textures` counts one
   held in two planes from there). So too a pass renders into a colour
   texture made without `RenderTarget` usage whose image has the attachment usage, which it takes for
-  the passes that resolve into it (Metal's validation stops both; `Refusal::AttachmentUsage` names
+  the passes that resolve into it, or for its levels (Known gaps of textures) (Metal's validation stops both; `Refusal::AttachmentUsage` names
   why another is refused).
 
 ### A texture's contents, saved and restored
@@ -3967,6 +3966,12 @@ same colour with the larger mantissas.
     buffer that is no surface, in which Metal lays both planes (`Gap::TextureOverBuffer`);
   - a blit between two two-plane YCbCr textures of a region that covers a part of a chroma pair's
     texels (`Gap::TextureBytes`).
+- A `memory_coherence_device` texture that a function declares `access::read` is a sampled image,
+  and SPIR-V has no word that makes another dispatch's write visible to a read of one. Where a
+  second dispatch writes a texel while the function runs, the function's read behind an acquire
+  fence may answer the texel it read before the fence. A Radeon 780M and an RX 550 (RADV, Mesa
+  26.3.2) answer so (`two-kernels-side-by-side`, `read-only-texels`), and Metal the texel written. A
+  texture declared `access::read_write` is a storage image and is read as Metal reads it.
 - `generate_mipmaps` refuses an `RGB10A8_2P_XR10` texture (`Gap::MipmapFilter`). Metal takes the call
   (`texture-levels-of-two-planes`), but on an Apple M3 Max (macOS 27.0.1) a view of the second or
   third level of such a texture reads what no program wrote, even behind a clear of that level alone,
@@ -4040,21 +4045,13 @@ same colour with the larger mantissas.
   texture view of its own.
 - On a Radeon (RADV of Mesa 26.3.2) a draw can read some bytes in the wrong order where one draw
   reads a buffer and another a texture over the same bytes of it (`Buffer::new_texture`), though
-  nothing wrote them between: 8-byte parts of one cache line come out exchanged, in the words or in
-  the texels. A plain Vulkan program shows it on every Radeon run, of 2,560 pairs each:
-  - on an RX 550 (Polaris 12), words read by fragments behind texels read by fragments were wrong in
-    2,409 to 2,523, behind texels read by vertices in 320, and ahead of those in 217 to 255;
-  - on a Radeon 780M, a vertex function's texels beside a fragment function's words were wrong in
-    either order, in 106 to 147 pairs, and with the rendering ended between the two draws too;
-    texels and words both read by fragments were right;
-  - on an RX 7900 XTX it was the same functions, in fewer pairs: 31 to 36 with the rendering ended
-    between the draws, and some texels behind the words in one rendering.
-
-  Two dispatches were right on all three, and so was every pair with a barrier from shader reads to
-  shader reads between the draws. Vulkan asks for none between two reads, and lavapipe needs none.
-  More usage of the image, a mutable format or the alias flag changed nothing. No query tells such a
-  card, and nothing stands in: a program that needs both reads there can read the bytes one way in
-  both draws. The conformance case `words-read-behind-their-texels` shows it on the RX 550.
+  nothing wrote them between: 8-byte parts of one cache line come out exchanged. The driver-bug row
+  `floor::DriverBug::WordsBesideTexels` mends what a render encoder is told its draws read (Render
+  encoders). Not mended: words or texels a draw reaches through a resource ID or an address that no
+  `use_resource` declared; the factors and the index buffers of a draw of patches; a draw that reads
+  the same bytes both ways itself, as no barrier stands inside a draw; and a dispatch behind a draw
+  that read the same bytes the other way, which no program here has measured. A program that does one
+  of these there can read some of the bytes in the wrong place.
 - A multisample `Depth32Float_Stencil8` texture that is no render target, whose image takes the
   attachment usage for its zeroing (Memory blocks and buffers), holds the depth compression's
   metadata too on a device that then keeps some. At 4 samples and sizes from 16 x 16 to
@@ -4407,10 +4404,20 @@ same colour with the larger mantissas.
   into which the translator's pipeline writes Metal's word and a `Clear` writes the word of
   Metal's clear. Copies move its bytes, the two formats' texels being the same size. On such a
   device every single-sample texture of the format whose usage has `RenderTarget` (Metal's
-  unknown usage among them) is made so, sampled or not. The mutable flag's cost on its sampled
+  unknown usage among them) is made so, sampled or not, and so is one without it that shaders read,
+  of more than one level, where the device's blits do not filter the format: `generate_mipmaps`
+  draws its levels (the conformance case `mipmaps-of-read-words`), and a pass renders into it as
+  into a target, as plain Metal does. A texture of one level keeps its own format, and a pass over
+  it stays refused (`Refusal::AttachmentUsage` of `AttachmentUsageCause::Image`), where plain Metal
+  renders into it. The mutable flag's cost on a target's sampled
   reads, against an image of its own format without the flag: on an RTX 3090, 4096x4096 RG16Unorm,
   200 runs, one sequential pass: +0.05% at the median, inside the runs' spread; not measured on
-  other cards. An
+  other cards. The cost of the word's image on the sampled reads of a texture of several levels,
+  against an image of its own format: 4096x4096, one linear sample for each four texels of level 0,
+  medians of 31 dispatches by turns, five rounds. On an RTX 2080 (NVIDIA, its clock held),
+  `RGB9E5Float`, `A1BGR5Unorm`, `ABGR4Unorm`, `BGRA4Unorm` and `R8Unorm_sRGB`: from -1.5% to +0.5%
+  where the texels are noise, inside the runs' spread, and 8% to 40% less where they are flat. On an
+  RX 550 (RADV), `RGB9E5Float`: within 0.13% on both. The bytes are the same. An
   `R8Unorm_sRGB` clear stores the 8-bit codes of the sRGB transfer of each channel in `f64`, where
   Metal's clear encodes through its twelve-bit table: the two may store different codes near the
   half between two of them, where an Apple M3 Max stored the lower one
@@ -4419,13 +4426,17 @@ same colour with the larger mantissas.
   - a multisampled texture of such a format, a view as one, and so its resolve:
     `Gap::TextureFormat` (the device's image of a format without the colour attachment feature
     takes one sample alone);
-  - `BlitCommandEncoder::generate_mipmaps` of such a target read through a swizzle, or of a cube
-    where set 1 has no fetch tail, or a full one: `Gap::MipmapFilter` (another's levels are drawn,
-    as its passes are);
+  - `BlitCommandEncoder::generate_mipmaps` of such a texture read through a swizzle, or of a cube
+    where set 1 has no fetch tail, or a full one, and of the `R8Unorm_sRGB` view of an `R8Unorm`
+    texture made without `PixelFormatView` usage, whose image lists no word: `Gap::MipmapFilter`
+    (another's levels are drawn, as a target's passes are);
   - an 8-bit sRGB texture on a device that does not sample its own Vulkan format, which holds it
     in no other format (`R8G8_SRGB` on every NVIDIA venue and on the Iris Xe under ANV; `R8_SRGB`
     and `R8G8_SRGB` on lavapipe and on the UHD 630 under Intel's Windows driver):
-    `Gap::TextureFormat` of `TextureFormatCause::FormatQuery`, and as `WordAttachment::of` then
+    `Gap::TextureFormat` of `TextureFormatCause::FormatQuery` (its UNORM twin with a decode in the
+    shader is right for reads, gathers and nearest samples alone: a linear filter would average the
+    encoded codes, and no texture's making says which sampler will read it), and as
+    `WordAttachment::of` then
     serves it with no word, a render pipeline into it is the translator's refusal of the device's
     lack of the format;
   - a render pipeline that blends into a word attachment, but with factors one and zero, added,
@@ -6100,10 +6111,17 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
   once a host wait has seen its submission's progress value, so a pair the device never
   wrote (a submission it cancelled at a reset) reads as no times at once;
   `Texture::get_bytes`'s copy out of its staging span, whose bytes reach only the caller's
-  buffer, at offsets and lengths from the call's checked region; and the words that name the
+  buffer, at offsets and lengths from the call's checked region; the words that name the
   pipeline states a function gave the commands of an indirect command buffer, each looked up among
   the states the device keeps for functions to name, which decide only which of them a command of
-  that execution draws with, or that it draws nothing. The parameter ring
+  that execution draws with, or that it draws nothing; the records of its commands that may be
+  indexed strips a function gave, of which each one's primitive type is one of Metal's and the
+  address, count and type of its indices decide only which of the device's buffers in use that one
+  command's draw reads them in, one that holds them all, or that it draws nothing; and the records of an indirect command
+  buffer's dispatches, whose states are looked up the same way, and whose threadgroup sizes and
+  memory lengths are checked against the limits an encoder's own are before a pipeline is made for
+  them, which decide what a command of that execution runs, or that the execution is refused. The
+  parameter ring
   and an indirect dispatch's arguments are read only by the GPU: the runtime writes the ring and
   never reads it back, and never reads the arguments.
 - Guest processes are not isolated from each other. One device serves every guest process, and
@@ -6879,7 +6897,8 @@ while the driver's exit handler waited on a lock, with every runtime thread alre
 - `generate_mipmaps` draws a level (above) of a texture that shaders read (`ShaderRead`, or a render
   target, which this runtime samples) and whose image is a colour attachment: a render target's, or
   one of a format the device renders, a 3D texture's of more than one level where it was made with
-  `PixelFormatView` usage. Any other is `Gap::MipmapFilter`, where Metal makes the levels; and so, on
+  `PixelFormatView` usage, or one the device renders through its word (`WordAttachment::of`), of
+  every type. Any other is `Gap::MipmapFilter`, where Metal makes the levels; and so, on
   a device whose set 1 has no fetch tail, or a full one, is one its own view does not read so: a
   cube, a swizzled texture, and a target made without `ShaderRead`.
 - `generate_mipmaps` of a `BGRA10_XR` texture averages the codes of alpha, where Metal clamps each
@@ -9734,6 +9753,23 @@ cache is answered compile-required on both.
   the draw needs both. Such a viewport that covers no pixel of Metal's render area, such as one
   whose origin lies far past it, draws nothing, as Metal's, and needs no twin: the draw records a
   viewport of no extent at the area's origin behind an empty scissor.
+- On a driver of the driver-bug row `floor::DriverBug::WordsBesideTexels` (`src/driver_bugs.rs`:
+  RADV, every version), a draw that reads bytes as words of a buffer that an earlier draw of its
+  command buffer read as texels of a linear image over them, or the other way about, ends its
+  rendering for a barrier and goes on behind it (`Metrics::rendering_interrupts`), once for each
+  turn from one to the other. Vulkan asks for no barrier between two reads, and no other driver
+  takes one here. A plain Vulkan program
+  (`crates/metal2vulkan-devtools/examples/words_beside_texels_repro`) shows the fault on every
+  Radeon run at Mesa 26.3.2, of 2,560 pairs of draws each: on an RX 550 (Polaris 12) words read by
+  fragments behind texels read by fragments were wrong in 2,409 to 2,523, behind texels read by
+  vertices in 320 and ahead of those in 217 to 255; on a Radeon 780M a vertex function's texels
+  beside a fragment function's words in either order, in 106 to 147; on an RX 7900 XTX the same
+  functions, 31 to 36 of them with the rendering ended between the draws. Two dispatches were right
+  on all three, and so was every pair with a barrier from shader reads to shader reads between.
+  What each draw reads is noted only from the first that has such an image bound on, which meets
+  every buffer the command buffer has used so far, as each further image does at its first draw; a
+  command buffer holds 32 images, and one more takes a barrier. A resource counts as read where
+  `use_resource` declares it.
 - A viewport depth range past `[0, 1]` (OpenGL's `[-1, 1]`) is set, as Metal and its API
   validation take it. Metal maps clip space's z through it unclamped into a fragment function's
   `[[position]].z`, a depth attachment stores that, and a `[[depth]]` output, clamped to
@@ -11065,7 +11101,8 @@ of its command buffer reads: a render pass's end orders its writes before every 
   (`copyIndirectCommandBuffer:sourceRange:destination:destinationIndex:`) copies the range's
   records over the destination's commands: one `vkCmdCopyBuffer`, so a copied command keeps its
   buffers, its indices and its draw. The two buffers' commands hold the same numbers of vertex and
-  of fragment buffer slots, and both strides or neither, else the copy is `Refusal::CommandSlots`: Metal writes garbled commands
+  of fragment buffer slots, and both strides or neither, those of dispatches the same numbers of
+  kernel buffer slots and of threadgroup memory indices, else the copy is `Refusal::CommandSlots`: Metal writes garbled commands
   between buffers of different descriptors. A copy within one buffer onto commands it reads writes
   each command as it stood before the copy, as an M3 Max does
   (`indirect-commands-copied-by-a-blit-up-over-their-source` and its twin down), in a
@@ -11107,20 +11144,24 @@ of its command buffer reads: a render pass's end orders its writes before every 
   by the `gpuResourceID` it reads of an argument buffer, and copies commands of several. Which state a
   command then has its record's word says (`IndirectDrawLayout::state`, `IndirectMeshLayout::state`),
   once the GPU ran the function, and a draw's pipeline is bound before it. So an execution of such
-  commands has the submit thread read the words (`crate::later`). The call ends the rendering where it
+  commands has the submit thread read the words (`crate::later`), or, where one of the commands may be
+  an indexed strip that a function encoded or copied, their records whole (below). The call ends the rendering where it
   stands, storing every attachment, copies the words into memory the CPU reads, leaves a place for the
   execution in the command buffer and goes on with the pass behind it. The submit thread, once it sees
   the command buffer's own part so far completed, records the execution there, in runs of neighbours of
   one state as above, and submits the rest. The commands draw in their order, and nothing blocks at a
   call or at the commit. The command buffer stays one: its status, its handlers and its GPU times are
   the whole's, and work of another queue goes on meanwhile, but for one that waits on a fence it
-  updates. One wait serves every execution of the command buffer until something writes the commands
-  again (`Metrics::indirect_state_trips`). The states found are the ones that live whose
-  `gpu_resource_id` the program asked for, or that the CPU gave a command; the runtime keeps none alive
-  for it. A command whose word names none draws nothing. Commands whose states the CPU alone set take no
-  part of this, and their records name none: the words of those set so far are written once an encoder
-  first lets a function give the buffer's commands states or copy them, or a blit copies commands to or
-  from it, and each state set later is written with its call.
+  updates. So it does while a pipeline is made for what the thread records: another thread takes its
+  place as the submit thread before the make, and it ends once what it recorded is in the queue's
+  list. One thread is out so at a time: where one is, a second queue's make holds up every queue.
+  One wait serves every execution of the command buffer until something writes the commands again
+  (`Metrics::indirect_state_trips`). The states found are the ones that live whose `gpu_resource_id`
+  the program asked for, or that the CPU gave a command; the runtime keeps none alive for it. A
+  command whose word names none draws nothing. Commands whose states the CPU alone set take no part
+  of this, and their records name none: the words of those set so far are written once an encoder
+  first lets a function give the buffer's commands states or copy them, or a blit copies commands to
+  or from it, and each state set later is written with its call.
 - A command of a buffer made with `supportDynamicAttributeStride` binds a vertex buffer at a stride of
   its own (`IndirectRenderCommand::set_vertex_buffer_with_attribute_stride`, or a function's
   `set_vertex_buffer` with a stride), which a layout of `MTLBufferLayoutStrideDynamic` fetches at. The
@@ -11157,7 +11198,13 @@ of its command buffer reads: a render pass's end orders its writes before every 
   indices in two blocks (or in two 4 GiB parts of one), are runs of their own. The command does not keep its index buffer, as Metal's does
   not: a strip whose indices' block is gone when the execution is encoded draws nothing, where Metal
   defines nothing. Giving an executed command's strip indices in another block before that command
-  buffer commits is refused as another primitive type is (`IndirectCommandsKind::StateAfterExecution`). An
+  buffer commits is refused as another primitive type is (`IndirectCommandsKind::StateAfterExecution`).
+  The buffer of an indexed strip that a function encoded, or copied, only the command's record names, so
+  the CPU reads the records before it records such an execution, as it reads the states functions gave
+  (above): it finds each strip's indices by their address among the device's buffers that hold a block
+  in use, and binds the one they lie in, at the place where the draw's first index is theirs.
+  Neighbours whose indices one binding reads are one run; each strip a function encoded is one of its
+  own. An
   execution of indexed lists binds an index buffer first too, once in a command buffer that has bound
   none: from GFX11 on, RADV otherwise lets a list restart where a strip of the command buffer before
   it, in the same submission, did.
@@ -11322,7 +11369,8 @@ of the record's address, on every device: no extension, and no kernel beside the
 - A command's record is `metal2vulkan::pipeline::IndirectDispatchLayout`: behind the header a
   buffer of draws has, a word a kernel buffer slot, then the dispatch's workgroup counts and its
   region, both in the tiles a kernel runs in that does not observe its threadgroups and in
-  threadgroups of the command's own size, and its stage-in region (368 bytes at most). The kernel of
+  threadgroups of the command's own size, its stage-in region, and a threadgroup memory length for
+  each index below `maxKernelThreadgroupMemoryBindCount` (496 bytes at most). The kernel of
   a state made with `supportIndirectCommandBuffers` is lowered a second time, at the state's making,
   to read its buffers' addresses and its regions there (the translator's
   `LoweringInputs::indirect_records`); an encoder's own dispatches of the state run the first.
@@ -11348,6 +11396,8 @@ of the record's address, on every device: no extension, and no kernel beside the
   state may have written them, each live state whose `gpu_resource_id` the program has asked for, or
   gave it. The program may ask between the call that executes the commands and the commit, so such an
   execution is recorded by the commit, as one of a command first encoded behind its call is (below).
+  Where it asked for many, each command runs once instead, under the state its record names, read
+  once the GPU has run the kernel (Known gaps of indirect command buffers).
 - A command whose record names a state that is gone runs nothing (Metal leaves it undefined), and
   `CommandRecords::dispatches` answers its number with no state
   (`DispatchRecord::compute_pipeline_state_id`; 0 where none was ever set). Where a kernel may have
@@ -11362,7 +11412,9 @@ of the record's address, on every device: no extension, and no kernel beside the
   whatever changed of it (`crate::deferred`). Its pipeline is not known at the call, so an execution
   over a range that holds a command with no dispatch, or with no state where its buffer's commands
   set their own, is recorded by the commit, into a `VkCommandBuffer` of its own between that of the
-  commands before the call and that of those after it (`Metrics::indirect_deferred_executions`). A
+  commands before the call and that of those after it (`Metrics::indirect_deferred_executions`).
+  Commands that inherit the encoder's buffers run there with what it had bound at the call, whatever
+  it binds behind it. A
   copy over the buffer's commands in the same command buffer records it ahead of the copy. What the
   call would have refused of a command given since (a threadgroup of more threads than the kernel
   takes, no pipeline state where the commands inherit it, a known gap below) drops that execution
@@ -11384,6 +11436,17 @@ of the record's address, on every device: no extension, and no kernel beside the
   size, and every buffer under a kernel that does not observe its threadgroups, runs its commands
   once and with no range kernel. The commands wait for each other where a function that was given
   the buffer sets a barrier, each command for those before it, and nowhere else.
+- A threadgroup size that a kernel finds as it runs, such as one it reads from a buffer, no module
+  states: the command's record alone holds it. So does a threadgroup memory length so found, or one
+  given at an index so found. An execution whose state observes its threadgroups, or takes such
+  memory, then runs the commands of the sizes that are named where it is called, as above, and
+  leaves the rest: the command buffer copies the records, and the submit thread reads them once the
+  GPU has run that part, and records each other command once, under a pipeline made for its size and
+  its lengths (`Metrics::indirect_state_trips`; `crate::deferred`, `crate::later`). A command whose
+  threadgroups hold more threads than the state's `maxTotalThreadsPerThreadgroup` runs nothing, as
+  Metal defines none. Where a function that was given the buffer sets a barrier, or the CPU set one
+  behind the range's first command, the commands have an order, and all of them wait. A kernel's
+  pipelines for such sizes count among the 64 it keeps, the least recently used going first.
 - A dispatch that would give a buffer a new size is refused (`StateAfterExecution`) where an
   execution of the buffer encoded without that size may run behind the dispatch: one of another
   command buffer not yet committed; one committed that waits for an event's value which neither the
@@ -11618,16 +11681,18 @@ render encoder executes, on every device with the mesh stages (`VK_EXT_mesh_shad
   takes those from the buffers the function's encoder declares (`useResource:usage:`): the ones it
   declares written may then hold any command of the ones it declares. Copies of commands of several
   pipeline states between them, the ones copied over included, have the state their records' words name
-  (above). Copies of an indexed strip are refused where they are executed or copied out
-  (`IndirectCommandsKind::CommandCopies`); where one of the commands has a barrier, every command that
+  (above), and copies of an indexed strip read the indices their records name (below); where one of the
+  commands has a barrier, every command that
   may be a copy waits for the ones before it. An encoder that declares no buffer of draws written is
   refused the function (`UndeclaredCommands`) while an indirect command buffer lives on the device whose
   commands hold any of these.
-- A function's `draw_indexed_primitives` of a strip, or of a primitive type it finds as it runs, is
-  the translator's refusal (`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`). A strip
-  restarts at the all-ones index of its index type, which the drivers here take from the last
-  `vkCmdBindIndexBuffer` (above), and which buffer and index type a function's command has only the GPU
-  knows, so there is nothing right to bind. The CPU's indexed strips draw.
+- An execution of commands that may be indexed strips a function encoded or copied
+  (`render_command::draw_indexed_primitives` of a strip, or of a primitive type the function finds as it
+  runs; `render_command::copy_command`) parts its pass and waits for the GPU once, as one whose states
+  a function chose does (below), where Metal draws on. Vulkan names the index that restarts a strip by
+  the type of the index buffer bound, and RADV (Mesa 26.3.2) takes that from the last
+  `vkCmdBindIndexBuffer` alone (above), so the runtime binds each strip's own once it knows it. A strip
+  whose indices lie in no buffer in use draws nothing.
 - A function that gives a command a primitive type no function before it could, while another command
   buffer that may run after it executes or copies the buffer's commands (one not yet committed, or
   held as a dispatch's new size says, below), is refused where its encoder declares or calls it
@@ -11728,16 +11793,25 @@ render encoder executes, on every device with the mesh stages (`VK_EXT_mesh_shad
   translator's refusal (`Unsupported{GpuEncodedIndirectCommands, NotImplemented}`), as every other operation of a
   command is.
 - An execution of commands a kernel may have given a pipeline state runs them once under each live
-  state whose `gpu_resource_id` the program asked for: N commands and S such states are N times S
-  dispatches, all but N of them of no workgroups, behind one dispatch of the range kernel, where
-  Metal runs N. Where the commands inherit the encoder's buffers, or another state that the runtime
-  records at the call (below) holds, those are the states asked for by the call.
-- An execution of render commands whose states a function chose (above) waits for the command
+  state whose `gpu_resource_id` the program asked for, where those are at most 16 or the commands
+  times the states at most 128: N commands and S such states are N times S dispatches, all but N of
+  them of no workgroups, behind one dispatch of the range kernel, where Metal runs N. Of more, it
+  waits for the command buffer's own part before it, as an execution of render commands does
+  (below), and runs each command once, under the state its record's word names. A second execution
+  of the commands with no write of them between waits for nothing. Both bounds are one for every
+  device: on an RTX 2080, an RX 7900 XTX, a Radeon 780M and an Iris Xe, no execution measured past them (1 to
+  1,024 commands, 24 to 1,000 states) took longer from its call to its end than it had under every
+  state; 1,024 commands of 1,000 states took 3 to 6 ms, for 157 to 1,088 before. What they leave is
+  the time of executions within them: 1,024 commands of 16 states take 8.8 to 9.2 ms on the RTX 2080,
+  3.3 to 4.2 on the two Radeons, and would take 1.6 and 1.9 to 2.6 behind the wait, which with 4
+  states loses on both Radeons, and on the RTX 2080 gains from 8 states on. Where another
+  state that the runtime records at the call (below)
+  holds, they run once under each of the states asked for by the call, however many.
+- An execution of render commands whose states a function chose (above), or of which one may be an
+  indexed strip a function encoded or copied, waits for the command
   buffer's own part before it, where Metal draws on: the GPU idles from that part's end until the
   CPU has recorded and submitted the rest, once for all executions that no write of their commands
-  parts, and the pass is a rendering before it, one for it and one behind it. The submit thread
-  records it, so where a state's pipeline for the pass is not made yet, that make holds up what every
-  queue has committed, not this one's alone, until it ends. As every execution of
+  parts, and the pass is a rendering before it, one for it and one behind it. As every execution of
   indirect commands does, it makes the command buffer one that may read and write memory it names
   nowhere (`CommandBuffer::writes_unbound`): what is released from its commit on is freed once it has
   retired, and a synchronize of a Managed buffer it names copies. A visibility result
@@ -11757,10 +11831,16 @@ render encoder executes, on every device with the mesh stages (`VK_EXT_mesh_shad
   attachment formats or another sample count, has the whole execution refused as it is recorded, which
   `CommandBuffer::take_refused_executions` answers; the rest of the pass draws. Metal leaves such a
   command undefined and draws the others.
-- What a kernel gives the commands of a dispatch is refused (`EncodedSizes`) where the runtime
-  cannot know it as it encodes: at an execution, a threadgroup size the kernel finds as it runs,
-  for a state whose kernel observes its threadgroups, and such a threadgroup memory length or index
-  for one that takes any. An execution of a buffer given N sizes runs each of its commands N times,
+- An execution of commands to which a kernel gave a threadgroup size, or a threadgroup memory length
+  their kernel takes, that it found as it ran waits for the command buffer's part before it, for the
+  CPU to read the records, and records and submits the commands of such sizes behind it. Metal waits
+  for nothing: the GPU reads the sizes itself. The runtime makes the pipelines of sizes it has not
+  met there too, and other queues go on meanwhile. The wait is once for all executions that no write
+  of the commands parts, but once for each while a texture over a buffer in an image of its own, or a
+  heap placement whose bytes another shares, lives on the device. What the device lacks for a command
+  of such a size, more threads or more threadgroup memory than it runs, refuses the commands left with
+  it, which `CommandBuffer::take_refused_executions` answers.
+- An execution of a buffer given N sizes runs each of its commands N times,
   N - 1 of them with no workgroups, behind one dispatch of the range kernel, where Metal runs each
   once. Of several sizes, those past the state's `maxTotalThreadsPerThreadgroup` are left out: Metal
   defines no command of such a size under that state.
@@ -11793,8 +11873,8 @@ render encoder executes, on every device with the mesh stages (`VK_EXT_mesh_shad
   when the GPU reaches it (the conformance case `indirect-dispatches-changed-in-a-whole-range`): the
   execution was recorded with the pipeline the command had. Its counts,
   where the grid then ends in a partial threadgroup or in none as it did, its buffers and a reset are
-  read as the GPU reaches it. A command's first dispatch behind the call is refused so too where the
-  commands inherit the encoder's buffers, where a function may have encoded some of them, and while a
+  read as the GPU reaches it. A command's first dispatch behind the call is refused so too
+  where a function may have encoded some of them, and while a
   texture over a buffer in an image of its own, or a heap placement whose bytes another shares, lives
   on the device: the runtime records those executions at the call.
 - An execution over a range that holds a command with no dispatch costs the split of its command
@@ -11802,14 +11882,12 @@ render encoder executes, on every device with the mesh stages (`VK_EXT_mesh_shad
   three dispatches: 104,480 instructions of the CPU in place of 53,099 and 15 microseconds more of
   the GPU on an RTX 2080, and 89,351 in place of 45,948 and 3 microseconds more on an RX 7900 XTX. A
   program that executes the range it encoded pays none of it.
-- `BlitCommandEncoder::copy_indirect_commands_to_buffer` refuses dispatches whose threadgroup memory
-  length a function found as it ran (`EncodedSizes`): no record holds it.
 - With `supportIndirectCommandBuffers` Metal answers nil for a render, mesh or compute pipeline state
   whose linked functions read a direct texture or sampler argument, which no command can carry; the
   runtime makes the state (`command-pipelines-direct-arguments` and
   `command-pipelines-linked-arguments`, which record Metal's answer on an M3 Max). No program that
   ran on Metal can hold such a state.
-- A function's `set_vertex_buffer` with an attribute stride other than the pipeline's own is the
+- A kernel's `set_kernel_buffer` with an attribute stride other than the pipeline's own is the
   translator's refusal.
 - An encoder whose functions copy render commands (`render_command::copy_command`) and that declares
   a buffer of mesh draws written (`useResource:usage:`) is refused as `CommandCopies`: no record holds

@@ -1768,8 +1768,9 @@ impl BlitCommandEncoder {
     ///
     /// Err: [`Refusal::OtherDevice`] for another device's object; [`Refusal::CommandRange`] for a
     /// range past the buffer's commands; [`Refusal::BufferCopyRange`] for records past the end of
-    /// `destination`; [`Gap::IndirectCommandBuffers`] of [`IndirectCommandsKind::EncodedSizes`](crate::IndirectCommandsKind::EncodedSizes) for
-    /// dispatches a function gave a threadgroup memory length it found as it ran;
+    /// `destination`; [`Gap::IndirectCommandBuffers`] of
+    /// [`IndirectCommandsKind::CommandCopies`](crate::IndirectCommandsKind::CommandCopies) for
+    /// dispatches a kernel may have copied from ones with something no record holds;
     /// [`Error::Vulkan`] where the command buffer cannot record.
     pub fn copy_indirect_commands_to_buffer(
         &mut self,
@@ -1818,12 +1819,11 @@ impl BlitCommandEncoder {
             copies.map(|(first, into, size)| buffer_to_buffer(from, first, to, into, size, false));
         let [of_records, of_strips] = copies;
         let copies = [of_records?, of_strips?];
-        let drawn = (commands.states().chosen(&range)?).then(|| commands.drawn_states());
+        let drawn = (commands.states().chosen(&range)).then(|| commands.drawn_states());
         let runs = (commands.states()).snapshot(building.uncommitted(), range.clone());
         let mut named = Vec::new();
         for dispatches in runs.iter().filter_map(|run| run.dispatches()) {
             if let Some(encoded) = dispatches.encoded.as_deref() {
-                encoded.known_lengths()?;
                 encoded.states_of(&dispatches.dispatched, &dispatches.strides, &[])?;
                 if named.is_empty() && encoded.names_states() {
                     named = commands.named_states().0;
@@ -1832,7 +1832,6 @@ impl BlitCommandEncoder {
         }
         let read = CommandRecords::new(
             (commands.layout(), commands.draws(), commands.nil()),
-            commands.threadgroup_slots(),
             (range, runs),
             (named, drawn),
         );
@@ -1848,14 +1847,14 @@ impl BlitCommandEncoder {
         Ok(read)
     }
 
-    /// Copies what lies past the records of `commands`' render commands
-    /// ([`Records::strips`](crate::indirect::Records::strips)), as every command before this one left
-    /// it, to `destination`, which it fills.
+    /// Copies the memory of `commands`, a buffer of render commands, from its byte `first` on, as
+    /// every command before this one left it, to `destination`, which it fills.
     ///
     /// Err: [`Error::Vulkan`] where the command buffer cannot record.
-    pub(crate) fn copy_strips(
+    pub(crate) fn copy_records(
         &mut self,
         commands: &IndirectCommandBuffer,
+        first: u64,
         destination: &Buffer,
     ) -> Result<(), Error> {
         let (layout, capacity) = (commands.layout(), commands.size());
@@ -1871,8 +1870,7 @@ impl BlitCommandEncoder {
             base: at,
             len: destination.length(),
         };
-        let size = u64::from(capacity) * u64::from(layout.strip_bytes());
-        let chunks = buffer_to_buffer(from, layout.strips(capacity, 0), to, 0, size, false)?;
+        let chunks = buffer_to_buffer(from, first, to, 0, from.len - first, false)?;
         self.building().keep_commands(commands);
         if let Some(chunks) = chunks {
             let sides = reaches((records, reached), chunks);
@@ -3788,6 +3786,18 @@ pub(crate) fn averaged(pf: PixelFormat, emulation: FormatEmulation) -> bool {
 /// it averages the format's values ([`averaged`]), and no second plane is left unmade.
 pub(crate) fn filtered(pf: PixelFormat, emulation: FormatEmulation) -> bool {
     averaged(pf, emulation) && formats::second_plane(pf).is_none()
+}
+
+/// The refusal of the levels of a texture of `d`, which neither the device's blits nor the
+/// runtime's draws make.
+pub(crate) fn unfiltered(d: &TextureDescriptor) -> Error {
+    Error::Unsupported(Gap::MipmapFilter {
+        pixel_format: d.pixel_format,
+        usage: d.usage,
+        texture_type: d.texture_type,
+        size: [d.width, d.height, d.depth],
+        levels: d.mipmap_level_count,
+    })
 }
 
 /// Whether the device's blits of the features `blits` make the levels of an image of `image` that

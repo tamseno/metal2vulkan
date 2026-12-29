@@ -517,14 +517,15 @@ pub enum Refusal {
     /// ([`BlitCommandEncoder::copy_indirect_command_buffer`](crate::BlitCommandEncoder::copy_indirect_command_buffer))
     /// whose commands hold different numbers of buffer slots (`maxVertexBufferBindCount`,
     /// `maxFragmentBufferBindCount`, `maxKernelBufferBindCount`, `maxObjectBufferBindCount` or
-    /// `maxMeshBufferBindCount`), or, of draws, of which
-    /// one's alone hold a stride for each (`supportDynamicAttributeStride`).
+    /// `maxMeshBufferBindCount`), of dispatches different numbers of threadgroup memory indices
+    /// (`maxKernelThreadgroupMemoryBindCount`, 31 at most), or, of draws, of which one's alone
+    /// hold a stride for each (`supportDynamicAttributeStride`).
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: a copy between buffers of different
     /// descriptors writes garbled commands, and Metal's validation does not stop it).
     CommandSlots {
         /// The source's vertex and fragment buffer slots a command, its kernel buffer slots and
-        /// 0, or its object and mesh buffer slots together and its fragment buffer slots.
+        /// its threadgroup memory indices, or its object and mesh buffer slots together and its fragment buffer slots.
         source: [u32; 2],
         /// The destination's.
         destination: [u32; 2],
@@ -1512,7 +1513,8 @@ pub enum Refusal {
     /// image can be rendered into as it is: a colour texture of one sample, 2D, a 2D array, a cube
     /// or a cube array, whose format the device renders and its image holds as itself, which has
     /// the attachment usage for the passes that resolve into it
-    /// ([`RenderPassKind::ResolveUsage`]). Another would need more memory on some devices, and is
+    /// ([`RenderPassKind::ResolveUsage`]), or one whose image holds its word for its levels
+    /// ([`Gap::MipmapFilter`]). Another would need more memory on some devices, and is
     /// refused with the first cause that holds.
     ///
     /// Basis: metal-measured (an Apple M3 Max, macOS 27.0.1: plain Metal clears, loads, draws into
@@ -1916,12 +1918,13 @@ pub enum Gap {
     /// texture whose image the device's blits do not filter, and whose levels the runtime's own
     /// draw does not make: the format query lacks blits from or to the image's format, or its
     /// linear filtering, or the texture is a view in another format than its image's, whose blit
-    /// would filter the image's, or a render target's that renders through its word
-    /// (`metal::format::WordAttachment`), and its image takes no colour attachment (a 3D texture's
-    /// made without `PixelFormatView` or `RenderTarget` usage) or no read, or it is a cube,
-    /// swizzled or a target made without `ShaderRead` on a device whose set 1 has no fetch tail,
-    /// or a full one; or the image holds the pixel format through a conversion (an extended-range
-    /// format but the `_sRGB` ones of one plane, or a YCbCr format) or beside a second plane. Also
+    /// would filter the image's, or renders through its word (`metal::format::WordAttachment`),
+    /// and its image takes no colour attachment (a 3D texture of a format the device renders, made
+    /// without `PixelFormatView` or `RenderTarget` usage; an `R8Unorm_sRGB` view whose word its
+    /// image does not list) or no read, or it is a cube, swizzled or a target made without
+    /// `ShaderRead` on a device whose set 1 has no fetch tail, or a full one; or the image holds
+    /// the pixel format through a conversion (an extended-range format but the `_sRGB` ones of one
+    /// plane, or a YCbCr format) or beside a second plane. Also
     /// [`Buffer::new_tiled_texture`](crate::Buffer::new_tiled_texture) of more than one level,
     /// whose levels past the first are made by the same blits, of such an image or of a format
     /// other than an integer one and `RGB9E5Float` that `generate_mipmaps` refuses
@@ -1934,6 +1937,14 @@ pub enum Gap {
     MipmapFilter {
         /// The texture's pixel format.
         pixel_format: PixelFormat,
+        /// Its usage, as its descriptor gives it.
+        usage: TextureUsage,
+        /// Its type.
+        texture_type: TextureType,
+        /// The width, height and depth of its first level, in texels.
+        size: [u32; 3],
+        /// Its levels.
+        levels: u32,
     },
     /// [`Texture::replace_region`](crate::Texture::replace_region),
     /// [`Texture::get_bytes`](crate::Texture::get_bytes) or a blit copy between a buffer and a
@@ -2330,9 +2341,11 @@ impl TextureBytesCause {
 pub enum IndirectCommandsKind {
     /// An execution of render commands of which a function may have chosen the pipeline states
     /// (`render_command::set_render_pipeline_state`, or `render_command::copy_command` of commands of
-    /// several), in a pass that does not go on in another rendering, for the reason given
-    /// ([`KeptWhole::AttachmentRead`], [`KeptWhole::Planes`]): the commands are drawn once the CPU
-    /// read which state each has, in a rendering of their own.
+    /// several), or of which it may have encoded or copied an indexed strip
+    /// (`render_command::draw_indexed_primitives`), in a pass that does not go on in another
+    /// rendering, for the reason given ([`KeptWhole::AttachmentRead`], [`KeptWhole::Planes`]): the
+    /// commands are drawn once the CPU read which state and which index buffer each has, in a
+    /// rendering of their own.
     ChosenStates(KeptWhole),
     /// Any indirect command buffer, on a device with neither form of executions: without
     /// `VK_EXT_device_generated_commands` and `VK_KHR_maintenance5` with their features, and
@@ -2383,13 +2396,6 @@ pub enum IndirectCommandsKind {
     /// The same set again is no change, and once every such command buffer can run the command takes
     /// any, however far the GPU is.
     StateAfterExecution,
-    /// An execution of render commands a function may have copied
-    /// (`render_command::copy_command`), or their copy out
-    /// ([`BlitCommandEncoder::copy_indirect_commands_to_buffer`](crate::BlitCommandEncoder::copy_indirect_commands_to_buffer)),
-    /// where one of the commands it may have copied draws an indexed strip: no record holds where its
-    /// indices lie, and which command the function copied only the GPU reads. The commands it may
-    /// copy are those of the buffers its encoder declares.
-    ///
     /// An execution of dispatches a kernel may have copied
     /// (`compute_command::copy_command`), or their copy out
     /// ([`BlitCommandEncoder::copy_indirect_commands_to_buffer`](crate::BlitCommandEncoder::copy_indirect_commands_to_buffer)),
@@ -2431,18 +2437,11 @@ pub enum IndirectCommandsKind {
     /// `maxComputeWorkGroupCount`: its counts lie in its record, which one `vkCmdDispatchIndirect`
     /// reads, where a direct dispatch past the limit is cut into several.
     DispatchCounts,
-    /// What a kernel encodes of a dispatch (`compute_command`) that the pipeline which runs it is
-    /// made for, where the runtime does not know it as the execution is encoded: a threadgroup size
-    /// the kernel finds as it runs, not one it names as a constant, for a state whose kernel
-    /// observes its threadgroups; and such a threadgroup memory length, or the index of one
-    /// (`set_threadgroup_memory_length`), for a kernel that takes any, and for the commands copied
-    /// out
-    /// ([`BlitCommandEncoder::copy_indirect_commands_to_buffer`](crate::BlitCommandEncoder::copy_indirect_commands_to_buffer)).
-    ///
-    /// Of a mesh draw a function encodes (`render_command::draw_mesh_threadgroups`), a threadgroup
-    /// size it finds as it runs, on a device whose mesh stages run fewer threads than Metal's
-    /// largest threadgroup, and such a length of the object threadgroup memory its state takes
-    /// (`set_object_threadgroup_memory_length`).
+    /// What a function encodes of a mesh draw (`render_command::draw_mesh_threadgroups`) that the
+    /// pipeline which runs it is made for, where only the command's record says it: a threadgroup
+    /// size it finds as it runs, not one it names as a constant, on a device whose mesh stages run
+    /// fewer threads than Metal's largest threadgroup, and such a length of the object threadgroup
+    /// memory its state takes (`set_object_threadgroup_memory_length`). A dispatch of either runs.
     EncodedSizes,
     /// A dispatch of a kernel that encodes or copies dispatches, or a dispatch or draw of a function
     /// that encodes mesh draws, draws of another primitive type than triangles, or a render command's
@@ -4174,9 +4173,9 @@ impl fmt::Display for Refusal {
                 destination: [into_vertex, into_fragment],
             } => write!(
                 f,
-                "commands of {vertex} vertex and {fragment} fragment buffer slots are copied over \
-                 commands of {into_vertex} and {into_fragment}, or over ones that hold strides where \
-                 they do not"
+                "commands of {vertex} vertex and {fragment} fragment buffer slots (of dispatches, \
+                 kernel buffer slots and threadgroup memory indices) are copied over commands of \
+                 {into_vertex} and {into_fragment}, or over ones that hold strides where they do not"
             ),
             Refusal::InheritedPipelineState => f.write_str(
                 "a pipeline state is set on a command of an indirect command buffer whose \
@@ -4752,9 +4751,17 @@ impl fmt::Display for Gap {
                 f,
                 "a {pixel_format:?} texture held as its planes: its {cause:?} is not built"
             ),
-            Gap::MipmapFilter { pixel_format } => write!(
+            Gap::MipmapFilter {
+                pixel_format,
+                usage,
+                texture_type,
+                size: [width, height, depth],
+                levels,
+            } => write!(
                 f,
-                "mipmaps of a {pixel_format:?} texture, whose image this device's blits do not filter"
+                "mipmaps of a {pixel_format:?} texture, whose image this device's blits do not \
+                 filter ({texture_type:?}, {width}x{height}x{depth}, {levels} levels, usage {:#x})",
+                usage.as_raw()
             ),
             Gap::TextureBytes {
                 pixel_format,

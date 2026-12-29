@@ -7,7 +7,6 @@
 
 use super::{Declarations, RenderCommandEncoder, Source};
 use crate::command::{Building, CommandBuffer};
-use crate::declared::DeclaredResources;
 use crate::error::{Error, Refusal};
 use crate::texture::TextureObject;
 use std::sync::atomic::Ordering::Relaxed;
@@ -148,6 +147,7 @@ impl RenderCommandEncoder {
             tables,
             memoryless,
             samples_away,
+            mixes,
             base,
             renders_into,
             set_failed,
@@ -278,6 +278,7 @@ impl RenderCommandEncoder {
         self.memoryless = *memoryless;
         self.undefined = *undefined;
         self.samples_away = *samples_away;
+        self.mixes = *mixes;
         self.factors = (factors.as_ref()).map(|(buffer, offset)| {
             // SAFETY: as above.
             (unsafe { building.lend_buffer_object(buffer) }, *offset)
@@ -316,26 +317,8 @@ impl RenderCommandEncoder {
 /// The declarations `from` of an encoder of another command buffer, made again for one of
 /// `building`. Whether one covers an attachment out of its home layout is this one's to say.
 fn carried(from: &Declarations, building: &mut Building) -> Declarations {
-    let mut each = Vec::with_capacity(from.all.each.len());
-    for (id, access, texture, buffer, place) in &from.all.each {
-        let texture = texture.as_ref().map(|texture| {
-            if access.writes() {
-                building.wrote_texture(&**texture);
-            }
-            // SAFETY: the declarations of `building`'s encoder hold the borrow.
-            unsafe { building.lend_texture_object(texture) }
-        });
-        let buffer = buffer.as_ref().map(|buffer| {
-            if access.writes() {
-                building.wrote_buffer(&**buffer);
-            }
-            // SAFETY: as above.
-            unsafe { building.lend_buffer_object(buffer) }
-        });
-        each.push((*id, *access, texture, buffer, place.clone()));
-    }
     Declarations {
-        all: DeclaredResources::again(each, &from.all),
+        all: from.all.carried(building),
         heaps: from.heaps.clone(),
         held: false,
     }
