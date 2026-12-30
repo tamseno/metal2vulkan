@@ -2935,7 +2935,7 @@ fn begin(
                     &[s.region(pass.reach, true)],
                 )
             };
-            core.counters.plane_copied(true, s.bytes(pass.reach));
+            core.counters.plane_copied(true, s.bytes(pass.reach, true));
             building.wrote_memory();
         }
         let moves: Vec<_> = (loads.iter())
@@ -12205,7 +12205,7 @@ impl RenderCommandEncoder {
                     &[s.region(self.pass.reach, false)],
                 )
             };
-            (core.counters).plane_copied(false, s.bytes(self.pass.reach));
+            (core.counters).plane_copied(false, s.bytes(self.pass.reach, false));
             building.wrote_memory();
             building.owe_pass();
         }
