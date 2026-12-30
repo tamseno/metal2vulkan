@@ -50,7 +50,9 @@
 //! staging regions ([`crate::staging`]), which a lock of their own guards ([`Staging`]): a copy
 //! takes its span under it alone, and the work lock once, to record its copy; the uploads go
 //! without a wait once their copies' spans take half a region. The copies of `replaceRegion` calls
-//! with nothing else recorded between them share their two barriers (`crate::replaces`).
+//! with nothing else recorded between them share their two barriers (`crate::replaces`), and those
+//! into textures held as their blocks the two around the unpacks behind them, at the upload's end
+//! ([`crate::texture::blocks`]).
 //!
 //! A command buffer's commit takes the ranges named and not yet taken of the Managed buffers its
 //! encoders name ([`crate::capture`]): its copy-in, GPU copies from the consumers' blocks into the
@@ -82,6 +84,7 @@ use crate::queue::QueueInner;
 use crate::record::{self, Reach, Recorder};
 use crate::replaces::{Replace, Replaces};
 use crate::staging::{At, Oldest, Region, Stage, BAND_LEN, REGIONS, REGION_LEN};
+use crate::texture::blocks::{self, Boxed, Unpacks};
 use crate::texture::{Homing, Image, OverCopy, Restoring, TextureInner, TextureObject, Zeroing};
 use crate::tiled;
 use crate::times;
@@ -629,6 +632,9 @@ pub(crate) struct Upload {
     /// Whether non-homing transfer/fill commands were recorded into this upload before `submit()`
     /// runs `last.home()` (`Work::record_upload`).
     recorded_before_home: bool,
+    /// The unpacks its copies into textures' blocks noted, which go behind them, at its end or
+    /// ahead of a copy that meets the blocks of one ([`Work::blocks`]).
+    unpacks: Unpacks,
 }
 
 /// The buffer and the range of bytes of a zero fill, or of another ordered write
@@ -791,6 +797,7 @@ impl Upload {
             leading: None,
             replaces: Replaces::default(),
             recorded_before_home: false,
+            unpacks: Unpacks::default(),
         }
     }
 
@@ -820,9 +827,18 @@ impl Upload {
         self.replaces.push(replace);
     }
 
+    /// Records the unpacks its copies noted ([`Work::blocks`]): the barriers recorded.
+    fn unpack(&mut self, core: &Core) -> u64 {
+        let command = self.command(core);
+        // SAFETY: as in `command`; the unpacks' copies are in this command buffer, and the upload
+        // holds their images and the memory they pass through.
+        unsafe { self.unpacks.upload(core, command) }
+    }
+
     /// Ends the upload's command buffer ([`record::end_own`]).
     fn end(&self, core: &Core) -> Result<(), vk::Result> {
         debug_assert!(self.replaces.is_empty(), "copies kept past the end");
+        debug_assert!(self.unpacks.is_empty(), "unpacks kept past the end");
         record::end_own(core, self.command)
     }
 
@@ -925,7 +941,10 @@ impl Upload {
             core.counters.texture_cleared(zeroing.bytes);
         }
         let moves: Vec<_> = zeroings.iter().map(|zeroing| zeroing.home).collect();
-        barrier(moves.as_slice(), &[]);
+        let filled: Vec<_> = (zeroings.iter())
+            .filter_map(|zeroing| zeroing.filled())
+            .collect();
+        barrier(moves.as_slice(), filled.as_slice());
         core.counters.count(Metric::TextureClearBarriers);
         recorded
     }
@@ -1875,6 +1894,39 @@ impl Work {
             skip_zero,
             |_, upload| upload.replace(core, replace),
         )
+    }
+
+    /// [`upload`](Self::upload) of copies from `stage` into the blocks `into` of the texture whose
+    /// image `image` is, which `record` records and notes the unpacks of
+    /// (`crate::texture::blocks`): those wait for the upload's end, behind every such call's
+    /// copies, unless one of `into` is met by an unpack that waits already, or as many wait as may,
+    /// which are recorded first. No barrier goes ahead of the copies (`crate::texture::blocks` says
+    /// what orders them behind the blocks' earlier uses). The unpacks go through `through`, memory taken for `into`, or
+    /// through longer memory another call gave.
+    ///
+    /// Err: as [`upload`](Self::upload).
+    pub(crate) fn blocks(
+        &self,
+        core: &Core,
+        stage: &Stage,
+        (image, through): (Arc<Image>, Arc<Block>),
+        into: &[Boxed],
+        record: impl FnOnce(vk::CommandBuffer, &mut Unpacks),
+    ) -> Result<(), Error> {
+        let held = [
+            Held::Texture(Arc::clone(&image)),
+            Held::Block(Arc::clone(&through)),
+        ];
+        self.record_upload(core, Some(stage), held, false, |_, upload| {
+            let kept = &upload.unpacks;
+            let full = !kept.is_empty() && kept.len() + into.len() > blocks::MOST;
+            if full || into.iter().any(|boxed| kept.meets(&image, boxed)) {
+                upload.unpack(core);
+            }
+            let command = upload.command(core);
+            upload.unpacks.pass_through(through);
+            record(command, &mut upload.unpacks);
+        })
     }
 
     /// The work lock, once the uploads not yet submitted have room for a call: where they are full
@@ -5216,6 +5268,14 @@ fn submit(
             upload.command_with_host(core, host_in_replace);
             core.counters.count_by(Metric::SubmitBarriers, 2);
         }
+    }
+    // And the unpacks each has yet to record, behind its copies.
+    for upload in uploads
+        .iter_mut()
+        .filter(|upload| !upload.unpacks.is_empty())
+    {
+        let barriers = upload.unpack(core);
+        core.counters.count_by(Metric::SubmitBarriers, barriers);
     }
     order_fills(core, &uploads);
     // The command buffers withdrawn from the submission ([`withdraw`]).

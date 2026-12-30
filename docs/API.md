@@ -2468,16 +2468,20 @@ category, and says what makes an operation carry the note and what may differ. E
   single-sampled render pipeline that draws into such an attachment, whatever its passes load, on
   its fragment stage (its vertex stage where it has none), on every device.
 - `metal2vulkan-degrade-compressed-texel-decode` (precision). `CompressedTexelDecode`: The static
-  note of every texture or view whose own pixel format is block-compressed (BC1 to BC7, and the
-  ASTC, ETC2 and EAC formats where the device makes them; `Texture::precision_note`), on every
-  device. The texture's image is its
-  own image of that format, which the device samples through its own decode: no BC texture keeps a
-  decoded twin. The bounds are the
+  note of every texture or view whose own pixel format is block-compressed (BC1 to BC7, ASTC LDR and
+  sRGB, and the ASTC HDR, ETC2 and EAC formats where the device makes them;
+  `Texture::precision_note`), on every device. The texture's image is its own image of that format,
+  which the device samples through its own decode, but for an ASTC LDR or sRGB texture on a device
+  without the format: there its blocks lie in a buffer, and shaders read an `R8G8B8A8` image beside
+  them, which the runtime unpacks from the blocks each write leaves
+  (`OwnKernel::AstcUnpack`). The bounds are the
   largest differences from Metal's texels measured on random blocks of every format; a driver not
   named is unmeasured. Validation derives no tolerance from them; the conformance suite's BC1 to
   BC5 decode cases hold each texel to its family's largest bound on any driver (an sRGB form's to
   the sRGB decode's largest step over 4/255), and its ASTC cases each linear (`_LDR`) texel to
-  1/2048, plus both values' rounding to `float`, justified by the note alone.
+  1/510, plus both values' rounding to `float`, each sRGB colour to Metal's own code, and an sRGB
+  form's alpha to 255/65535, justified by the note alone: Metal keeps the top eight of the sixteen
+  bits a channel decodes to, and a device may keep them all (an Iris Xe does).
   Cost: a read, sample or gather of its texels answers the device's decode of its blocks (an sRGB
   form's code through the device's sRGB decode), where Metal interpolates with 6-bit weights: a BC1
   to BC3 channel up to 4/255 off Metal's on NVIDIA (615.71.09, the RTX 3090 and RTX 5080 Laptop
@@ -2486,7 +2490,11 @@ category, and says what makes an operation carry the note and what may differ. E
   (Mesa 26.2.4, the Radeon 780M) a signed texel with an endpoint of -128 up to 1.7/255; a BC7
   channel a `float` ulp on lavapipe; its blocks' bytes, copies and sizes are Metal's. An ASTC LDR
   channel is up to 1/2048 off Metal's on ANV (Mesa 26.2.6, the Iris Xe of Raptor Lake-P), over the
-  fourteen footprints. Measured
+  fourteen footprints. An unpacked ASTC LDR channel is Metal's rounded to 8 bits, up to 1/510 off, a
+  filtered one likewise beside the device's own filter; an unpacked sRGB texel holds Metal's code,
+  which the device decodes. A view in the sibling format (`_LDR` of `_sRGB`, or the reverse) reads
+  the codes the texture's own format gave, up to 1/255 off, as the two profiles widen a block's
+  endpoints differently. Measured
   on more drivers: NVIDIA's 620.70.06 (the RTX 2080) a BC1 to BC3 channel 3/255 (BC3's alpha
   6/255) and a BC4 or BC5 channel 7.33/255 (signed 0.064); ANV (the Iris Xe of Raptor Lake-P) and
   Intel's Windows driver (the UHD 630) BC3's alpha 2/255 and a BC4 or BC5 channel 1.4/255 (signed
