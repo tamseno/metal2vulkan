@@ -2259,6 +2259,8 @@ struct Fixed {
     /// Bit `c` for each Metal colour `c` a draw of the content writes: an attachment the fragment
     /// function has an output for and whose write mask is not none, or whose second plane's is not.
     written: u8,
+    /// Whether a draw of the content blends a colour it writes, by the blend the driver is given.
+    blended: bool,
     /// A patch list's control points per patch (`patchControlPoints`), 0 but for a
     /// post-tessellation vertex function's content.
     patch_control_points: u32,
@@ -2409,6 +2411,7 @@ impl Fixed {
             values,
             imageless: _,
             written: _,
+            blended: _,
             patch_control_points,
             depth,
             stencil,
@@ -3661,7 +3664,7 @@ impl Fixed {
                     _ => state,
                 }
             })
-            .collect();
+            .collect::<Vec<_>>();
         let colors = (g.color_attachments.iter())
             .map(|attachment| {
                 attachment
@@ -3676,6 +3679,10 @@ impl Fixed {
                 vk::Format::from_raw(format.as_raw())
             })
         };
+        let written = |state: &vk::PipelineColorBlendAttachmentState| {
+            state.blend_enable == vk::TRUE && !state.color_write_mask.is_empty()
+        };
+        let blended = blends.iter().any(written);
         Fixed {
             bindings,
             divisors,
@@ -3694,6 +3701,7 @@ impl Fixed {
             values: None,
             imageless: 0,
             written: 0,
+            blended,
             depth: format(g.depth_format),
             stencil: format(g.stencil_format),
             fold,
@@ -4457,6 +4465,11 @@ impl RenderCompiled {
     /// An ordered blend or an alpha plane needs the pass's input attachments.
     pub(crate) fn needs_inputs(&self) -> bool {
         self.own.pass.is_some() && self.bare.is_none()
+    }
+
+    /// Whether a draw of the content blends a colour it writes.
+    pub(crate) fn blends(&self) -> bool {
+        self.fixed.blended
     }
 
     /// Bit `c` for each Metal colour `c` a draw of the content writes (`Fixed::written`).
@@ -6865,6 +6878,7 @@ mod bresenham_key_tests {
             planes: 0,
             imageless: 0,
             written: 0,
+            blended: false,
             patch_control_points: 1,
             depth: vk::Format::UNDEFINED,
             stencil: vk::Format::UNDEFINED,
