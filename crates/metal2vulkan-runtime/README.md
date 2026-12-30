@@ -324,7 +324,11 @@ in its memory.
   keeps the blocks for buffers alone apart (above), a class of their own in what follows. After that
   the block-maker thread makes a class's next allocation of 16 MiB, off every caller's path, while
   the class holds no wholly free unit (an allocation of 16 MiB that no block holds), and at no other
-  time. So a take of up to 16 MiB lands in memory made ahead once the block-maker thread has made it,
+  time. It makes none while as many units hold a block as when it made the last one that the idle
+  rule (below) freed before any take landed in it: a program that gives a unit back and takes one
+  again, seconds apart, has none made and none freed for it. When the program then takes more than
+  those units hold, that take makes the next unit on its own thread, and the thread makes ahead
+  again. So a take of up to 16 MiB lands in memory made ahead once the block-maker thread has made it,
   and the trade is that a small take that breaks a class's last whole unit sets off an allocation
   beside the consumer's next calls. A take of up to 16 MiB that comes while that thread makes the next
   unit waits for it: an allocation of the take's own beside it would take longer, as a driver may
@@ -604,8 +608,11 @@ in its memory.
   releases (of memory, textures or samplers) hands each one over after every commit the guest made
   before it, or the guest's earlier work can meet memory and objects already freed.
   A command buffer waiting at an event can delay the release of memory it can reach.
-  Each regular store keeps its last wholly free unit as a reserve, preferring a unit that
-  did not spill. Once quiet, a store with no live block yields that reserve. Shared units
+  Each regular store prefers a wholly free unit that held a block over a spare made
+  ahead that no caller used. When the idle rule releases an unused spare, the store
+  remembers how many units were in use at its creation. At that level it stops making
+  speculative replacements. A miss for a block up to the store’s unit size allows
+  preallocation again. Once quiet, a store with no live block yields its reserve. Shared units
   are 16 MiB. Private units can grow to 32 or 64 MiB on devices with separate memory.
   An allocation longer than the unit cannot serve as the reserve. Above a store's idle
   long-allocation budget, the maker trims the oldest long allocation first, retaining
@@ -2601,16 +2608,27 @@ exported block, an exported surface in either form, and a Direct3D 11 import.
 - On AMD cards under Linux (RADV, Mesa 26.3.2, Linux 7.3.8) a submit waits while the kernel moves
   pages together for an allocation of Shared memory. The kernel driver asks for a buffer's host
   memory in pages of 2 MiB while it holds what submissions take; where the free memory lies in
-  small pieces, the kernel compacts for them. Beside makes of 16 MiB, three runs of 10 a card, the
+  small pieces, the kernel compacts for them, and since Linux 7.3 it tries that again and again and
+  reclaims memory for it before the driver goes on to smaller pages. Beside makes of 16 MiB, three runs of 10 a card, the
   longest wait of a submit in each run was 16.3, 16.1 and 3.6 ms on an RX 7900 XTX and 12.8, 5.5 and
   40.1 ms on an RX 550. On a Radeon 780M it was 11.2 ms with the memory in pieces, and with whole
-  memory no make took over 1.3 ms. The block-maker thread makes a class's next unit off every
-  caller's path, which spares the takes and not the submits.
+  memory no make took over 1.3 ms. A host short of memory makes it longer: in a consumer's session on
+  a 780M, on a machine with 4 GiB free, one make of 16 MiB took 204 ms and held a submit for 198 ms,
+  and the 13 command buffers committed behind it for up to as long. The block-maker thread makes a
+  class's next unit off every caller's path, which spares the takes and not the submits. A program
+  that gives a unit back and takes one again meets no make for it (Memory blocks and buffers); one
+  that grows meets one for each unit.
 
   Having the kernel gather the large pages ahead of the call, outside the driver, made the makes
   faster and a consumer's game no smoother: as many frames over 20 ms on the RX 7900 XTX, a page
   that took up to 239 ms, and 44,000 of the host's pages reclaimed against 8,000. Taking only the
   large pages that are free would change nothing, since the driver finds those without compacting.
+  A unit made as exportable memory is gathered under a lock of its own: on a Radeon 780M, makes that
+  took up to 17 ms held a submit for 1.6 ms at most, where plain ones held it for up to 24 ms. It is
+  not built either. A take that waits for the unit would wait as long, and every submission then
+  locks and checks each such unit the device has: a submission took 8 to 12 µs beside any number of
+  plain blocks, 45 µs beside 100 exportable ones and 450 µs beside 1,000, so about 0.36 µs for each,
+  or 3 µs for a program whose Shared memory fills eight units.
   A unit in pieces of 1 MiB behind a sparse buffer held a submit for 0.8 ms at most on the first two
   cards. It is not built: an RTX 2080 and an RTX 5080 offer a sparse buffer no host-cached memory,
   and a linear texture over a buffer needs its bytes in one allocation.
@@ -2668,7 +2686,8 @@ exported block, an exported surface in either form, and a Direct3D 11 import.
   back to back took 680 and 756 ms, and nothing was presented for 1.49 s; one of 549 ms was met on
   an RX 7900 XTX. The runtime keeps its one unit length on every device, since a shorter unit would
   move makes onto the take path (a take longer than a unit allocates on the caller's thread), and it
-  keeps no memory to avoid the call.
+  keeps no memory to avoid the call; it makes no unit ahead that its last make showed the program
+  does not need (Memory blocks and buffers).
 - An allocation, a submission or a recording that fails for want of memory frees only the pool's idle
   allocations whose work completed, and what was given back with no work to wait for, before its
   second call, and an allocation waits for no work: memory that a command buffer in flight
@@ -10917,8 +10936,17 @@ cache is answered compile-required on both.
   other byte of the buffer keeps its value, as Metal's pass keeps it; a pass whose encoder
   enables no mode leaves the buffer as it was under either `visibility_result_type` (an Apple M3
   Max, macOS 27.0.1; the conformance cases `visibility-disabled-reset` and
-  `visibility-disabled-accumulate`). `Disabled` takes any offset, with
-  or without a buffer. A
+  `visibility-disabled-accumulate`). `Disabled` takes any offset, with or without a buffer, and
+  writes no word: the word at that offset keeps its value, whatever the pass did before. Metal keeps
+  it too, observed on one GPU and one macOS version (an Apple M3 Max, macOS 27.0.1), in an
+  `Accumulate` pass, where the pass itself counted into that word, where the `Disabled` stands ahead
+  of the pass's mode, and in a pass that sets `Disabled` alone. It writes 0 there where a `Reset`
+  pass sets a mode and then, as its last, `Disabled` at a word the pass did not count: an older
+  pass's count is lost, and so is what the program wrote (the conformance case
+  `visibility-counts-beside-disabled`, whose 27 rows of that shape are accepted differences,
+  docs/API.md). In other passes of that shape, drawn by lot, Metal kept the word, in all but one of
+  them behind a memory barrier right ahead of that `Disabled`, with a draw behind it, so no program
+  can rely on either answer; that the driver and no rule of Metal's decides it is our inference. A
   `Boolean` mode writes a nonzero word of the device's choice where a sample passed, else 0 (Metal
   documents a nonzero word; an Apple M3 Max writes 1). Which samples a device counts is its own
   (`RenderCommandEncoder::VISIBILITY_NOTE`, `PrecisionNote::DeviceOcclusionCount`). Metal's own
