@@ -3,7 +3,9 @@
 //! `metal-answers.txt` (`validation/fixtures/public/reflection/`, recorded by `probe.swift` there
 //! on an M3 Max and an M4), rendered in the probe's format.
 
+mod array_members;
 mod encoder;
+mod plain_members;
 mod self_pointing;
 mod unnamed;
 mod unset_descriptors;

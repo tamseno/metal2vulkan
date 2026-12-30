@@ -383,11 +383,15 @@ const ROWS: &[Row] = rows! {
     // driver allocates it uncompressed, and the open kernel module (580.196.07, 615.71.09 and
     // 620.85.02, src/nvidia/src/kernel/mem_mgr/virtual_mem.c) maps memory allocated so uncompressed
     // whatever the mapping asks. On the RTX 2080 the same memory with the capture-replay flag reads
-    // every picture right in it. No property of Vulkan's tells an affected card, so the row covers
-    // every card of the driver from 580, the oldest branch a report of such compression names (the
-    // row above), and is open at the end. There the blocks taken for buffers alone are of that type
-    // where it is on the Private type's heap (`floor::uncompressed`): on the RTX 5080 Laptop GPU
-    // its fills, copies, kernels and vertex reads took the same time within 2.1 % over 128 MiB.
+    // every picture right in it. Allocated as exportable too, with nothing exported or imported,
+    // the memory with that flag reads a gradient and one colour of 4032x3024 texels right there,
+    // where without it pictures of that size and down to 256x256 read wrong; but fills of 46 MiB of
+    // that card's ordinary memory take 0.53 ms as exportable against 0.49, so it is no form for
+    // every card. No property of Vulkan's tells an affected card, so the row covers every card of
+    // the driver from 580, the oldest branch a report of such compression names (the row above),
+    // and is open at the end. There the blocks taken for buffers alone are of that type where it is
+    // on the Private type's heap (`floor::uncompressed`): on the RTX 5080 Laptop GPU its fills,
+    // copies, kernels and vertex reads took the same time within 2.1 % over 128 MiB.
     DriverBug {
         bug: DriverBug::AliasCompression,
         driver: vk::DriverId::NVIDIA_PROPRIETARY,
@@ -533,6 +537,28 @@ const ROWS: &[Row] = rows! {
         versions: 0x04c0_1000..,
         repro: "crates/metal2vulkan-devtools/examples/loop_bools_repro/main.rs",
         report: "https://gitlab.freedesktop.org/mesa/mesa/-/issues/17463",
+    },
+    // RADV: a blend of colour attachment 0 by the fragment shader's second output (index 1 of
+    // location 0) loses that output at some texels where the rendering has a colour attachment 1
+    // the shader does not write and whose write mask is empty. Vulkan allows it: the shader's
+    // outputs lie at location 0 alone, below `maxFragmentDualSrcAttachments`. Measured at Mesa
+    // 26.3.2. On a Radeon 780M and an RX 7900 XTX alike the repro's draw is wrong at 128 of 256
+    // texels, two of each 2x2, of an 8-bit, a 10-bit and a 16-bit UNORM attachment, with an
+    // attachment 1 of either format, and where dynamic rendering local read gives attachment 1 no
+    // location. It is right alone, with a hole at 1 and an attachment at 2, and with a full write
+    // mask at 1 whose writes `VK_EXT_color_write_enable` turns off in the pipeline. A Radeon RX 550
+    // draws an 8-bit one right in each of the forms. By the driver's source, read and not built
+    // with a change: on chips with RB+ an attachment of an empty mask has its shader export turned
+    // off (`radv_emit_rbplus_state`, `ac_set_sx_downconvert_state_for_mrt`), by the mask alone, and
+    // the second output leaves by attachment 1's. No other version is measured, and no fixed one is
+    // known, so the range is the whole of the driver, the cards without RB+ too, which its ID does
+    // not tell apart: a missed one draws a wrong picture, and one too many turns off writes that a
+    // mask turned off. There such a pipeline takes that form (`crate::render`'s `Fixed`).
+    DriverBug {
+        bug: DriverBug::SecondOutputBesideColors,
+        driver: vk::DriverId::MESA_RADV,
+        versions: 0..,
+        repro: "crates/metal2vulkan-devtools/examples/dual_source_repro.rs",
     },
 };
 

@@ -135,9 +135,9 @@ use metal2vulkan::metal::{
     TessellationControlPointIndexType, TriangleFillMode, Winding,
 };
 use metal2vulkan::pipeline::{
-    in_place_word, ConvertedPlanes, IndirectDrawLayout, IndirectMeshLayout, OwnKernel,
-    PrecisionNote, Stage, XrSrgbState, YCbCrDraw, YCbCrStoreBlock, INPUT_ATTACHMENT_SET, IN_PLACE,
-    IN_PLACE_COLORS,
+    in_place_word, BlendColorOrder, ConvertedPlanes, IndirectDrawLayout, IndirectMeshLayout,
+    OwnKernel, PrecisionNote, Stage, XrSrgbState, YCbCrDraw, YCbCrStoreBlock, INPUT_ATTACHMENT_SET,
+    IN_PLACE, IN_PLACE_COLORS,
 };
 use std::cell::OnceCell;
 use std::ops::Range;
@@ -3319,12 +3319,14 @@ impl RenderCommandEncoder {
     fn set_base(&mut self, state: Lent<RenderPipelineState>) {
         let extended = state.extended();
         self.unsized_memory = state.inner.compiled.object_memory.is_some();
-        let rotates = |of: &Option<Lent<RenderPipelineState>>| {
-            (of.as_ref()).is_some_and(|of| of.inner.compiled.draws.rotated_blend_color)
+        let order = |of: &Option<Lent<RenderPipelineState>>| {
+            (of.as_ref()).map_or(BlendColorOrder::Metal, |of| {
+                of.inner.compiled.draws.blend_color_order
+            })
         };
-        let before = rotates(&self.pipeline);
+        let before = order(&self.pipeline);
         self.pipeline = Some(state.clone());
-        if rotates(&self.pipeline) != before {
+        if order(&self.pipeline) != before {
             self.dirty |= BLEND;
         }
         self.building().last_draw.pipeline = None;
@@ -3592,9 +3594,7 @@ impl RenderCommandEncoder {
         };
         extended |= reached.maps();
         chroma.kinds = chroma.kinds.extended(extended).srgb_planes(srgb_planes);
-        // What a slot asks, a function the consumer compiled was refused above.
-        let handles = || draws.through_handles().any() && !base.lowers_every_stage();
-        if reached != Kinds::default() && handles() {
+        if reached != Kinds::default() && !base.lowers_every_stage() {
             if reached.pairs() {
                 return Err(compiled_function());
             }
@@ -3604,7 +3604,8 @@ impl RenderCommandEncoder {
             if reached.srgb() {
                 return Err(crate::texture::undecoded_xr_srgb(None));
             }
-            if let Some(pixel_format) = live_padded_plane(&self.core.counters) {
+            let padded = || live_padded_plane(&self.core.counters);
+            if let Some(pixel_format) = reached.padded().then(padded).flatten() {
                 return Err(crate::texture::unconverted(pixel_format));
             }
             if let (true, Some(gap)) = (reached.aliased(), self.declared.all.alias_write) {
@@ -4336,13 +4337,16 @@ impl RenderCommandEncoder {
                 (self.facts.nil, &self.core.arrays.tables),
                 [factors, patches, control_points],
             ),
-            [
-                self.alpha_test,
-                self.viewports.len() as u32,
-                self.factor_stride as u32,
-                self.factor_scale.to_bits(),
-                self.patch_control_points,
-            ],
+            (
+                [
+                    self.alpha_test,
+                    self.viewports.len() as u32,
+                    self.factor_stride as u32,
+                    self.factor_scale.to_bits(),
+                    self.patch_control_points,
+                ],
+                &self.blend_color,
+            ),
             (
                 |at| depth_range(&self.viewports[at], self.raster.clip.clamps()),
                 |at| self.mapped(at).1,
@@ -4885,6 +4889,10 @@ impl RenderCommandEncoder {
         }
         self.blend_color = color;
         self.dirty |= BLEND;
+        let pushes = |of: &Lent<RenderPipelineState>| of.inner.compiled.draws.pushes_blend_color;
+        if self.pipeline.as_ref().is_some_and(pushes) {
+            self.push_filled = false;
+        }
     }
 
     /// `setAlphaTestReferenceValue:` (Apple SPI, of OpenGL on Metal): the reference a state with
@@ -8726,13 +8734,16 @@ impl RenderCommandEncoder {
                 (self.facts.nil, &self.core.arrays.tables),
                 [factors, patches, control_points],
             ),
-            [
-                self.alpha_test,
-                self.viewports.len() as u32,
-                self.factor_stride as u32,
-                self.factor_scale.to_bits(),
-                self.patch_control_points,
-            ],
+            (
+                [
+                    self.alpha_test,
+                    self.viewports.len() as u32,
+                    self.factor_stride as u32,
+                    self.factor_scale.to_bits(),
+                    self.patch_control_points,
+                ],
+                &self.blend_color,
+            ),
             (range, map),
             (&self.pass, elsewhere),
             state,
@@ -11201,10 +11212,12 @@ impl RenderCommandEncoder {
             }
             if dirty & BLEND != 0 {
                 let mut color = self.blend_color;
-                let rotated =
-                    |of: &Lent<RenderPipelineState>| of.inner.compiled.draws.rotated_blend_color;
-                if self.pipeline.as_ref().is_some_and(rotated) {
-                    color.rotate_right(1);
+                let order =
+                    |of: &Lent<RenderPipelineState>| of.inner.compiled.draws.blend_color_order;
+                match self.pipeline.as_ref().map(order) {
+                    Some(BlendColorOrder::Rotated) => color.rotate_right(1),
+                    Some(BlendColorOrder::Exchanged) => color.swap(0, 2),
+                    _ => {}
                 }
                 if needed(&mut held.blend, color.map(f32::to_bits)) {
                     device.cmd_set_blend_constants(command, &color);
@@ -12869,10 +12882,11 @@ struct Elsewhere<'a> {
 /// through its second element, the shadow's; a colour attachment of `pass` the fragment function
 /// reads is read through its texture's second element; a slot or colour of `in_place` reads its
 /// colour's input attachment, or a colour its tile image, its word's bit 31 set; the sample
-/// positions are the pass's; the alpha test's code and the encoder's viewport count are the
-/// encoder's; a patch draw's addresses are those of its tessellation factors, its patch indices and
-/// its control-point indices, `[factors, patches, control_points]`, each 0 where it has none, and
-/// its factors' instance stride and scale the encoder's, with its count of control points a patch.
+/// positions are the pass's; the alpha test's code, the blend color and the encoder's viewport
+/// count are the encoder's; a patch draw's addresses are those of its tessellation factors, its
+/// patch indices and its control-point indices, `[factors, patches, control_points]`, each 0 where
+/// it has none, and its factors' instance stride and scale the encoder's, with its count of control
+/// points a patch.
 ///
 /// Out of line: a draw whose push bytes are held never calls it, and pays nothing for it.
 #[inline(never)]
@@ -12883,7 +12897,7 @@ fn fill_push(
         (Owns, &IndexTables),
         [u64; 3],
     ),
-    [alpha_test, viewports, stride, scale, points]: [u32; 5],
+    ([alpha_test, viewports, stride, scale, points], blend_color): ([u32; 5], &[f32; 4]),
     (range, map): (impl Fn(usize) -> [u32; 4], impl Fn(usize) -> [f32; 4]),
     (pass, elsewhere): (&Pass, Option<&Elsewhere<'_>>),
     state: &RenderPipelineState,
@@ -13017,6 +13031,7 @@ fn fill_push(
             FieldValue::AlphaTestReference => {
                 bytes[at..at + 4].copy_from_slice(&alpha_test.to_le_bytes());
             }
+            FieldValue::BlendColor => blend_color_push(&mut bytes[at..], blend_color),
             FieldValue::SamplePositions => {
                 let words = crate::positions::words(&pass.set_positions, pass.samples);
                 for (to, word) in bytes[at..at + 16]
@@ -13205,6 +13220,15 @@ fn mesh_record(
     };
     mesh_push::<true>(places, draws, &call.regions, (counts, record));
     Ok(())
+}
+
+/// Writes the encoder's blend color at the start of `bytes`, red first ([`fill_push`]).
+///
+/// Out of line: a draw of any other content pays nothing for it.
+#[cold]
+#[inline(never)]
+fn blend_color_push(bytes: &mut [u8], color: &[f32; 4]) {
+    bytes[..16].copy_from_slice(color.map(f32::to_le_bytes).as_flattened());
 }
 
 /// Patches `push` and `blocks`, as [`fill_push`] filled them for `draws`, for an execution of

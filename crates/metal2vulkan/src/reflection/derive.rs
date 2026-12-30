@@ -2,7 +2,9 @@
 //! `air.struct_type_info` layout, as Metal's answers state them (the module docs list the rules
 //! and their measurements).
 
-use super::types::{array_element, data_type, pointee_type, texture, NO_POINTEE};
+use super::types::{
+    array_element, data_type, plain_member_type, pointee_type, texture, NO_POINTEE,
+};
 use super::{
     ArrayBody, Binding, BindingKind, BufferBinding, MemberBody, ObjectPayloadBinding, PointerBody,
     StructBody, TextureBinding, TextureReferenceType, ThreadgroupBinding, TypeDetail,
@@ -672,7 +674,10 @@ impl Cx<'_> {
             MemberKind::Plain => {
                 let (dt, detail) = match m.layout {
                     Some(r) => (DataType::Struct, reached.place(r, false)),
-                    None => (data_type(&type_name).ok_or_else(gap)?, TypeDetail::Plain),
+                    None => (
+                        plain_member_type(&type_name).ok_or_else(gap)?,
+                        TypeDetail::Plain,
+                    ),
                 };
                 let (dt, detail) = array_of(m, dt, detail, 0, u64::from(m.size));
                 Ok(MemberBody {
@@ -716,8 +721,14 @@ impl Cx<'_> {
                     }
                     ParamRole::Sampler { .. } => (DataType::Sampler, TypeDetail::Plain),
                     ParamRole::Buffer(b) | ParamRole::ArgumentBuffer(b) => {
-                        let nested = matches!(ia.role, ParamRole::ArgumentBuffer(_));
+                        // AIR writes a reference to an array of numbers of no length as it writes
+                        // one to an argument buffer, which Metal calls structures alone.
+                        let nested =
+                            matches!(ia.role, ParamRole::ArgumentBuffer(_)) && b.layout.is_some();
+                        // A reference to an array of a known length answers the whole array's
+                        // size here, where a function's own argument answers one element's.
                         let (size, natural) = self.size_align(arg, &ia.ty)?;
+                        let size = b.buffer_size.map_or(size, u64::from);
                         let align = pointer_align(b.space, natural);
                         let (pointee, detail) =
                             self.pointee(arg, &ia.ty, b.layout, nested, reached)?;
