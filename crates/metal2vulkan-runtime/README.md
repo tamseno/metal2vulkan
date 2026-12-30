@@ -7589,7 +7589,8 @@ last device to end made pipelines through. A creation meanwhile goes through the
 or, until the open part is taken up, through the empty one (`Metrics::creations_before_seed` counts
 those), and what those compiled is in no part: a later run compiles those pipelines again, and so
 does each run that makes them before the part is taken up. A creation whose full part is not read
-yet reads it, and waits for that part alone. A part that does not check, whose data does not begin
+yet reads it, and waits for that part alone (`Metrics::pipeline_cache_part_read_nanos`, the longest
+in `pipeline_cache_part_read_max_nanos`). A part that does not check, whose data does not begin
 with the device's pipeline cache header (whole, the `pipelineCacheUUID` a new driver version changes
 included), or that the driver refuses, is removed. A pipeline the driver does not find in the part
 that lists it is listed in the open part from then on, so one that a part lost costs a compile in at
@@ -7709,12 +7710,28 @@ entries of `stages/`. A device that uses fewer files than the one before leaves 
 and one that uses a new one lists its own alone; devices that run at once on one directory each
 write theirs, the last one's staying.
 
+A known gap: a disk that stands holds the thread that asks it. A state's make whose lowering is not
+in the system's page cache waits for its read for as long as the disk takes, with no bound, and so
+does a creation that reads a full part of the pipeline cache: no read of a file can be taken back
+once the thread waits in it. `Metrics::cache_lookup_max_nanos` and
+`pipeline_cache_part_read_max_nanos` show the longest of each. On the local disks measured that was
+the 569 ms above, beside a process that wrote and synced; a directory on a network volume can hold a
+make for as long as its server or the network does not answer, so a consumer keeps it on a local
+disk.
+
 The costs a guest thread meets do not grow with the number of files. Measured with 100,000 and 1,000,000 files of 100
 bytes (release build, btrfs on Linux / NTFS on Windows): opening the directory 10-11 µs / 106-129
 µs, with no resident growth on Linux; a hit in young 1.8-2.0 µs / 49-50 µs; a miss 3.6-4.4 µs /
 30-35 µs; a hit in old and its move into young, 15-21 µs / 244-249 µs; a write 15-17
 µs / 253-330 µs. Removing a dead generation of 49,800 / 499,800 files in one pass took
 0.42 / 4.6 s on btrfs and 4.0 / 43 s on NTFS.
+
+On Linux the runtime opens each file of the directory it reads with `O_NOATIME`: the system would
+else write a file's access time at the first read behind each write or move of it, and again once a
+day, and the thread that reads would wait for the file system's journal. Another user's file, for
+which Linux refuses that, is opened as any other. What is removed never goes by an access time: the
+lowerings go by the generation their last use moved them to, the entries of `stages/` by the
+modification time the cache thread sets at a use, and the pipeline cache's parts by `recent`.
 
 Each write is a temporary file renamed over its name, a lowering's made in a directory of its own
 under its generation (`g<N>/new/`), so a state's lookup never waits for one to be made; the rename

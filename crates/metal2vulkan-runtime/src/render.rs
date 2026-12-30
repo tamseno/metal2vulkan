@@ -55,7 +55,7 @@
 
 pub(crate) mod warm;
 
-use crate::cache::{self, Key, Lowerings};
+use crate::cache::{self, Kept, Key, Lowerings};
 use crate::command_functions::Stated;
 use crate::constants::Constants;
 use crate::counters::{Counters, FirstUse, Gauge, LibraryPart, Metric, Origin, TranslatorCall};
@@ -93,6 +93,7 @@ use ash::vk;
 use ash::vk::Handle as _;
 use metal2vulkan::cache::{Hash256, VariantKey};
 use metal2vulkan::device::EnabledCaps;
+use metal2vulkan::library::FunctionCompileKey;
 use metal2vulkan::metal::{
     BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
 };
@@ -3922,6 +3923,15 @@ fn lowered_without_inputs(
     lowered_content(core, &descriptor, made_for, false)
 }
 
+/// A cached stage for either foreground use or warmup. A refusal or a
+/// partition marker carries no compiled function to install.
+fn recorded_stage(core: &Core, key: Hash256) -> Option<StageSource> {
+    match loaded(core, &FunctionCompileKey::new(key))? {
+        Kept::Lowered(function) => Some(StageSource::Compiled(function)),
+        Kept::Refused(_) | Kept::Observes => None,
+    }
+}
+
 /// `descriptor` with each `Function` stage the lowering its content's record names, where the
 /// cache directory holds the record of `content`, the descriptor's key and whether the content
 /// holds the map of extended-range textures (`Kinds::maps`), and every lowering it
@@ -3944,7 +3954,7 @@ fn recorded(
     Lowerings,
 )> {
     let lowerings = core.caches.record(content, extended)?;
-    let read = |key: Option<Hash256>| key.map(|key| loaded(core, &key));
+    let read = |key: Option<Hash256>| key.map(|key| recorded_stage(core, key));
     let (vertex, fragment) = (read(lowerings.vertex), read(lowerings.fragment));
     let bare = read(lowerings.bare);
     if [&vertex, &fragment, &bare]
@@ -3956,17 +3966,17 @@ fn recorded(
     }
     let mut lowered = descriptor.clone();
     if let Some(Some(vertex)) = vertex {
-        lowered.vertex = StageSource::Compiled(vertex);
+        lowered.vertex = vertex;
         core.counters.count(Metric::TranslationsLoaded);
     }
     if let Some(Some(fragment)) = fragment {
-        lowered.fragment = Some(StageSource::Compiled(fragment));
+        lowered.fragment = Some(fragment);
         core.counters.count(Metric::TranslationsLoaded);
     }
     let bare = bare.flatten().map(|fragment| {
         core.counters.count(Metric::TranslationsLoaded);
         let mut bare = lowered.clone();
-        bare.fragment = Some(StageSource::Compiled(fragment));
+        bare.fragment = Some(fragment);
         bare
     });
     core.counters.count(Metric::RenderRecordsRead);

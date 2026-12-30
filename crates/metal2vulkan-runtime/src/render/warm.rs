@@ -4,7 +4,7 @@
 //! A real foreground make must still match its entire BackLibraryKey.
 
 use super::{
-    gpl_pool_allowed, loaded, lock, refuse, Chroma, Core, Error, Gauge, Hash256, MadeFor, Part,
+    gpl_pool_allowed, lock, refuse, Chroma, Core, Error, Gauge, Hash256, MadeFor, Part,
     RenderCompiled, RenderPipelineDescriptor, StageSource,
 };
 use crate::cache::{checksum, write_whole};
@@ -317,8 +317,8 @@ fn prepare(core: &Arc<Core>, row: &[u8]) -> Option<bool> {
     if stages.bare.is_some() {
         return None;
     }
-    let vertex = StageSource::Compiled(loaded(core, &stages.vertex?)?);
-    let fragment = StageSource::Compiled(loaded(core, &stages.fragment?)?);
+    let vertex = super::recorded_stage(core, stages.vertex?)?;
+    let fragment = super::recorded_stage(core, stages.fragment?)?;
     let d = description(rest, vertex, fragment)?;
     refuse(&d).ok()?;
     let content = MadeFor::of(Chroma::own(extended));
