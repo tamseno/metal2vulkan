@@ -502,6 +502,7 @@ const WRITES: &[(&str, &str, Ordered)] = &[
     ("render_encoder.rs", "shadow_copies", Ordered::Closed),
     ("render_encoder.rs", "transfer_clear", Ordered::Closed),
     ("render_encoder.rs", "store_converted", Ordered::Marked),
+    ("visibility.rs", "copy", Ordered::Marked),
     ("visibility.rs", "write", Ordered::Marked),
     ("stencil_values.rs", "store", Ordered::Marked),
     // The pass's own rendering: each function that ends one is a row of `ENDS`.
