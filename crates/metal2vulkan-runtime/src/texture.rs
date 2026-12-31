@@ -16456,6 +16456,9 @@ mod zero_skip_gpu_tests {
 
             // 9. OOM-withdrawn full-overwrite CB (`LoadAction::Clear`) MUST roll back its skipped
             //    zero-clear so a live fresh texture over 0xA5-poisoned memory still reads all 0x00!
+            // Earlier drops can still be in the reaper. Counting them in the baseline
+            // would let the gauge fall below it before the second poison is released.
+            within("previous texture releases", || device.core().reaper.idle());
             let base_tex_count = counters.gauges().textures;
             let poison2 = device.new_texture_for_views(&d).expect("poison2");
             poison2
