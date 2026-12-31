@@ -39,8 +39,9 @@
 //! only a later completion or wait would send.
 //!
 //! An upload is numbered as the commit that ended its calls ([`WorkState::current`]), and goes
-//! ahead of everything in the first submission whose command buffers' last was committed at or
-//! after that number, as a copy-in does (`crate::capture`): what each submission carries follows
+//! ahead of the first command buffer committed at or after that number, never ahead of an earlier
+//! command buffer in the same batch (except a flush or `Work::host_raises`, neither of which
+//! leapfrogs an already-staged non-waiting command buffer): what each submission carries follows
 //! the program's calls and commits and the submission's command buffers alone, whenever the submit
 //! thread takes it. The uploads not yet submitted are bounded by [`UPLOAD_ENTRIES`] calls and
 //! [`UPLOAD_BYTES`] of memory they alone keep, and the release of an object one of them holds has
@@ -411,8 +412,9 @@ pub(crate) struct WorkState {
     /// buffers, alone where no group goes ([`flush`](WorkState::flush)); 0 for none.
     flush: usize,
     /// The number of the last upload begun before the host last raised an event's value
-    /// ([`Work::host_raises`]), 0 before the first: a group takes every upload up to it, whatever
-    /// its command buffers' numbers.
+    /// ([`Work::host_raises`]), 0 before the first: a batch with a waiter takes every upload up to
+    /// it, whatever its command buffers' numbers, without leapfrogging an unrelated non-waiting
+    /// command buffer already staged.
     raised: u64,
     /// Whether the host waits for the uploads `flush` sends ([`Work::flush`]): where a group goes,
     /// they then end a batch of their own ahead of the group's, which signals a progress value of
@@ -609,6 +611,10 @@ pub(crate) struct Upload {
     /// The textures made while it recorded, not held: the submission that takes it moves each
     /// that still lives to its home layout ([`Work::home`]).
     homes: Vec<Weak<Image>>,
+    /// The existing textures re-homed while it recorded (e.g. re-acquired drawables), which may
+    /// conflict with earlier command buffers that used them. Brand-new creations stay in `homes`
+    /// alone and never split a group.
+    rehomes: Vec<Weak<Image>>,
     /// The length of `homes` at which the dead are dropped from it.
     prune_at: usize,
     /// The moves home of the textures of `homes` that lived as the submission that takes it took
@@ -687,12 +693,16 @@ pub(crate) enum Held {
 }
 
 impl Held {
+    const KIND_BLOCK: u8 = 0;
+    const KIND_TEXTURE: u8 = 1;
+    const KIND_COPY: u8 = 2;
+
     /// The object's kind and address, which no other object it could be shares while it lives.
     fn key(&self) -> (u8, usize) {
         match self {
-            Held::Block(block) => (0, Arc::as_ptr(block) as usize),
-            Held::Texture(image) => (1, Arc::as_ptr(image) as usize),
-            Held::Copy(copy) => (2, Arc::as_ptr(copy) as usize),
+            Held::Block(block) => (Self::KIND_BLOCK, Arc::as_ptr(block) as usize),
+            Held::Texture(image) => (Self::KIND_TEXTURE, Arc::as_ptr(image) as usize),
+            Held::Copy(copy) => (Self::KIND_COPY, Arc::as_ptr(copy) as usize),
         }
     }
 }
@@ -727,6 +737,18 @@ impl HeldList {
             Held::Block(_) | Held::Texture(_) => false,
         });
         Some((*copies.first()?, alone))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
+    fn contains_key(&self, kind: u8, address: usize) -> bool {
+        self.first.contains_key(&(kind, address))
+    }
+
+    fn contains_copy_block(&self, block_address: usize) -> bool {
+        self.copies.contains_key(&block_address)
     }
 
     /// Where `held` first came: None where it keeps no such object.
@@ -790,6 +812,7 @@ impl Upload {
             created: Vec::new(),
             created_prune_at: HOMES_PRUNE,
             homes: Vec::new(),
+            rehomes: Vec::new(),
             homing: Vec::new(),
             prune_at: HOMES_PRUNE,
             restores: Vec::new(),
@@ -1248,6 +1271,9 @@ struct Batch {
     unseen: usize,
     /// It goes member by member ([`GROUP_RUN`], tested again as it goes).
     apart: bool,
+    /// Whether any segment staged in it carries an event wait (`Segment::waits`), which lets
+    /// `Work::host_raises` uploads run ahead of this batch.
+    has_wait: bool,
     /// It was held as a pass ended, its queue without room ([`room`]); once closed, that it goes
     /// because a completion left room (`Metrics::held_starts`).
     held: bool,
@@ -2432,6 +2458,12 @@ impl Work {
         }
         let upload = state.current(core)?;
         image.owe_home();
+        if image.created_upload() != 0 {
+            if upload.rehomes.len() >= upload.prune_at {
+                upload.rehomes.retain(|home| home.strong_count() > 0);
+            }
+            upload.rehomes.push(Arc::downgrade(image));
+        }
         image.set_created_upload(upload.number);
         if upload.homes.len() >= upload.prune_at {
             upload.homes.retain(|home| home.strong_count() > 0);
@@ -3043,14 +3075,84 @@ impl WorkState {
         entries > 0 && (entries >= UPLOAD_ENTRIES || released > UPLOAD_BYTES)
     }
 
+    /// Whether any open group or unstaged ready head (`Awaits::Room` / `Awaits::Nothing`) has
+    /// committed work before the highest flushed upload in `self.sealed`.
+    fn has_group_below_flush(&self) -> bool {
+        let Some(max_flushed) = self
+            .sealed
+            .iter()
+            .take(self.flush)
+            .map(|upload| upload.number)
+            .max()
+        else {
+            return false;
+        };
+        if open_group_below_flush(
+            self.fifos.iter().filter_map(|fifo| fifo.group.as_ref()),
+            &self.sealed,
+            self.flush,
+        ) {
+            return true;
+        }
+        self.fifos.iter().any(|fifo| {
+            fifo.group.is_none()
+                && fifo.head().is_some_and(|head| {
+                    head.next == 0 && head.error.is_none() && head.seq < max_flushed
+                })
+                && matches!(self.awaits(fifo), Awaits::Room | Awaits::Nothing)
+        })
+    }
+
+    /// Lowest commit bound of any other FIFO holding an open group or an unstaged ready head
+    /// (`Awaits::Room` / `Awaits::Nothing`), used to stop a flush from leapfrogging another queue.
+    fn min_other_bound(&self, index: usize) -> Option<u64> {
+        self.fifos
+            .iter()
+            .enumerate()
+            .filter(|&(other, _)| other != index)
+            .filter_map(|(_, fifo)| match &fifo.group {
+                Some(group) if !group.leads.is_empty() => Some(group.through()),
+                Some(_) => None,
+                None => fifo
+                    .head()
+                    .filter(|head| head.next == 0 && head.error.is_none())
+                    .filter(|_| matches!(self.awaits(fifo), Awaits::Room | Awaits::Nothing))
+                    .map(|head| head.seq),
+            })
+            .min()
+    }
+
+    /// How many entries to drain from the front of `self.sealed`, capping flushed entries at
+    /// `flush_cap` when given so a flush never leapfrogs an earlier command buffer in a batch, and
+    /// updating `self.flush` / `self.awaited` by only the entries actually drained.
+    fn take_upload_count(&mut self, through: u64, flush_cap: Option<u64>) -> usize {
+        let within = (self.sealed.iter())
+            .take_while(|upload| upload.number <= through)
+            .count();
+        let flushed = match flush_cap {
+            Some(cap) => (self.sealed.iter())
+                .take(self.flush)
+                .take_while(|upload| upload.number <= cap)
+                .count(),
+            None => self.flush,
+        };
+        let count = within.max(flushed).min(self.sealed.len());
+        self.flush = self.flush.saturating_sub(count);
+        if self.flush == 0 {
+            self.awaited = false;
+        }
+        count
+    }
+
     /// Takes the uploads the submission of progress `value` carries, oldest first: each whose
     /// calls came before the commit numbered `through`, the highest of its command buffers' (0 for
-    /// none), or before the host raised an event's value, and those a flush sends
-    /// ([`flush`](Self::flush)). Their spans of the staging regions
-    /// are free once `value` completes. The moves to their home layouts of the textures they keep
-    /// that still live go to the last, which holds each texture from then, and [`submit`] records
-    /// them there, in one barrier, off the work lock. `released` starts again once no upload is
-    /// left unsent.
+    /// none), or before the host raised an event's value (for a batch with a waiter), and those a
+    /// flush sends ([`flush`](Self::flush)) up to `flush_cap` when given. Their spans of the
+    /// staging regions are free once `value` completes. The moves to their home layouts of the
+    /// textures they keep that still live go to the last, which holds each texture from then, and
+    /// [`submit`] records them there, in one barrier, off the work lock. `released` starts again
+    /// once no upload is left unsent.
+    #[allow(clippy::too_many_arguments)]
     fn take_uploads(
         &mut self,
         core: &Core,
@@ -3059,13 +3161,9 @@ impl WorkState {
         through: u64,
         uses: Option<&BatchUses>,
         skipped_zeros: &mut Vec<(u64, Arc<Image>)>,
+        flush_cap: Option<u64>,
     ) -> Vec<Upload> {
-        let within = (self.sealed.iter())
-            .take_while(|upload| upload.number <= through)
-            .count();
-        let count = within.max(self.flush).min(self.sealed.len());
-        self.flush = 0;
-        self.awaited = false;
+        let count = self.take_upload_count(through, flush_cap);
         let mut taken: Vec<Upload> = self.sealed.drain(..count).collect();
         if self.sealed.is_empty() {
             taken.extend(self.upload.take_if(|upload| upload.number <= through));
@@ -3793,22 +3891,39 @@ impl WorkState {
         }
         // A command buffer joins the group held only while the group's expected GPU runs, summed,
         // stay within the bound: the group goes first where its own run is not known or would take
-        // the sum past it. Without room, the command buffer waits instead (`next_ready`). One
-        // that takes a copy-in over a Managed buffer a texture over which a command buffer of the
-        // group wrote leads its own group, so the write is submitted, and owes its copy back,
-        // before the copy-in goes (`crate::capture`).
+        // the sum past it. Without room, the command buffer waits instead (`next_ready`). An
+        // intervening upload (`should_split_for_upload`), a waiter behind `host_raises`, or a
+        // copy-in over a Managed buffer a texture over which a command buffer of the group wrote
+        // also closes the group first so none leapfrogs an earlier command buffer in the batch.
         let retired = fifo.queue.retired();
         let leads = pending.next == 0;
-        if let (true, Some(group)) = (leads, &fifo.group) {
+        if let Some(group) = &fifo.group {
             let after = group.through();
-            if !group.takes(run, retired)
-                || (!group.wrote.is_empty()
-                    && (self.changes.captured).names_written(
+            let waiter = (pending.gpu.segments[pending.next..].iter())
+                .any(|segment| !segment.waits.is_empty());
+            if leads {
+                if !group.takes(run, retired)
+                    || should_split_for_upload(
+                        (&self.sealed, self.upload.as_ref()),
+                        (group, None),
+                        self.raised,
                         after,
                         pending.seq,
-                        names(pending),
-                        group.wrote.iter().map(|(texture, ..)| texture),
-                    ))
+                        waiter,
+                    )
+                    || (!group.wrote.is_empty()
+                        && (self.changes.captured).names_written(
+                            after,
+                            pending.seq,
+                            names(pending),
+                            group.wrote.iter().map(|(texture, ..)| texture),
+                        ))
+                {
+                    return Step::Goes(index);
+                }
+            } else if waiter
+                && after < self.raised
+                && has_mutating_upload_in(&self.sealed, self.upload.as_ref(), after, self.raised)
             {
                 return Step::Goes(index);
             }
@@ -3829,6 +3944,7 @@ impl WorkState {
             }
             group.unseen += 1;
         }
+        group.has_wait |= !segment.waits.is_empty();
         group.leans.join(&segment.overs);
         for reach in pending.gpu.reaches() {
             let flushes = group.flushes.get_or_insert_with(Box::default);
@@ -3996,25 +4112,28 @@ impl WorkState {
         let Some(pending) = head.runs() else {
             return false;
         };
+        let after = group.through();
+        let waiter = (pending.gpu.segments.iter()).any(|segment| !segment.waits.is_empty());
         pending.next == 0
             && pending.gpu.segments.iter().all(ready)
             && group.takes(
                 expects(&self.changes.captured, fifo, pending),
                 fifo.queue.retired(),
             )
+            && !should_split_for_upload(
+                (&self.sealed, self.upload.as_ref()),
+                (group, fifo.begun()),
+                self.raised,
+                after,
+                pending.seq,
+                waiter,
+            )
             && self.next_ready() == Some((index, false))
     }
 
-    /// The FIFO at `index`'s group, given the next progress value and the uploads of the commits
-    /// up to the highest number of its command buffers' ([`take_uploads`](Self::take_uploads)): the
-    /// submission it makes, with the progress value its uploads signal ahead of the group where
-    /// the host waits for a flush of them ([`Work::flush`]).
-    fn close(
-        &mut self,
-        index: usize,
-        core: &Core,
-        released: &AtomicU64,
-    ) -> Option<(u64, Option<u64>, Vec<Upload>, Batch)> {
+    /// Takes the FIFO at `index`'s group and settles its Managed/private over-copies, copy-ins,
+    /// released backs, and agreement tracking ahead of submission.
+    fn prepare_group(&mut self, index: usize, core: &Core) -> Option<Batch> {
         let fifo = &mut self.fifos[index];
         let mut batch = fifo.group.take()?;
         // Another queue's submission took the pieces it was to go with: none goes.
@@ -4147,56 +4266,166 @@ impl WorkState {
             }
         }
         batch.take(taken);
-        // One progress value, or, where it goes member by member, one for each part, the last
-        // part's the highest (`submit`): each command buffer retires at its own part's, so one
-        // ahead of a long one is seen complete at its own end. The queue counts it one submission
-        // in flight, at its last value. Where the host waits for a flush of the uploads not yet
-        // submitted, they take the value below the group's first, which the flush gave: they
-        // signal it at their own end, in a batch ahead of the group's in the same
-        // `vkQueueSubmit2` (`submit`), so that wait waits for none of the group's command
-        // buffers.
-        let parts = match batch.apart {
-            true => batch.starts.len() as u64 + 1,
-            false => 1,
+        Some(batch)
+    }
+
+    /// The FIFO at `index`'s group, given the next progress value and the uploads of the commits
+    /// up to the highest number of its command buffers' ([`take_uploads`](Self::take_uploads)): the
+    /// submission it makes, with the progress value its uploads signal ahead of the group where
+    /// the host waits for a flush of them ([`Work::flush`]) and none exceeds the group's commit
+    /// bound. When an awaited flush holds uploads past the group's commit bound (or past another
+    /// open group's lower bound), all open groups below the flush bound are drained in ascending
+    /// `(through, first_committed, index)` order with capped uploads interleaved and trailing
+    /// flushed uploads in `tail`, sharing one progress value so nothing leapfrogs an earlier
+    /// command buffer and `flush_awaited()` never completes early.
+    fn close(&mut self, index: usize, core: &Core, released: &AtomicU64) -> Option<Closed> {
+        let (index_through, max_flushed, min_other, has_lower_group) = {
+            let group = self.fifos.get(index)?.group.as_ref()?;
+            let index_through = if group.has_wait {
+                group.through().max(self.raised)
+            } else {
+                group.through()
+            };
+            let max_flushed = self
+                .sealed
+                .iter()
+                .take(self.flush)
+                .map(|upload| upload.number)
+                .max()
+                .unwrap_or(0);
+            let min_other = self.min_other_bound(index);
+            let has_lower_group = min_other.is_some_and(|bound| {
+                bound < index_through
+                    && self
+                        .sealed
+                        .iter()
+                        .take(self.flush)
+                        .any(|upload| upload.number > bound && upload.number <= index_through)
+            });
+            (index_through, max_flushed, min_other, has_lower_group)
         };
-        let alone = self.awaited;
-        self.progress += parts + u64::from(alone);
-        let value = self.progress;
-        let first = value + 1 - parts;
-        let uploaded = match alone {
-            true => first - 1,
-            false => value,
-        };
-        fifo.in_flight.push_back((value, batch.run));
-        // The events it signals are at their values once it completes (`crate::event`).
-        for (event, _) in batch.segments.iter().flat_map(|staged| &staged.counted) {
-            event.submitted_at(value);
+        let deferred =
+            self.awaited && self.flush > 0 && (max_flushed > index_through || has_lower_group);
+        if !deferred {
+            let mut batch = self.prepare_group(index, core)?;
+            // Only a batch containing a waiter lets `host_raises` pull past `batch.through()`.
+            let through = if batch.has_wait {
+                batch.through().max(self.raised)
+            } else {
+                batch.through()
+            };
+            let flush_cap = min_other.map_or(through, |bound| through.min(bound));
+            // One progress value, or, where it goes member by member, one for each part, the last
+            // part's the highest (`submit`): each command buffer retires at its own part's, so one
+            // ahead of a long one is seen complete at its own end. The queue counts it one
+            // submission in flight, at its last value. Where the host waits for a flush of the
+            // uploads not yet submitted and all lie at or before `through`, they take the value
+            // below the group's first, which the flush gave: they signal it at their own end, in a
+            // batch ahead of the group's in the same `vkQueueSubmit2` (`submit`), so that wait
+            // waits for none of the group's command buffers.
+            let parts = match batch.apart {
+                true => batch.starts.len() as u64 + 1,
+                false => 1,
+            };
+            let alone = self.awaited;
+            self.progress += parts + u64::from(alone);
+            let value = self.progress;
+            let first = value + 1 - parts;
+            let uploaded = match alone {
+                true => first - 1,
+                false => value,
+            };
+            stamp_batch(&mut self.fifos[index], &mut batch, first, value);
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            (self.assigned)
+                .extend((batch.finished.iter()).map(|(_, pending)| (pending.seq, pending.value)));
+            let uses = BatchUses::from_batch(&batch, self.fifos[index].begun());
+            let uploads = self.take_uploads(
+                core,
+                released,
+                uploaded,
+                through,
+                Some(&uses),
+                &mut batch.skipped_zeros,
+                Some(flush_cap),
+            );
+            return Some((value, alone.then_some(uploaded), uploads, batch, Vec::new()));
         }
-        let head = (fifo.entries.front_mut()).and_then(|head| head.committed.as_mut());
-        if let Some((_, pending)) = head.filter(|(_, pending)| pending.next > 0) {
-            pending.value = value;
-            pending.gpu.fences.submitted(value);
+        let entries = self.fifos.iter().enumerate().filter_map(|(idx, fifo)| {
+            let group = fifo.group.as_ref()?;
+            (!group.leads.is_empty()).then_some((idx, group.through(), fifo.first_committed()))
+        });
+        let bound = max_flushed.max(if has_lower_group {
+            index_through.saturating_add(1)
+        } else {
+            0
+        });
+        let mut order = plan_deferred_order(entries, bound);
+        if !order.contains(&index) {
+            order.push(index);
         }
-        for ((_, pending), &part) in (batch.finished.iter_mut()).zip(&batch.parts_of) {
-            pending.value = (first + part as u64).min(value);
-            if pending.ran() {
-                pending.gpu.fences.submitted(pending.value);
+        let mut order_iter = order.into_iter();
+        let mut primary = None;
+        for idx in &mut order_iter {
+            if let Some(prepared) = self.prepare_group(idx, core) {
+                primary = Some((idx, prepared));
+                break;
             }
         }
+        let (primary_idx, mut batch) = primary?;
+        batch.apart = false;
+        self.progress += 1;
+        let value = self.progress;
+        let primary_through = batch.through();
+        stamp_batch(&mut self.fifos[primary_idx], &mut batch, value, value);
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         (self.assigned)
             .extend((batch.finished.iter()).map(|(_, pending)| (pending.seq, pending.value)));
-        let uses = BatchUses::from_batch(&batch, fifo.begun());
-        let through = through.max(self.raised);
+        let uses = BatchUses::from_batch(&batch, self.fifos[primary_idx].begun());
         let uploads = self.take_uploads(
             core,
             released,
-            uploaded,
-            through,
+            value,
+            primary_through,
             Some(&uses),
             &mut batch.skipped_zeros,
+            Some(primary_through),
         );
-        Some((value, alone.then_some(uploaded), uploads, batch))
+        let mut tail = Vec::new();
+        for other in order_iter {
+            let Some(mut other_batch) = self.prepare_group(other, core) else {
+                continue;
+            };
+            other_batch.apart = false;
+            let other_through = other_batch.through();
+            let other_uses = BatchUses::from_batch(&other_batch, self.fifos[other].begun());
+            let mid = self.take_uploads(
+                core,
+                released,
+                value,
+                other_through,
+                Some(&other_uses),
+                &mut other_batch.skipped_zeros,
+                Some(other_through),
+            );
+            if !mid.is_empty() {
+                tail.push(Tail::Uploads(mid));
+            }
+            stamp_batch(&mut self.fifos[other], &mut other_batch, value, value);
+            #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+            (self.assigned).extend(
+                (other_batch.finished.iter()).map(|(_, pending)| (pending.seq, pending.value)),
+            );
+            tail.push(Tail::Group(Box::new(other_batch)));
+        }
+        if self.flush > 0 {
+            let mut skipped = Vec::new();
+            let after = self.take_uploads(core, released, value, 0, None, &mut skipped, None);
+            if !after.is_empty() {
+                tail.push(Tail::Uploads(after));
+            }
+        }
+        Some((value, None, uploads, batch, tail))
     }
 
     /// After a submission that withdrew `withdrawn` ([`withdraw`]): a queue's head among them,
@@ -4207,13 +4436,20 @@ impl WorkState {
     /// that copy back settled it ([`PrivateOvers::wrote`]), and one withdrawn never ran. One that
     /// did run left the block's bytes the image's, so a copy in is one too many there and changes
     /// nothing.
-    fn withdrawn(&mut self, core: &Core, withdrawn: &[Withdrawn], leans: &Leans) {
+    fn withdrawn<'a>(
+        &mut self,
+        core: &Core,
+        withdrawn: &[Withdrawn],
+        leans: impl IntoIterator<Item = &'a Leans>,
+    ) {
         if withdrawn.is_empty() {
             return;
         }
         self.agreed.forget();
-        for span in leans.backs() {
-            (self.private_overs).owe(span.block, (span.start, span.end), 0);
+        for lean in leans {
+            for span in lean.backs() {
+                (self.private_overs).owe(span.block, (span.start, span.end), 0);
+            }
         }
         for fifo in &mut self.fifos {
             let Some(entry) = fifo.entries.front_mut() else {
@@ -4870,7 +5106,6 @@ fn pass<'a>(
     state.settle(core.done.completed());
     let mut joined: Vec<Told> = Vec::new();
     let mut ended: Vec<Ended> = Vec::new();
-    let mut sent = false;
     // The group that goes once the groups committed before it that go now have gone
     // (`WorkState::goes_before`), before anything more is staged: nothing staged after it
     // passes it, so no waiter goes ahead of a signal it staged.
@@ -4917,7 +5152,8 @@ fn pass<'a>(
         };
         let earlier = state.progress;
         let spent = state.fifos[index].spent.with(&state.spent);
-        let Some((value, alone, uploads, mut batch)) = state.close(index, core, &work.released)
+        let Some((value, alone, uploads, mut batch, tail)) =
+            state.close(index, core, &work.released)
         else {
             continue;
         };
@@ -4929,22 +5165,32 @@ fn pass<'a>(
         core.done.end_all(core, std::mem::take(&mut ended));
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         (core.pool).meet(|at| matches!(at, crate::memory::GateAt::Submitting));
-        let gone = submit(core, (earlier, value), alone, uploads, batch);
-        sent = true;
+        let gone = submit(core, (earlier, value), alone, uploads, batch, tail);
         state = work.lock();
         state.busy = Some((now, By::Submission));
         state.busy_until(gone.called);
         state.busy = Some((gone.called, gone.met));
-        state.withdrawn(core, &gone.withdrawn, &gone.leans);
+        state.withdrawn(
+            core,
+            &gone.withdrawn,
+            std::iter::once(&gone.leans).chain(&gone.extra_leans),
+        );
     };
-    if state.flush > 0 && !sent && !state.lost() {
+    if state.flush > 0 && !state.lost() && !state.has_group_below_flush() {
         let (earlier, value) = (state.progress, state.progress + 1);
         let mut skipped = Vec::new();
-        let uploads = state.take_uploads(core, &work.released, value, 0, None, &mut skipped);
+        let uploads = state.take_uploads(core, &work.released, value, 0, None, &mut skipped, None);
         if !uploads.is_empty() {
             state.progress = value;
             drop(state);
-            let gone = submit(core, (earlier, value), None, uploads, Batch::default());
+            let gone = submit(
+                core,
+                (earlier, value),
+                None,
+                uploads,
+                Batch::default(),
+                Vec::new(),
+            );
             state = work.lock();
             state.busy = Some((last, gone.met));
         }
@@ -5194,6 +5440,7 @@ fn submit(
     alone: Option<u64>,
     mut uploads: Vec<Upload>,
     batch: Batch,
+    mut tail: Vec<Tail>,
 ) -> Gone {
     let Batch {
         leans,
@@ -5201,31 +5448,41 @@ fn submit(
         began,
         segments,
         mut finished,
-        watch,
+        mut watch,
         overs,
         backs,
         released: owed,
-        written,
-        wrote,
-        current,
-        backed,
+        mut written,
+        mut wrote,
+        mut current,
+        mut backed,
         starts,
         apart,
         held,
-        copy_ins,
+        mut copy_ins,
         mut handed,
-        skipped_zeros,
-        flushes,
+        mut skipped_zeros,
+        mut flushes,
         lost,
         ..
     } = batch;
     let device = &core.device;
     // What the uploads owe their makings to that still lives (`Work::create`), whatever else they
     // record.
-    let making: Vec<Handed> = (uploads.iter_mut())
+    let mut making: Vec<Handed> = (uploads.iter_mut())
         .flat_map(|upload| upload.created.drain(..))
         .filter_map(|owed| owed.upgrade())
         .collect();
+    for item in &mut tail {
+        if let Tail::Uploads(extra) = item {
+            making.extend(
+                extra
+                    .iter_mut()
+                    .flat_map(|upload| upload.created.drain(..))
+                    .filter_map(|owed| owed.upgrade()),
+            );
+        }
+    }
     // An upload begun for textures gone before their move records nothing; one is kept, or begun,
     // for the copies into textures over a buffer in an image of their own.
     let sides = !overs.is_empty() || !backs.is_empty();
@@ -5462,6 +5719,83 @@ fn submit(
                 item.keep(&mut first.releases);
             }
         }
+    }
+    let mut extra_leans = Vec::new();
+    if !tail.is_empty() {
+        let mut tail_kept = Vec::new();
+        // Append after the batch's last part (never `parts[0]`) so `tail` cannot land between
+        // internal splits of `batch`, and shares the single progress signal at the end of `part`.
+        if let Some(part) = parts.last_mut() {
+            for item in tail {
+                match item {
+                    Tail::Uploads(mut extra) => {
+                        let mut empty_backs = Vec::new();
+                        finalize_tail_uploads(
+                            core,
+                            &mut extra,
+                            &[],
+                            &mut empty_backs,
+                            &[],
+                            &mut ok,
+                        );
+                        keep_upload_used(&extra, &mut part.acquires);
+                        keep_upload_used(&extra, &mut part.releases);
+                        part.segments
+                            .extend(extra.iter().map(|upload| Staged::of(upload.command)));
+                        tail_kept.extend(extra);
+                    }
+                    Tail::Group(group) => {
+                        let mut group = *group;
+                        if let Some(loss) = group.lost {
+                            ok = ok.and(Err(loss));
+                        }
+                        if !group.overs.is_empty() || !group.backs.is_empty() {
+                            let mut group_uploads = Vec::new();
+                            finalize_tail_uploads(
+                                core,
+                                &mut group_uploads,
+                                &group.overs,
+                                &mut group.backs,
+                                &group.released,
+                                &mut ok,
+                            );
+                            keep_upload_used(&group_uploads, &mut part.acquires);
+                            keep_upload_used(&group_uploads, &mut part.releases);
+                            part.segments.extend(
+                                group_uploads
+                                    .iter()
+                                    .map(|upload| Staged::of(upload.command)),
+                            );
+                            tail_kept.extend(group_uploads);
+                        }
+                        for handed_item in group.handed.iter().flatten() {
+                            handed_item.keep(&mut part.acquires);
+                            handed_item.keep(&mut part.releases);
+                        }
+                        part.segments.extend(group.segments);
+                        extra_leans.push(group.leans);
+                        finished.extend(group.finished);
+                        watch.extend(group.watch);
+                        written.extend(group.written);
+                        wrote.extend(group.wrote);
+                        current.extend(group.current);
+                        backed.extend(group.backed);
+                        copy_ins.extend(group.copy_ins);
+                        skipped_zeros.extend(group.skipped_zeros);
+                        if let Some(extra_flushes) = group.flushes {
+                            let target = flushes.get_or_insert_with(Box::default);
+                            for reach in extra_flushes.reached {
+                                if !target.reached.iter().any(|held| Arc::ptr_eq(held, &reach)) {
+                                    target.reached.push(reach);
+                                }
+                            }
+                            target.copied.extend(extra_flushes.copied);
+                        }
+                    }
+                }
+            }
+        }
+        uploads.extend(tail_kept);
     }
     let mut hands = Vec::new();
     // The acquires of a Direct3D 11 plane, counted for each call they go in.
@@ -5781,6 +6115,7 @@ fn submit(
     Gone {
         withdrawn,
         leans,
+        extra_leans,
         called,
         met,
     }
@@ -5816,9 +6151,293 @@ struct Gone {
     withdrawn: Vec<Withdrawn>,
     /// What its group wrote.
     leans: Leans,
+    /// What any deferred groups carried in `tail` wrote.
+    extra_leans: Vec<Leans>,
     /// The host time just before its calls, and what the thread was busy with from there.
     called: u64,
     met: By,
+}
+
+/// Submission returned by [`WorkState::close`].
+type Closed = (u64, Option<u64>, Vec<Upload>, Batch, Vec<Tail>);
+
+/// Items placed after the primary group in the same submission when an awaited flush includes
+/// uploads past the primary group's commit bound.
+enum Tail {
+    Uploads(Vec<Upload>),
+    Group(Box<Batch>),
+}
+
+/// Whether any unsent upload with effects beyond brand-new texture `homes` lies in
+/// `(after, through]`.
+fn has_mutating_upload_in(
+    sealed: &VecDeque<Upload>,
+    current: Option<&Upload>,
+    after: u64,
+    through: u64,
+) -> bool {
+    sealed.iter().chain(current).any(|upload| {
+        upload.number > after
+            && upload.number <= through
+            && (upload.entries > 0
+                || !upload.rehomes.is_empty()
+                || !upload.restores.is_empty()
+                || !upload.created.is_empty())
+    })
+}
+
+/// Fast-path decision for whether `upload` conflicts with a command buffer without probing
+/// individual resources: `Some(true)` for unconditional barriers (`created`, `restores`, or an
+/// `unbound` command buffer with a mutating/rehoming upload), `Some(false)` when `upload` only
+/// carries brand-new `homes` (or a test-only `ready_point()` observer with empty `created`), and
+/// `None` when resource overlap must be checked.
+fn upload_header_conflict(upload: &Upload, unbound: bool) -> Option<bool> {
+    if !upload.created.is_empty() || !upload.restores.is_empty() {
+        return Some(true);
+    }
+    if upload.held.is_empty() && upload.rehomes.is_empty() {
+        return Some(false);
+    }
+    unbound.then_some(true)
+}
+
+/// Whether `upload` holds a re-home of the `Image` at `ptr`.
+fn upload_rehomes_ptr(upload: &Upload, ptr: usize) -> bool {
+    upload.rehomes.iter().any(|weak| {
+        weak.upgrade()
+            .is_some_and(|image| Arc::as_ptr(&image) as usize == ptr)
+    })
+}
+
+/// Whether `upload` mutates `buffer`'s backing block or its Managed device copy.
+fn buffer_hits_upload(upload: &Upload, buffer: &BufferInner) -> bool {
+    let block = buffer.block_address();
+    upload.held.contains_key(Held::KIND_BLOCK, block)
+        || upload.held.contains_copy_block(block)
+        || buffer.device_copy().is_some_and(|copy| {
+            let copy_ptr = Arc::as_ptr(copy) as usize;
+            upload.held.contains_key(Held::KIND_COPY, copy_ptr)
+        })
+}
+
+/// Whether `upload` touches any resource used by `pending` (or forces a conservative split).
+fn upload_conflicts_pending(upload: &Upload, pending: &Pending) -> bool {
+    let gpu = &pending.gpu;
+    let unbound = gpu.unbound || gpu.reads_unbound || gpu.writes_unbound;
+    if let Some(decided) = upload_header_conflict(upload, unbound) {
+        return decided;
+    }
+    let hits_texture = |image: &Arc<Image>| {
+        let ptr = Arc::as_ptr(image) as usize;
+        upload.held.contains_key(Held::KIND_TEXTURE, ptr) || upload_rehomes_ptr(upload, ptr)
+    };
+    if gpu.kept.textures.iter().any(|texture| {
+        texture
+            .image_of()
+            .is_some_and(|image| hits_texture(image) || image.plane().is_some_and(hits_texture))
+            || texture
+                .managed_over()
+                .is_some_and(|buf| buffer_hits_upload(upload, buf))
+    }) {
+        return true;
+    }
+    if gpu.images.iter().any(hits_texture) {
+        return true;
+    }
+    let hits_block = |block: &Arc<Block>| {
+        upload
+            .held
+            .contains_key(Held::KIND_BLOCK, Arc::as_ptr(block) as usize)
+    };
+    if (gpu.kept.blocks.iter())
+        .chain(gpu.kept.read_blocks.iter())
+        .any(hits_block)
+    {
+        return true;
+    }
+    gpu.kept
+        .buffers
+        .iter()
+        .any(|buffer| buffer_hits_upload(upload, buffer))
+}
+
+/// Whether `upload` touches any resource used by `group` (including its partially staged `begun`).
+fn upload_conflicts_group(group: &Batch, begun: Option<&Pending>, upload: &Upload) -> bool {
+    if let Some(decided) = upload_header_conflict(upload, false) {
+        return decided;
+    }
+    group
+        .finished
+        .iter()
+        .filter(|(_, pending)| pending.ran())
+        .map(|(_, pending)| pending)
+        .chain(begun)
+        .any(|pending| upload_conflicts_pending(upload, pending))
+}
+
+/// Whether a command buffer committed at `seq` (with `waiter` when it carries an event wait) must
+/// close the open `group` (and optional `begun`) ending at `after` first so neither a conflicting
+/// upload nor a mutating upload behind `host_raises` leapfrogs the group.
+fn should_split_for_upload(
+    (sealed, current): (&VecDeque<Upload>, Option<&Upload>),
+    (group, begun): (&Batch, Option<&Pending>),
+    raised: u64,
+    after: u64,
+    seq: u64,
+    waiter: bool,
+) -> bool {
+    let overlapping = sealed.iter().chain(current).any(|upload| {
+        upload.number > after
+            && upload.number <= seq
+            && upload_conflicts_group(group, begun, upload)
+    });
+    overlapping
+        || (waiter && after < raised && has_mutating_upload_in(sealed, current, after, raised))
+}
+
+/// Orders open groups strictly before `bound` by `(through, first_committed, index)` so an
+/// awaited deferred flush interleaves uploads without leapfrogging any lower-bound open group.
+fn plan_deferred_order(entries: impl Iterator<Item = (usize, u64, u64)>, bound: u64) -> Vec<usize> {
+    let mut ordered: Vec<(u64, u64, usize)> = entries
+        .filter(|&(_, through, _)| through < bound)
+        .map(|(index, through, first_committed)| (through, first_committed, index))
+        .collect();
+    ordered.sort_unstable();
+    ordered.into_iter().map(|(_, _, index)| index).collect()
+}
+
+/// Whether any open group has committed work before the highest flushed upload in `sealed`.
+fn open_group_below_flush<'a>(
+    mut groups: impl Iterator<Item = &'a Batch>,
+    sealed: &VecDeque<Upload>,
+    flush: usize,
+) -> bool {
+    let Some(max_flushed) = sealed.iter().take(flush).map(|u| u.number).max() else {
+        return false;
+    };
+    groups.any(|group| !group.leads.is_empty() && group.through() < max_flushed)
+}
+
+/// Assigns progress value `value` (and per-part values starting at `first`) to `batch` on `fifo`.
+fn stamp_batch(fifo: &mut Fifo, batch: &mut Batch, first: u64, value: u64) {
+    fifo.in_flight.push_back((value, batch.run));
+    for (event, _) in batch.segments.iter().flat_map(|staged| &staged.counted) {
+        event.submitted_at(value);
+    }
+    let head = (fifo.entries.front_mut()).and_then(|head| head.committed.as_mut());
+    if let Some((_, pending)) = head.filter(|(_, pending)| pending.next > 0) {
+        pending.value = value;
+        pending.gpu.fences.submitted(value);
+    }
+    for ((_, pending), &part) in (batch.finished.iter_mut()).zip(&batch.parts_of) {
+        pending.value = (first + part as u64).min(value);
+        if pending.ran() {
+            pending.gpu.fences.submitted(pending.value);
+        }
+    }
+}
+
+/// Collects shared images and blocks held by `uploads` into `used`.
+fn keep_upload_used(uploads: &[Upload], used: &mut Vec<Handed>) {
+    for upload in uploads {
+        for held in upload.held.iter() {
+            let item = match held {
+                Held::Texture(image) if image.shared() => Handed::Image(Arc::clone(image)),
+                Held::Block(block) if block.memory.handed_family().is_some() => {
+                    Handed::Block(Arc::clone(block))
+                }
+                _ => continue,
+            };
+            item.keep(used);
+        }
+    }
+}
+
+/// Records pending replaces, unpacks, fills, homes, over-copies, and a trailing `Reach::Host`
+/// barrier for uploads placed in `tail`. These uploads are never emitted as an `alone` part ahead
+/// of a group, so `Upload::restores` stays unset (`Metrics::restoring_makes_shared` is unchanged).
+fn finalize_tail_uploads(
+    core: &Core,
+    uploads: &mut Vec<Upload>,
+    overs: &[OverCopy],
+    backs: &mut Vec<over::Back>,
+    owed: &[Arc<BufferInner>],
+    ok: &mut Result<(), DeviceLoss>,
+) {
+    let device = &core.device;
+    let sides = !overs.is_empty() || !backs.is_empty();
+    let mut empty = None;
+    let mut kept = Vec::with_capacity(uploads.len());
+    for upload in uploads.drain(..) {
+        match upload.entries {
+            0 => {
+                if let Some(earlier) = empty.replace(upload) {
+                    earlier.retire(core);
+                }
+            }
+            _ => kept.push(upload),
+        }
+    }
+    match (sides && kept.is_empty(), empty) {
+        (true, Some(upload)) => kept.push(upload),
+        (true, None) => match record::retried(core, || Upload::begin(core, 0)) {
+            Ok(upload) => kept.push(upload),
+            Err(loss) => {
+                if ok.is_ok() {
+                    *ok = Err(loss);
+                }
+            }
+        },
+        (false, Some(upload)) => upload.retire(core),
+        (false, None) => {}
+    }
+    *uploads = kept;
+    for upload in uploads.iter_mut() {
+        if !upload.replaces.is_empty() {
+            upload.command_with_host(core, false);
+            core.counters.count_by(Metric::SubmitBarriers, 2);
+        }
+    }
+    for upload in uploads
+        .iter_mut()
+        .filter(|upload| !upload.unpacks.is_empty())
+    {
+        let barriers = upload.unpack(core);
+        core.counters.count_by(Metric::SubmitBarriers, barriers);
+    }
+    order_fills(core, uploads);
+    if let Some((last, earlier)) = uploads.split_last_mut() {
+        let homes = std::mem::take(&mut last.homing);
+        let recorded = last.home(core, &homes);
+        core.counters.count_by(Metric::SubmitBarriers, recorded);
+        for upload in earlier {
+            let ended = upload.end(core);
+            if ok.is_ok() {
+                *ok = ended.map_err(DeviceLoss::of("vkEndCommandBuffer"));
+            }
+        }
+        // SAFETY: `last.command` is recording on this thread alone; the submission holds each
+        // texture and its buffer until retirement, and any move home ran above.
+        unsafe {
+            let copies: Vec<OverCopy> = backs.iter().map(|(_, copy, _)| *copy).collect();
+            let (cause, counters) = (Metric::UploadBarriers, &core.counters);
+            let side_barriers =
+                over::record_side(device, last.command, &copies, false, cause, counters)
+                    + over::record_side(device, last.command, overs, true, cause, counters);
+            counters.count_by(Metric::SubmitBarriers, side_barriers);
+        }
+        last.held
+            .extend(backs.drain(..).map(|(_, _, image)| Held::Texture(image)));
+        let copies = owed.iter().filter_map(|buffer| buffer.held().1.cloned());
+        last.held.extend(copies.map(Held::Copy));
+        record::barrier(device, last.command, Reach::Host);
+        core.counters.count(Metric::UploadBarriers);
+        core.counters.count(Metric::SubmitBarriers);
+        let ended = last.end(core);
+        if ok.is_ok() {
+            *ok = ended.map_err(DeviceLoss::of("vkEndCommandBuffer"));
+        }
+    }
 }
 
 /// The calls `submits` ([`in_calls`]) from the one at `from`, in order ([`call`]), until one fails:
@@ -6138,5 +6757,246 @@ mod pure_layout_home_gpu_tests {
                 "{name}: clear pixels"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod upload_order_tests {
+    use super::*;
+
+    fn upload(number: u64, entries: usize) -> Upload {
+        let mut u = Upload::recording(number, vk::CommandBuffer::null(), None);
+        u.entries = entries;
+        u
+    }
+
+    #[test]
+    fn upload_between_commits_splits_only_on_conflict_or_barrier() {
+        let sealed = VecDeque::new();
+        let empty_group = Batch::default();
+        let replace = upload(2, 1);
+        // Brand-new `homes` alone never split or count as mutating.
+        let mut homed = upload(2, 0);
+        homed.homes.push(Weak::new());
+        assert!(!has_mutating_upload_in(&sealed, Some(&homed), 1, 2));
+        assert!(!should_split_for_upload(
+            (&sealed, Some(&homed)),
+            (&empty_group, None),
+            0,
+            1,
+            2,
+            false
+        ));
+        // An upload with entries but no overlapping resources in `empty_group` does not split
+        // (covers `upload.rs:1179`: unrelated CB between two replaces).
+        assert!(has_mutating_upload_in(&sealed, Some(&replace), 1, 2));
+        assert!(!should_split_for_upload(
+            (&sealed, Some(&replace)),
+            (&empty_group, None),
+            0,
+            1,
+            2,
+            false
+        ));
+        // Once `S=1` flushed and `replace(2)` leads `S=2`, `S=3` may join `S=2`.
+        assert!(!has_mutating_upload_in(&sealed, Some(&replace), 2, 3));
+        // Sealed upload behaves the same for `has_mutating_upload_in`.
+        let sealed = VecDeque::from([upload(2, 1)]);
+        assert!(has_mutating_upload_in(&sealed, None, 1, 2));
+        assert!(has_mutating_upload_in(&sealed, None, 1, 3));
+        assert!(!has_mutating_upload_in(&sealed, None, 2, 3));
+    }
+
+    #[test]
+    fn upload_header_conflict_handles_homes_rehomes_held_unbound_restores_and_ready() {
+        let empty = upload(2, 0);
+        assert_eq!(upload_header_conflict(&empty, false), Some(false));
+        assert_eq!(upload_header_conflict(&empty, true), Some(false));
+
+        let mut homed = upload(2, 0);
+        homed.homes.push(Weak::new());
+        assert_eq!(upload_header_conflict(&homed, false), Some(false));
+        assert_eq!(upload_header_conflict(&homed, true), Some(false));
+
+        let mut rehomed = upload(2, 0);
+        rehomed.rehomes.push(Weak::new());
+        assert!(has_mutating_upload_in(
+            &VecDeque::new(),
+            Some(&rehomed),
+            1,
+            2
+        ));
+        assert_eq!(upload_header_conflict(&rehomed, false), None);
+        assert_eq!(upload_header_conflict(&rehomed, true), Some(true));
+
+        let mut held = upload(2, 1);
+        held.held.first.insert((Held::KIND_TEXTURE, 0x1000), 0);
+        held.held.first.insert((Held::KIND_BLOCK, 0x2000), 1);
+        held.held.first.insert((Held::KIND_COPY, 0x3000), 2);
+        held.held.copies.insert(0x4000, vec![2]);
+        assert!(held.held.contains_key(Held::KIND_TEXTURE, 0x1000));
+        assert!(!held.held.contains_key(Held::KIND_TEXTURE, 0x1001));
+        assert!(held.held.contains_key(Held::KIND_BLOCK, 0x2000));
+        assert!(held.held.contains_key(Held::KIND_COPY, 0x3000));
+        assert!(held.held.contains_copy_block(0x4000));
+        assert!(!held.held.contains_copy_block(0x4001));
+        // Empty `held.list` short-circuits unless `list` is non-empty, matching real `push()`.
+        held.held.first.clear();
+        held.held.copies.clear();
+        assert!(held.held.is_empty());
+
+        let mut restored = upload(2, 0);
+        restored.restores.push(Arc::new(AtomicBool::new(false)));
+        assert!(has_mutating_upload_in(
+            &VecDeque::new(),
+            Some(&restored),
+            1,
+            2
+        ));
+        assert_eq!(upload_header_conflict(&restored, false), Some(true));
+
+        // Test-only `ready_point()` observer leaves `created` empty and must not force a split.
+        let mut observed = upload(2, 0);
+        observed.ready = Some(Arc::new(AtomicU64::new(0)));
+        assert!(!has_mutating_upload_in(
+            &VecDeque::new(),
+            Some(&observed),
+            1,
+            2
+        ));
+        assert_eq!(upload_header_conflict(&observed, false), Some(false));
+
+        let mut created = upload(2, 0);
+        created.created.push(Owed::Image(Weak::new()));
+        assert!(has_mutating_upload_in(
+            &VecDeque::new(),
+            Some(&created),
+            1,
+            2
+        ));
+        assert_eq!(upload_header_conflict(&created, false), Some(true));
+    }
+
+    #[test]
+    fn raised_splits_only_waiters_and_never_leapfrogs_non_waiting_group() {
+        let sealed = VecDeque::from([upload(2, 1)]);
+        let empty_group = Batch::default();
+        let raised = 2;
+        // Non-waiting CB at seq 1 does not split or pull `raised`.
+        assert!(!should_split_for_upload(
+            (&sealed, None),
+            (&empty_group, None),
+            raised,
+            1,
+            1,
+            false
+        ));
+        // A waiter arriving after `host_raises` splits the non-waiting group ending at 1.
+        assert!(should_split_for_upload(
+            (&sealed, None),
+            (&empty_group, None),
+            raised,
+            1,
+            1,
+            true
+        ));
+        // A waiter with no mutating upload in `(1, raised]` does not split unnecessarily.
+        assert!(!should_split_for_upload(
+            (&VecDeque::new(), None),
+            (&empty_group, None),
+            raised,
+            1,
+            1,
+            true
+        ));
+        // Brand-new `homes` behind `host_raises` do not split a waiter either.
+        let mut homed = upload(2, 0);
+        homed.homes.push(Weak::new());
+        let homed_sealed = VecDeque::from([homed]);
+        assert!(!should_split_for_upload(
+            (&homed_sealed, None),
+            (&empty_group, None),
+            raised,
+            1,
+            1,
+            true
+        ));
+    }
+
+    #[test]
+    fn take_uploads_caps_flush_at_through_and_preserves_deferred_flush() {
+        let work = Work::new();
+        let mut state = lock(&work.state);
+        state.sealed = VecDeque::from([upload(1, 1), upload(2, 1), upload(4, 1)]);
+        state.flush = 2;
+        state.awaited = true;
+
+        let group_at_1 = Batch {
+            leads: vec![1],
+            ..Batch::default()
+        };
+        let group_at_2 = Batch {
+            leads: vec![2],
+            ..Batch::default()
+        };
+        assert!(open_group_below_flush(
+            std::iter::once(&group_at_1),
+            &state.sealed,
+            state.flush
+        ));
+        assert!(!open_group_below_flush(
+            std::iter::once(&group_at_2),
+            &state.sealed,
+            state.flush
+        ));
+
+        // Capped at `through = 1`: drains upload(1), keeps flush=1 & awaited=true for upload(2).
+        assert_eq!(state.take_upload_count(1, Some(1)), 1);
+        state.sealed.pop_front();
+        assert_eq!(state.flush, 1);
+        assert!(state.awaited);
+
+        // Second group at `through = 1`: drains nothing, keeps flush=1 & awaited=true.
+        assert_eq!(state.take_upload_count(1, Some(1)), 0);
+        assert_eq!(state.flush, 1);
+        assert!(state.awaited);
+
+        // Uncapped tail drain: drains upload(2), clears flush & awaited, leaves upload(4).
+        assert_eq!(state.take_upload_count(0, None), 1);
+        state.sealed.pop_front();
+        assert_eq!(state.flush, 0);
+        assert!(!state.awaited);
+        assert_eq!(state.sealed.len(), 1);
+        assert_eq!(state.sealed[0].number, 4);
+    }
+
+    #[test]
+    fn deferred_order_interleaves_groups_without_leapfrogging_lower_group() {
+        // `fifo[0]` has `through=5`, `fifo[1]` has `through=3`; flushed `[upload(4), upload(6)]`.
+        let work = Work::new();
+        let mut state = lock(&work.state);
+        state.sealed = VecDeque::from([upload(4, 1), upload(6, 1)]);
+        state.flush = 2;
+        state.awaited = true;
+        let max_flushed = 6;
+        let order = plan_deferred_order(
+            [(0usize, 5u64, 5u64), (1usize, 3u64, 3u64)].into_iter(),
+            max_flushed,
+        );
+        assert_eq!(order, vec![1, 0]);
+        // `group1(3)` drains nothing (`<= 3`), leaving `[upload(4), upload(6)]`.
+        assert_eq!(state.take_upload_count(3, Some(3)), 0);
+        assert_eq!(state.flush, 2);
+        // `group0(5)` drains only `upload(4)` (`<= 5`), leaving `[upload(6)]`.
+        assert_eq!(state.take_upload_count(5, Some(5)), 1);
+        state.sealed.pop_front();
+        assert_eq!(state.flush, 1);
+        assert!(state.awaited);
+        // Trailing uncapped drain emits `upload(6)` last.
+        assert_eq!(state.take_upload_count(0, None), 1);
+        state.sealed.pop_front();
+        assert_eq!(state.flush, 0);
+        assert!(!state.awaited);
+        assert!(state.sealed.is_empty());
     }
 }

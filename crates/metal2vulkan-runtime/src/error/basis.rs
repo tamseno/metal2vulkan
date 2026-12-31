@@ -30,6 +30,7 @@ impl Refusal {
             Refusal::Committed => RefusalBasis::MetalDocumented,
             Refusal::WaitOnOwnThread => RefusalBasis::Ours,
             Refusal::OtherDevice => RefusalBasis::Ours,
+            Refusal::OtherQueue => RefusalBasis::Ours,
             Refusal::ReplayIdentity { .. } => RefusalBasis::Ours,
             Refusal::ReplayRange { .. } => RefusalBasis::Ours,
             Refusal::ReplayKind { .. } => RefusalBasis::Ours,

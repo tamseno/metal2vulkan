@@ -222,6 +222,95 @@ impl CommandQueue {
         }
     }
 
+    /// No Metal counterpart: commits `cbs`, all belonging to this queue, in forward order under
+    /// a single acquisition of the device's work lock and with a single submit-thread wake.
+    ///
+    /// Each command buffer receives its own monotonically increasing commit sequence number,
+    /// Managed capture, timestamp pair, coherence record, and queue entry, preserving per-buffer
+    /// `gpu_start_ns`/`gpu_end_ns` and cross-queue scheduling semantics. An empty slice is a
+    /// no-op; a single-element slice delegates to [`CommandBuffer::commit`] after checking queue
+    /// ownership.
+    ///
+    /// Err: [`Refusal::OtherQueue`] if any command buffer belongs to another queue;
+    /// [`Refusal::Committed`], [`Refusal::EncoderOpen`], or [`Refusal::TiledTextureSource`] if
+    /// any command buffer cannot be committed or appears twice; [`Error::Quiesced`] if the device
+    /// is quiesced; [`Error::Vulkan`] or [`Error::StageUnfilled`] from finishing, deferred
+    /// recording, indirect upload, or Managed capture. If pre-lock validation fails before any
+    /// command buffer is prepared, none are modified; if a later preparation fails, earlier
+    /// prepared ones are sealed as [`CommandBuffer::commit`] leaves them. If Managed capture
+    /// fails partway through the locked loop, earlier entries remain committed (and the submit
+    /// thread is woken for them) while remaining entries are sealed.
+    pub fn commit_batch(&self, cbs: &[&CommandBuffer]) -> Result<(), Error> {
+        if cbs.is_empty() {
+            return Ok(());
+        }
+        for (index, cb) in cbs.iter().enumerate() {
+            if !cb.is_of(&self.inner) {
+                return Err(Error::Refused(Refusal::OtherQueue));
+            }
+            if cbs[..index].iter().any(|prev| prev.is_same(cb)) {
+                return Err(Error::Refused(Refusal::Committed));
+            }
+            cb.check_committable()?;
+        }
+        if let [only] = cbs {
+            return only.commit();
+        }
+        let mut prepared = Vec::with_capacity(cbs.len());
+        for &cb in cbs {
+            match cb.prepare_commit() {
+                Ok(item) => prepared.push((cb, item)),
+                Err(error) => {
+                    for (prev_cb, prev_item) in prepared {
+                        prev_cb.seal(prev_item.building);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let core = Arc::clone(&prepared[0].1.core);
+        let began = crate::host_time();
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        (core.work.counting).store(true, std::sync::atomic::Ordering::SeqCst);
+        let mut work = core.work.lock();
+        core.counters
+            .commit_lock_wait(crate::host_time().saturating_sub(began));
+        if work.closed() {
+            drop(work);
+            for (cb, item) in prepared {
+                cb.seal(item.building);
+            }
+            return Err(Error::Quiesced);
+        }
+        let mut lasts = Vec::with_capacity(prepared.len());
+        let mut committed = 0usize;
+        let mut iter = prepared.into_iter();
+        while let Some((cb, mut item)) = iter.next() {
+            work = match cb.capture_locked(&core, work, &mut item.building) {
+                Ok(work) => work,
+                Err(error) => {
+                    cb.seal(item.building);
+                    for (rest_cb, rest_item) in iter {
+                        rest_cb.seal(rest_item.building);
+                    }
+                    if committed > 0 {
+                        core.work.wake(core.work.lock());
+                    }
+                    drop(lasts);
+                    return Err(error);
+                }
+            };
+            lasts.push(cb.enqueue_locked(&core, &mut work, item.building));
+            committed += 1;
+        }
+        core.work.wake(work);
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        crate::encoded::at(&core.work.commit_let_go);
+        drop(core);
+        drop(lasts);
+        Ok(())
+    }
+
     /// For the device tests: its command buffers made and not yet retired, and the emptied records
     /// it keeps for its next ones.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]

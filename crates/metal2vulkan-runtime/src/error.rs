@@ -371,6 +371,12 @@ pub enum Refusal {
     /// Basis: ours (an event's signals, a buffer's block, a texture's image, a pipeline and a
     /// block belong to the `VkDevice` that made them).
     OtherDevice,
+    /// A command buffer of another queue given to
+    /// [`CommandQueue::commit_batch`](crate::CommandQueue::commit_batch).
+    ///
+    /// Basis: ours (a batch commit submits command buffers belonging to the queue it is called
+    /// on).
+    OtherQueue,
     /// A replay ([`Device::take_block_replayed`](crate::Device::take_block_replayed), and
     /// `Device::import_dma_bufs_replayed`, on Unix) of a capture
     /// whose identity ([`Device::replay_identity`](crate::Device::replay_identity)) is not this
@@ -4075,6 +4081,7 @@ impl fmt::Display for Refusal {
                 "this wait, in a handler, is for what comes only once that handler returned",
             ),
             Refusal::OtherDevice => f.write_str("the object is another device's"),
+            Refusal::OtherQueue => f.write_str("the command buffer is another queue's"),
             Refusal::ReplayIdentity { differs } => write!(
                 f,
                 "the block was captured {}",

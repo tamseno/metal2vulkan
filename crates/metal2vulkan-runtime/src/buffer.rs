@@ -282,6 +282,11 @@ impl BufferInner {
         self.copy.as_ref()
     }
 
+    /// The address of its backing block, which no other block shares while it lives.
+    pub(crate) fn block_address(&self) -> usize {
+        Arc::as_ptr(&self.block) as usize
+    }
+
     /// A capture's take of `ranges` of the buffer ([`crate::capture::Changes::take`]), holding its
     /// blocks from here: the whole buffer in their place where `whole`, which a call that named
     /// one of them answered, and the buffer still takes it ([`BufferInner::whole`]). None where it

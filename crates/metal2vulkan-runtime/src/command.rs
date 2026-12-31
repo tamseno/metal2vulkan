@@ -263,6 +263,11 @@ pub(crate) struct CbInner {
     refused_executions: OnceLock<Box<Mutex<Vec<RefusedExecution>>>>,
 }
 
+pub(crate) struct PreparedCommit {
+    pub(crate) building: Box<Building>,
+    pub(crate) core: Arc<Core>,
+}
+
 pub(crate) struct CbState {
     status: CommandBufferStatus,
     error: Option<CommandBufferError>,
@@ -1844,6 +1849,65 @@ impl CommandBuffer {
     /// was: it encodes on, and a commit after the naming goes; [`Error::Quiesced`];
     /// [`Error::Vulkan`] where ending the last segment's commands fails.
     pub fn commit(&self) -> Result<(), Error> {
+        let prepared = self.prepare_commit()?;
+        let core = prepared.core;
+        let mut building = prepared.building;
+        let began = crate::host_time();
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        (core.work.counting).store(true, std::sync::atomic::Ordering::SeqCst);
+        let work = core.work.lock();
+        core.counters
+            .commit_lock_wait(crate::host_time().saturating_sub(began));
+        if work.closed() {
+            drop(work);
+            self.seal(building);
+            return Err(Error::Quiesced);
+        }
+        // With commands or none, it captures the ranges named and not yet taken of the Managed
+        // buffers its encoders name, at its number in the commit order (`crate::capture`). A
+        // commit that fails after its capture leaves the copy-in at that number.
+        let mut work = match self.capture_locked(&core, work, &mut building) {
+            Ok(work) => work,
+            Err(error) => {
+                self.seal(building);
+                return Err(error);
+            }
+        };
+        let last = self.enqueue_locked(&core, &mut work, building);
+        core.work.wake(work);
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        crate::encoded::at(&core.work.commit_let_go);
+        drop(core);
+        drop(last);
+        Ok(())
+    }
+
+    /// Validates that this command buffer can be committed right now without mutating it.
+    pub(crate) fn check_committable(&self) -> Result<(), Error> {
+        let state = self.state();
+        if state.encoding {
+            return Err(Error::Refused(Refusal::EncoderOpen));
+        }
+        if (state.building.as_ref()).is_some_and(|building| building.unfed().next().is_some()) {
+            return Err(Error::Refused(Refusal::TiledTextureSource {
+                cause: TiledSourceCause::Never,
+            }));
+        }
+        if state.building.is_none() {
+            return Err(Error::Refused(Refusal::Committed));
+        }
+        Ok(())
+    }
+
+    /// Whether two handles name the same underlying command buffer.
+    pub(crate) fn is_same(&self, other: &CommandBuffer) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    /// Runs the pre-lock half of [`Self::commit`]: takes `building`, finishes commands off the
+    /// work lock, records deferred executions, lists handed resources, and uploads CPU-encoded
+    /// indirect commands.
+    pub(crate) fn prepare_commit(&self) -> Result<PreparedCommit, Error> {
         // Out of its state until it is committed or sealed: an encoder call or a second commit
         // meanwhile is refused as one after the commit is.
         let (mut building, sealed) = {
@@ -1900,41 +1964,40 @@ impl CommandBuffer {
                 }
             }
         }
-        let began = crate::host_time();
-        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        (core.work.counting).store(true, std::sync::atomic::Ordering::SeqCst);
-        let work = core.work.lock();
-        core.counters
-            .commit_lock_wait(crate::host_time().saturating_sub(began));
-        if work.closed() {
-            drop(work);
-            self.seal(building);
-            return Err(Error::Quiesced);
+        Ok(PreparedCommit { building, core })
+    }
+
+    /// Captures the Managed buffer ranges named by `building` under the held work lock.
+    pub(crate) fn capture_locked<'a>(
+        &self,
+        core: &'a Core,
+        work: MutexGuard<'a, crate::submit::WorkState>,
+        building: &mut Building,
+    ) -> Result<MutexGuard<'a, crate::submit::WorkState>, Error> {
+        if work.lost() {
+            return Ok(work);
         }
-        // With commands or none, it captures the ranges named and not yet taken of the Managed
-        // buffers its encoders name, at its number in the commit order (`crate::capture`). A
-        // commit that fails after its capture leaves the copy-in at that number.
-        let mut work = match work.lost() {
-            true => work,
-            false => {
-                building.wrote_named();
-                let names = capture::Names::of(&building.gpu.kept);
-                let by_address = match (building.gpu.writes_unbound, building.gpu.unbound) {
-                    (true, _) => ByAddress::Writes,
-                    (false, true) => ByAddress::Reads,
-                    (false, false) => ByAddress::Nothing,
-                };
-                match core.work.capture(&core, work, &names, by_address) {
-                    Ok(work) => work,
-                    Err(error) => {
-                        self.seal(building);
-                        return Err(error);
-                    }
-                }
-            }
+        building.wrote_named();
+        let names = capture::Names::of(&building.gpu.kept);
+        let by_address = match (building.gpu.writes_unbound, building.gpu.unbound) {
+            (true, _) => ByAddress::Writes,
+            (false, true) => ByAddress::Reads,
+            (false, false) => ByAddress::Nothing,
         };
+        core.work.capture(core, work, &names, by_address)
+    }
+
+    /// Transitions this command buffer to `Committed` and enqueues it on `work` while the caller
+    /// holds the work lock. Returns the device handle if releasing `building`'s handle dropped the
+    /// last reference, so the caller drops it outside all locks.
+    pub(crate) fn enqueue_locked(
+        &self,
+        core: &Core,
+        work: &mut crate::submit::WorkState,
+        mut building: Box<Building>,
+    ) -> Option<Device> {
         let mut state = self.state();
-        (building.device.core().counters).add(&mut building.tally);
+        core.counters.add(&mut building.tally);
         let Building {
             device,
             gpu,
@@ -1994,24 +2057,19 @@ impl CommandBuffer {
         // The textures' handles of the device go while the command buffer's own lives, so none of
         // them is the last; the command buffer keeps the textures without one.
         drop((presents, acquires));
-        // Where it is the last handle, the device ends below, once no lock is held.
+        // Where it is the last handle, the device ends once the caller holds no lock.
         let last = device.release();
         // One ended while enqueued retires behind its queue's work held or in flight. On a lost
         // device the submit thread ends it, as it ends everything it holds. It takes it under the
         // lock that found the device not closed, so ahead of any stop: a stopped submit thread
         // ends what it holds before it stops the completion thread, which retires it.
         work.commit(&self.inner, pending);
-        core.work.wake(work);
-        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        crate::encoded::at(&core.work.commit_let_go);
-        drop(core);
-        drop(last);
-        Ok(())
+        last
     }
 
     /// A commit that failed after its commands ended: `building` goes back to its state, sealed
     /// ([`CbState::sealed`]), for its drop to give back or a commit again to submit.
-    fn seal(&self, building: Box<Building>) {
+    pub(crate) fn seal(&self, building: Box<Building>) {
         let mut state = self.state();
         state.building = Some(building);
         state.sealed = true;

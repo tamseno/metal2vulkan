@@ -164,6 +164,13 @@ pub struct TextureDescriptor {
     pub storage_mode: StorageMode,
     /// `swizzle`: each channel's source as shaders read it.
     pub swizzle: TextureSwizzleChannels,
+    /// No Metal counterpart: when `true` on a plain color texture ([`Device::new_texture`] or
+    /// [`Device::new_texture_for_views`], excluding depth/stencil, transient `Memoryless`,
+    /// unpacked block, heap, and buffer-backed textures), skip the initial GPU zero-clear and emit
+    /// only the `UNDEFINED -> home` layout transition on its first upload. Defaults to `false` in
+    /// [`TextureDescriptor::new`]; callers setting `true` must overwrite every texel before any
+    /// read can observe the image.
+    pub skip_initial_clear: bool,
 }
 
 impl TextureDescriptor {
@@ -188,6 +195,7 @@ impl TextureDescriptor {
             usage: TextureUsage::SHADER_READ,
             storage_mode: StorageMode::Shared,
             swizzle: TextureSwizzleChannels::DEFAULT,
+            skip_initial_clear: false,
         }
     }
 }
@@ -2494,6 +2502,11 @@ impl Image {
         self.created_upload.load(Ordering::Relaxed)
     }
 
+    /// Its second plane image, where shaders read or a pass renders a two-plane format.
+    pub(crate) fn plane(&self) -> Option<&Arc<Image>> {
+        self.plane.as_ref()
+    }
+
     /// The image's move from the layout it is made in to its home layout, where no upload has
     /// recorded it yet: recorded once, by the upload that is to hold the image (a drawable's once
     /// for each acquire, [`Work::home`](crate::submit::Work::home)), with its zeroing between
@@ -4052,7 +4065,7 @@ impl Device {
                     }
                     _ => Bind::Pooled,
                 };
-                let zeroed = matches!(source, Source::Plain);
+                let zeroed = matches!(source, Source::Plain) && !d.skip_initial_clear;
                 Some(second_plane(core, &d, &shape, &second, bind, zeroed)?)
             }
             None => None,
@@ -4276,8 +4289,14 @@ impl Device {
         });
         core.counters.rise(Gauge::Textures);
         // A clear zeroes it in its move home; transient `Memoryless` attachments take no
-        // `TRANSFER_DST` usage and owe no home clear.
-        let zero = (placed && !is_transient).then(|| match &blocks {
+        // `TRANSFER_DST` usage and owe no home clear. Plain color textures whose descriptor
+        // explicitly sets `skip_initial_clear` emit only the `UNDEFINED -> home` transition.
+        let skip_initial_clear = d.skip_initial_clear
+            && blocks.is_none()
+            && !plan
+                .aspects
+                .intersects(vk::ImageAspectFlags::DEPTH | vk::ImageAspectFlags::STENCIL);
+        let zero = (placed && !is_transient && !skip_initial_clear).then(|| match &blocks {
             Some(blocks) => Zero::Blocks(blocks.unwritten()),
             None => Zero::of(&plan, d.mipmap_level_count, &shape),
         });
@@ -16559,5 +16578,121 @@ mod zero_skip_gpu_tests {
             device.release_block(src_block).expect("rel src");
             device.release_block(st_block).expect("rel st");
         });
+    }
+
+    /// Plain color textures with `skip_initial_clear = true` skip the initial GPU zero-clear and
+    /// still emit the `UNDEFINED -> home` transition, while default descriptors and depth/stencil
+    /// textures keep their initial zero-clear invariant.
+    #[test]
+    fn skip_initial_clear_skips_gpu_clear_and_keeps_transition() {
+        const SIDE: u32 = 64;
+        const ROW: u64 = SIDE as u64 * 4;
+        const BYTES: usize = (ROW * SIDE as u64) as usize;
+        let whole = Region {
+            origin: [0; 3],
+            size: [SIDE, SIDE, 1],
+        };
+        let half = Region {
+            origin: [0; 3],
+            size: [SIDE / 2, SIDE / 2, 1],
+        };
+        let half_row = (SIDE / 2) as u64 * 4;
+        let half_bytes = vec![0x3Cu8; (half_row * (SIDE / 2) as u64) as usize];
+        let full_bytes = vec![0x5Au8; BYTES];
+
+        each_device(|name, _, device| {
+            let counters = device.counters();
+            let mut d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, SIDE, SIDE);
+            assert!(!d.skip_initial_clear, "{name}: default is false");
+            d.usage = TextureUsage::RENDER_TARGET | TextureUsage::SHADER_READ;
+            d.storage_mode = StorageMode::Shared;
+
+            // Default descriptor keeps its initial GPU zero-clear.
+            let before = counters.metrics();
+            let cleared = device.new_texture_for_views(&d).expect("cleared");
+            assert!(cleared.inner.imaged().is_fresh_plain(), "{name}");
+            let mut got = vec![0xEEu8; BYTES];
+            cleared
+                .get_bytes(&mut got, ROW, BYTES as u64, whole, 0, 0)
+                .expect("cleared read");
+            let after = counters.metrics();
+            assert_eq!(after.texture_clears - before.texture_clears, 1, "{name}");
+            assert!(got.iter().all(|&b| b == 0), "{name}: default zeroed");
+            drop(cleared);
+
+            // Opt-in `skip_initial_clear` emits `UNDEFINED -> home` with zero clears even for a
+            // partial `replace_region` (which cannot rely on `single_subresource` overwrite skip).
+            d.skip_initial_clear = true;
+            let before = counters.metrics();
+            let skipped = device.new_texture_for_views(&d).expect("skipped");
+            assert!(skipped.descriptor().skip_initial_clear, "{name}");
+            assert!(!skipped.inner.imaged().is_fresh_plain(), "{name}");
+            skipped
+                .replace_region(
+                    half,
+                    0,
+                    0,
+                    HostBytes::from(&half_bytes[..]),
+                    half_row,
+                    half_bytes.len() as u64,
+                )
+                .expect("partial replace");
+            skipped
+                .get_bytes(&mut got, ROW, BYTES as u64, whole, 0, 0)
+                .expect("partial read");
+            let after = counters.metrics();
+            assert_eq!(after.texture_clears - before.texture_clears, 0, "{name}");
+            assert_eq!(
+                after.texture_clear_barriers - before.texture_clear_barriers,
+                0,
+                "{name}"
+            );
+            // `home_moves` excludes `old_layout == UNDEFINED`; `upload_barriers` counts the
+            // `UNDEFINED -> home` barrier recorded on the flushed upload.
+            assert!(
+                after.upload_barriers - before.upload_barriers >= 1,
+                "{name}: UNDEFINED -> home upload barrier emitted"
+            );
+            skipped
+                .replace_region(
+                    whole,
+                    0,
+                    0,
+                    HostBytes::from(&full_bytes[..]),
+                    ROW,
+                    BYTES as u64,
+                )
+                .expect("full replace");
+            skipped
+                .get_bytes(&mut got, ROW, BYTES as u64, whole, 0, 0)
+                .expect("skipped read");
+            assert_eq!(got, full_bytes, "{name}: written bytes read back");
+            drop(skipped);
+
+            // Depth/stencil textures ignore `skip_initial_clear` and keep their initial zero-clear.
+            let mut depth_d =
+                TextureDescriptor::new(TextureType::Type2D, PixelFormat::Depth32Float, SIDE, SIDE);
+            depth_d.usage = TextureUsage::RENDER_TARGET;
+            depth_d.storage_mode = StorageMode::Private;
+            depth_d.skip_initial_clear = true;
+            let depth = device.new_texture_for_views(&depth_d).expect("depth");
+            assert!(
+                depth.inner.imaged().is_fresh_plain(),
+                "{name}: depth texture keeps initial zero-clear"
+            );
+            drop(depth);
+        });
+    }
+}
+
+#[cfg(test)]
+mod skip_initial_clear_unit_tests {
+    use super::*;
+
+    #[test]
+    fn texture_descriptor_defaults_skip_initial_clear_to_false() {
+        let d = TextureDescriptor::new(TextureType::Type2D, PixelFormat::RGBA8Unorm, 16, 16);
+        assert!(!d.skip_initial_clear);
     }
 }

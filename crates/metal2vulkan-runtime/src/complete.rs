@@ -1743,6 +1743,12 @@ pub(crate) struct Rounds {
     /// is done with.
     recycles: Vec<Recycle>,
     gone: Vec<Arc<EventInner>>,
+    /// A retirement round finished in [`due`] and owes its wake to the pool's block-maker thread
+    /// once this round's handlers return.
+    pool_retired: bool,
+    /// A calibrated-timestamp refresh was due in [`due`] and deferred until this round's handlers
+    /// return.
+    calibration_due: bool,
     /// The pairing of the GPU's clock with the host's: on a device with clock calibration, read as
     /// the device starts and again at a completion once the period has passed since the last; on
     /// one without, taken at its first completion and again at a completion once the period has
@@ -1775,6 +1781,8 @@ impl Rounds {
             heard: 0,
             recycles: Vec::new(),
             gone: Vec::new(),
+            pool_retired: false,
+            calibration_due: false,
             calibration: None,
             last_end: None,
             gapped: 0,
@@ -2212,8 +2220,10 @@ fn round(core: &Arc<Core>, mut leads: bool, asks: Option<u64>) -> Turn<'_> {
         }
     }
     // Once nothing is due: the recorders go back with every handler and listener of the round
-    // returned but one that stays, so none of them waited for it: their command pools reset.
-    if rounds.done() {
+    // returned but one that stays, so none of them waited for it: their command pools reset. The
+    // pool wake and any due calibrated-timestamp refresh run here, off the completion-handler
+    // critical path, with `rounds` dropped.
+    let (pool_retired, calibration_due) = if rounds.done() {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         done.enter("dropping the events the round is done with".to_owned());
         drop(std::mem::take(&mut rounds.gone));
@@ -2223,8 +2233,48 @@ fn round(core: &Arc<Core>, mut leads: bool, asks: Option<u64>) -> Turn<'_> {
         for recycle in recycles {
             recycle.run(core);
         }
-    }
+        let pool_retired = std::mem::take(&mut rounds.pool_retired);
+        let calibration_due = std::mem::take(&mut rounds.calibration_due);
+        if calibration_due {
+            rounds.reading = true;
+        }
+        (pool_retired, calibration_due)
+    } else {
+        (false, false)
+    };
     drop(rounds);
+    if pool_retired {
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        done.enter("pool.retired".to_owned());
+        core.pool.retired();
+    }
+    if calibration_due {
+        if !leads && done.standing.load(Ordering::SeqCst) == 0 {
+            crate::device::stand_by(core);
+        }
+        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+        done.enter("reading the GPU clock's calibration".to_owned());
+        let taken = Calibration::read(core);
+        let mut rounds = lock(&done.rounds);
+        rounds.reading = false;
+        if taken.is_some() {
+            rounds.calibration = taken;
+        }
+        let passed = std::mem::take(&mut rounds.passed);
+        let mut state = done.lock();
+        if leads {
+            state.waiting = Waiting::Not;
+        } else if passed {
+            done.wake(&mut state, false);
+        }
+        if !leads && state.stop {
+            done.wake(&mut state, true);
+        }
+        return match (leads, led) {
+            (true, _) | (false, false) => Turn::Did,
+            (false, true) => Turn::Led,
+        };
+    }
     if leads {
         return Turn::Did;
     }
@@ -2423,15 +2473,12 @@ fn due<'a>(
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         done.enter("work.completed".to_owned());
         core.work.completed(done.completed());
-        #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
-        done.enter("pool.retired".to_owned());
-        // What was released while they were in flight may go (`crate::reaching`), before the
-        // pool's thread that frees it is woken.
+        // What was released while they were in flight may go (`crate::reaching`) before any
+        // handler runs; the pool's block-maker thread is woken after the round's handlers return.
         (core.pool.reaching).retired(retire.iter().filter_map(|retiree| match retiree.item {
             Item::Command { reaches, .. } => reaches,
             _ => None,
         }));
-        core.pool.retired();
         // Each completed command buffer's timestamps are placed on the host clock by the
         // last pairing, taken again first where the period has passed since it, moved
         // earlier where it would place an end after the host time the thread saw it complete,
@@ -2510,20 +2557,21 @@ fn due<'a>(
         }
         let stamped = times::host_time();
         let mut calibrated = stamped;
+        let mut calibration_due = false;
         if stamps.iter().any(Option::is_some) && last.is_none_or(|last| last.due(stamped)) {
-            taken = match core.calibrated {
+            match core.calibrated {
+                Some(_) if last.is_some() => calibration_due = true,
                 Some(_) => {
                     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                     done.enter("reading the GPU clock's calibration".to_owned());
-                    let read = Calibration::read(core);
+                    taken = Calibration::read(core);
                     calibrated = times::host_time();
-                    read
                 }
                 None => {
                     let ends = stamps.iter().flatten().map(|s| s.1);
-                    Calibration::seen(core, ends, seen, stamped)
+                    taken = Calibration::seen(core, ends, seen, stamped);
                 }
-            };
+            }
         }
         let mut rounds = match held {
             Some(rounds) => rounds,
@@ -2542,6 +2590,10 @@ fn due<'a>(
         };
         if taken.is_some() {
             rounds.calibration = taken;
+        }
+        rounds.pool_retired = true;
+        if calibration_due {
+            rounds.calibration_due = true;
         }
         // One command buffer alone is bounded as it is placed.
         if let (Some(calibration), true) = (rounds.calibration.as_mut(), stamps.len() > 1) {

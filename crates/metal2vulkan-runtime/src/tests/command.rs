@@ -7687,4 +7687,89 @@ pub(crate) mod on_device {
             drop((written, arena, device));
         });
     }
+
+    /// `CommandQueue::commit_batch` validates queue ownership, duplicates, and open encoders
+    /// before preparing any command buffer, handles empty and single-element slices, and commits
+    /// a multi-buffer batch in forward order with at most one submit-thread wake.
+    #[test]
+    fn every_device_commits_a_batch_under_one_work_lock_and_wake() {
+        each_device(|name, _, device| {
+            let mut arena = Arena::new(&device);
+            let written = arena.buffer();
+            let q = queue(&device);
+            let other = queue(&device);
+
+            assert!(q.commit_batch(&[]).is_ok(), "{name}: empty batch");
+
+            let a = q.command_buffer().expect("cb a");
+            let foreign = other.command_buffer().expect("foreign cb");
+            assert!(
+                matches!(
+                    q.commit_batch(&[&a, &foreign]),
+                    Err(Error::Refused(Refusal::OtherQueue))
+                ),
+                "{name}: foreign queue refused"
+            );
+            assert_eq!(a.status(), CommandBufferStatus::NotEnqueued, "{name}");
+            assert_eq!(foreign.status(), CommandBufferStatus::NotEnqueued, "{name}");
+            assert!(
+                matches!(
+                    q.commit_batch(&[&a, &a]),
+                    Err(Error::Refused(Refusal::Committed))
+                ),
+                "{name}: duplicate command buffer refused"
+            );
+            assert_eq!(a.status(), CommandBufferStatus::NotEnqueued, "{name}");
+
+            let b = q.command_buffer().expect("cb b");
+            let open = b.blit_command_encoder().expect("open encoder");
+            assert!(
+                matches!(
+                    q.commit_batch(&[&a, &b]),
+                    Err(Error::Refused(Refusal::EncoderOpen))
+                ),
+                "{name}: open encoder refused"
+            );
+            assert_eq!(a.status(), CommandBufferStatus::NotEnqueued, "{name}");
+            open.end_encoding();
+
+            fill(&a, &written, 9);
+            q.commit_batch(&[&a]).expect("single-element batch");
+            a.wait_until_completed().expect("single wait");
+            assert_eq!(word(&written), 9, "{name}: single-element batch ran");
+            assert!(
+                a.gpu_end_time() >= a.gpu_start_time(),
+                "{name}: single times"
+            );
+
+            let mut cbs = Vec::new();
+            for value in 1u32..=4 {
+                let cb = q.command_buffer().expect("batch cb");
+                fill(&cb, &written, value);
+                cbs.push(cb);
+            }
+            let refs: Vec<&CommandBuffer> = cbs.iter().collect();
+            let core = device.core();
+            within(name, || core.work.taken_in());
+            let wakes_before = core.work.wakes.load(Ordering::SeqCst);
+            q.commit_batch(&refs).expect("multi-element batch");
+            let wakes_after = core.work.wakes.load(Ordering::SeqCst);
+            assert!(
+                wakes_after.saturating_sub(wakes_before) <= 1,
+                "{name}: expected at most one submit-thread wake, got {wakes_before} -> \
+                 {wakes_after}"
+            );
+            for cb in &cbs {
+                cb.wait_until_completed().expect("batch wait");
+                assert_eq!(cb.status(), CommandBufferStatus::Completed, "{name}");
+                assert!(
+                    cb.gpu_end_time() >= cb.gpu_start_time(),
+                    "{name}: batch gpu times"
+                );
+            }
+            assert_eq!(word(&written), 4, "{name}: forward order preserved");
+            drop((foreign, a, b, cbs, q, other));
+            drop((written, arena, device));
+        });
+    }
 }
