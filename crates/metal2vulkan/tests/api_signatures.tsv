@@ -115,6 +115,7 @@ assoc-const	metal2vulkan::pipeline::AstcUnpackBlock::SRGB_AT	pub const SRGB_AT: 
 assoc-const	metal2vulkan::pipeline::AstcUnpackBlock::TEXELS_AT	pub const TEXELS_AT: u32
 assoc-const	metal2vulkan::pipeline::AstcUnpackBlock::TEXEL_ROW_AT	pub const TEXEL_ROW_AT: u32
 assoc-const	metal2vulkan::pipeline::AstcUnpackBlock::TEXEL_SLICE_AT	pub const TEXEL_SLICE_AT: u32
+assoc-const	metal2vulkan::pipeline::ClearPush::BYTES	pub const BYTES: u32
 assoc-const	metal2vulkan::pipeline::ExecutionCounts::CAPACITY_AT	pub const CAPACITY_AT: u32
 assoc-const	metal2vulkan::pipeline::ExecutionCounts::COUNTS_AT	pub const COUNTS_AT: u32
 assoc-const	metal2vulkan::pipeline::ExecutionCounts::FIRST_AT	pub const FIRST_AT: u32
@@ -302,6 +303,7 @@ assoc-const-value	metal2vulkan::pipeline::AstcUnpackBlock::SRGB_AT	56
 assoc-const-value	metal2vulkan::pipeline::AstcUnpackBlock::TEXELS_AT	16
 assoc-const-value	metal2vulkan::pipeline::AstcUnpackBlock::TEXEL_ROW_AT	24
 assoc-const-value	metal2vulkan::pipeline::AstcUnpackBlock::TEXEL_SLICE_AT	28
+assoc-const-value	metal2vulkan::pipeline::ClearPush::BYTES	16
 assoc-const-value	metal2vulkan::pipeline::ExecutionCounts::CAPACITY_AT	8
 assoc-const-value	metal2vulkan::pipeline::ExecutionCounts::COUNTS_AT	20
 assoc-const-value	metal2vulkan::pipeline::ExecutionCounts::FIRST_AT	16
@@ -1396,6 +1398,7 @@ field	metal2vulkan-runtime::BlockCaptureInfo.alloc_len	pub alloc_len: u64
 field	metal2vulkan-runtime::BlockCaptureInfo.buffers_only	pub buffers_only: bool
 field	metal2vulkan-runtime::BlockCaptureInfo.class	pub class: MemoryClass
 field	metal2vulkan-runtime::BlockCaptureInfo.gpu_address	pub gpu_address: u64
+field	metal2vulkan-runtime::BlockCaptureInfo.host_mapped	pub host_mapped: bool
 field	metal2vulkan-runtime::BlockCaptureInfo.imported	pub imported: bool
 field	metal2vulkan-runtime::BlockCaptureInfo.len	pub len: u64
 field	metal2vulkan-runtime::BlockCaptureInfo.offset	pub offset: u64
@@ -2284,6 +2287,7 @@ field	metal2vulkan::pipeline::BlendState.dst_color	pub dst_color: vk::BlendFacto
 field	metal2vulkan::pipeline::BlendState.src_alpha	pub src_alpha: vk::BlendFactor
 field	metal2vulkan::pipeline::BlendState.src_color	pub src_color: vk::BlendFactor
 field	metal2vulkan::pipeline::BufferSlot.access	pub access: AccessSet
+field	metal2vulkan::pipeline::BufferSlot.attributes_alone	pub attributes_alone: bool
 field	metal2vulkan::pipeline::BufferSlot.form	pub form: BufferForm
 field	metal2vulkan::pipeline::BufferSlot.kind	pub kind: BufferKind
 field	metal2vulkan::pipeline::BufferSlot.window	pub window: Window
@@ -2363,6 +2367,8 @@ field	metal2vulkan::pipeline::ExtendedUnormBlend.without_second_output	pub witho
 field	metal2vulkan::pipeline::ExtendedUnormColor.blend	pub blend: Option<ExtendedUnormBlend>
 field	metal2vulkan::pipeline::ExtendedUnormColor.pixel_format	pub pixel_format: metal::PixelFormat
 field	metal2vulkan::pipeline::ExtendedUnormColor.plane	pub plane: Option<u32>
+field	metal2vulkan::pipeline::FunctionBlend.equation	pub equation: ExtendedUnormBlend
+field	metal2vulkan::pipeline::FunctionBlend.normalized	pub normalized: bool
 field	metal2vulkan::pipeline::FunctionDescriptor.constants	pub constants: FunctionConstantValues
 field	metal2vulkan::pipeline::FunctionDescriptor.function	pub function: Function
 field	metal2vulkan::pipeline::FunctionDescriptor.libraries	pub libraries: DynamicLibraries
@@ -2394,6 +2400,7 @@ field	metal2vulkan::pipeline::GraphicsState.topology	pub topology: vk::Primitive
 field	metal2vulkan::pipeline::GraphicsState.vertex_writes_memory	pub vertex_writes_memory: bool
 field	metal2vulkan::pipeline::GraphicsState.writes_point_size	pub writes_point_size: bool
 field	metal2vulkan::pipeline::GraphicsState.writes_viewport_index	pub writes_viewport_index: bool
+field	metal2vulkan::pipeline::HeldColor.blend	pub blend: Option<FunctionBlend>
 field	metal2vulkan::pipeline::HeldColor.factors	pub factors: Option<[FactorLane; 4]>
 field	metal2vulkan::pipeline::HeldColor.form	pub form: ColorForm
 field	metal2vulkan::pipeline::HeldColor.rules	pub rules: [Option<ChannelWrite>; 4]
@@ -2737,6 +2744,7 @@ field	metal2vulkan::vk::SamplerDesc.mipmap_mode	pub mipmap_mode: SamplerMipmapMo
 field	metal2vulkan::vk::SpecializationMapEntry.constant_id	pub constant_id: u32
 field	metal2vulkan::vk::SpecializationMapEntry.offset	pub offset: u32
 field	metal2vulkan::vk::SpecializationMapEntry.size	pub size: u32
+fn	metal2vulkan-air::abi::by_value_arguments	pub fn by_value_arguments(module: &Module, func: FuncId, meter: &mut Meter) -> Result<Vec<u32>, Error>
 fn	metal2vulkan-air::abi::data_type_is	pub fn data_type_is(m: &Module, ty: DataType, ir: TypeId) -> bool
 fn	metal2vulkan-air::abi::decode	pub fn decode(module: &Module, pointees: &PointeeTable, meter: &mut Meter) -> Result<AirAbi, Error>
 fn	metal2vulkan-air::bitcode::decode_module	pub fn decode_module(stream: &[u8], opts: DecodeOptions, meter: &mut Meter) -> Result<ModuleTables, Error>
@@ -2842,6 +2850,7 @@ fn	metal2vulkan::pipeline::grid_tile	pub fn grid_tile(threads: [u32; 3]) -> [u32
 fn	metal2vulkan::pipeline::heap_unused_while_pending	pub fn heap_unused_while_pending(p: &DeviceProfile) -> bool
 fn	metal2vulkan::pipeline::in_place_word	pub const fn in_place_word(index: u32, color: u32) -> u32
 fn	metal2vulkan::pipeline::nonuniform_region_bytes	pub fn nonuniform_region_bytes(base: [u32; 3], threads: [u32; 3], l: [u32; 3]) -> Option<[u8; 32]>
+fn	metal2vulkan::pipeline::own_clear_draw	pub fn own_clear_draw(color: u32, profile: &DeviceProfile) -> Result<OwnDrawModules, Error>
 fn	metal2vulkan::pipeline::own_draw	pub fn own_draw(write: SampleWrite, profile: &DeviceProfile) -> Result<OwnDrawModules, Error>
 fn	metal2vulkan::pipeline::own_kernel	pub fn own_kernel(kernel: OwnKernel, profile: &DeviceProfile) -> Result<Vec<u32>, Error>
 fn	metal2vulkan::pipeline::own_level_draw	pub fn own_level_draw(source: LevelSource, texels: LevelTexels, profile: &DeviceProfile) -> Result<OwnDrawModules, Error>
@@ -3211,6 +3220,7 @@ macro-member	metal2vulkan-runtime::Gauges::private_take_sparse_allocations	priva
 macro-member	metal2vulkan-runtime::Gauges::private_take_sparse_bytes	private_take_sparse_bytes: u64 = PrivateTakeSparseBytes,
 macro-member	metal2vulkan-runtime::Gauges::private_unit_used_bytes	private_unit_used_bytes: u64 = PrivateUnitUsedBytes,
 macro-member	metal2vulkan-runtime::Gauges::private_units	private_units: u64 = PrivateUnits,
+macro-member	metal2vulkan-runtime::Gauges::read_ahead_bytes	read_ahead_bytes: u64 = ReadAheadBytes,
 macro-member	metal2vulkan-runtime::Gauges::recorder_command_buffers	recorder_command_buffers: u64 = RecorderCommandBuffers,
 macro-member	metal2vulkan-runtime::Gauges::releases_behind_unsubmitted	releases_behind_unsubmitted: u64 = ReleasesBehindUnsubmitted,
 macro-member	metal2vulkan-runtime::Gauges::releases_waiting	releases_waiting: u64 = ReleasesWaiting,
@@ -3301,6 +3311,7 @@ macro-member	metal2vulkan-runtime::Metrics::calibration_nanos	calibration_nanos:
 macro-member	metal2vulkan-runtime::Metrics::calibrations	calibrations: u64 = Calibrations,
 macro-member	metal2vulkan-runtime::Metrics::chroma_contents	chroma_contents: u64 = ChromaContents,
 macro-member	metal2vulkan-runtime::Metrics::chroma_launches	chroma_launches: u64 = ChromaLaunches,
+macro-member	metal2vulkan-runtime::Metrics::clears_drawn	clears_drawn: u64 = ClearsDrawn,
 macro-member	metal2vulkan-runtime::Metrics::colorless_attachment_reads	colorless_attachment_reads: u64 = ColorlessAttachmentReads,
 macro-member	metal2vulkan-runtime::Metrics::command_buffers_out_of_memory	command_buffers_out_of_memory: u64 = CommandBuffersOutOfMemory,
 macro-member	metal2vulkan-runtime::Metrics::commit_lock_wait_max_nanos	commit_lock_wait_max_nanos: u64 = CommitLockWaitMaxNanos,
@@ -6414,6 +6425,7 @@ method	metal2vulkan-runtime::CommandBuffer::encode_signal_event	pub fn encode_si
 method	metal2vulkan-runtime::CommandBuffer::encode_wait_for_event	pub fn encode_wait_for_event(&self, event: &Event, value: u64) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::enqueue	pub fn enqueue(&self) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::error	pub fn error(&self) -> Option<CommandBufferError>
+method	metal2vulkan-runtime::CommandBuffer::give_up	pub fn give_up(&self) -> Result<(), Error>
 method	metal2vulkan-runtime::CommandBuffer::gpu_end_time	pub fn gpu_end_time(&self) -> u64
 method	metal2vulkan-runtime::CommandBuffer::gpu_start_time	pub fn gpu_start_time(&self) -> u64
 method	metal2vulkan-runtime::CommandBuffer::kernel_end_time	pub fn kernel_end_time(&self) -> u64
@@ -7300,6 +7312,8 @@ method	metal2vulkan::reflection::BufferBinding::buffer_data_size	pub fn buffer_d
 method	metal2vulkan::reflection::BufferBinding::buffer_data_type	pub fn buffer_data_type(&self) -> DataType
 method	metal2vulkan::reflection::BufferBinding::buffer_pointer_type	pub fn buffer_pointer_type(&self) -> Option<PointerType<'_>>
 method	metal2vulkan::reflection::BufferBinding::buffer_struct_type	pub fn buffer_struct_type(&self) -> Option<StructType<'_>>
+method	metal2vulkan::reflection::BufferBinding::is_by_value	pub fn is_by_value(&self) -> bool
+method	metal2vulkan::reflection::BufferBinding::is_constant	pub fn is_constant(&self) -> bool
 method	metal2vulkan::reflection::ComputePipelineReflection::bindings	pub fn bindings(&self) -> &[Binding]
 method	metal2vulkan::reflection::FunctionConstant::data_type	pub fn data_type(&self) -> DataType
 method	metal2vulkan::reflection::FunctionConstant::index	pub fn index(&self) -> u32
@@ -7702,6 +7716,7 @@ struct	metal2vulkan::pipeline::AliasView	#[cfg_attr(feature = "serde", derive(se
 struct	metal2vulkan::pipeline::AstcUnpackBlock	#[derive(Clone, Copy, Debug)] pub struct AstcUnpackBlock
 struct	metal2vulkan::pipeline::BlendState	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct BlendState
 struct	metal2vulkan::pipeline::BufferSlot	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct BufferSlot
+struct	metal2vulkan::pipeline::ClearPush	#[derive(Clone, Copy, Debug)] pub struct ClearPush
 struct	metal2vulkan::pipeline::ColorAttachmentDescriptor	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct ColorAttachmentDescriptor
 struct	metal2vulkan::pipeline::ColorAttachmentState	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct ColorAttachmentState
 struct	metal2vulkan::pipeline::CombinedSampler	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub struct CombinedSampler
@@ -7720,6 +7735,7 @@ struct	metal2vulkan::pipeline::ExecutionCounts	#[derive(Clone, Copy, Debug)] pub
 struct	metal2vulkan::pipeline::ExtendedRangeColor	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub struct ExtendedRangeColor
 struct	metal2vulkan::pipeline::ExtendedUnormBlend	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub struct ExtendedUnormBlend
 struct	metal2vulkan::pipeline::ExtendedUnormColor	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub struct ExtendedUnormColor
+struct	metal2vulkan::pipeline::FunctionBlend	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] #[non_exhaustive] pub struct FunctionBlend
 struct	metal2vulkan::pipeline::FunctionDescriptor	#[derive(Clone, Debug, PartialEq, Eq)] #[non_exhaustive] pub struct FunctionDescriptor
 struct	metal2vulkan::pipeline::FunctionHandle	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)] pub struct FunctionHandle(u32)
 struct	metal2vulkan::pipeline::GraphicsState	#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))] #[derive(Clone, Debug, PartialEq, Eq, Hash)] #[non_exhaustive] pub struct GraphicsState
@@ -10576,7 +10592,6 @@ variant	metal2vulkan::error::FormatCause::ExtendedRangeTexture	ExtendedRangeText
 variant	metal2vulkan::error::FormatCause::FloatBlend	FloatBlend
 variant	metal2vulkan::error::FormatCause::RotatedBlend	RotatedBlend
 variant	metal2vulkan::error::FormatCause::RotatedCoverage	RotatedCoverage
-variant	metal2vulkan::error::FormatCause::RotatedRead	RotatedRead
 variant	metal2vulkan::error::FormatCause::TwoPlaneAlphaRead	TwoPlaneAlphaRead
 variant	metal2vulkan::error::FormatCause::TwoPlaneBlend	TwoPlaneBlend
 variant	metal2vulkan::error::FormatCause::TwoPlaneSamples	TwoPlaneSamples

@@ -60,6 +60,7 @@ use crate::command_functions::Stated;
 use crate::constants::Constants;
 use crate::counters::{Counters, FirstUse, Gauge, LibraryPart, Metric, Origin, TranslatorCall};
 use crate::device::{lock, Core};
+use crate::drawn_clears;
 use crate::each_pixel::each_pixel;
 use crate::encoder::{
     stepped_lengths, threadgroup_length, BUFFER_SLOTS, SAMPLER_SLOTS, TEXTURE_SLOTS,
@@ -94,8 +95,10 @@ use ash::vk::Handle as _;
 use metal2vulkan::cache::{Hash256, VariantKey};
 use metal2vulkan::device::EnabledCaps;
 use metal2vulkan::library::FunctionCompileKey;
+use metal2vulkan::metal::vertex::{vertex_alignment, vk_vertex_format};
 use metal2vulkan::metal::{
     BindingAccess, PrimitiveTopologyClass, TessellationControlPointIndexType, TextureUsage,
+    VertexStepFunction,
 };
 use metal2vulkan::pipeline::{
     specialize, Axis, BlendColorOrder, BufferKind, CombinedSampler, LinkedFunctions,
@@ -269,8 +272,15 @@ impl OffsetLayout {
     pub(crate) fn new(
         fields: &[(DrawPlace, usize, FieldValue)],
         bindings: &[DrawBinding],
+        pulled: &[PulledBuffer],
         buffers: &[(usize, u32, Access)],
     ) -> Self {
+        // An offset a draw rounds down is one the fast path leaves, as one it refuses.
+        let rounds = |table: usize, slot: u32| {
+            (pulled.iter())
+                .find(|pulled| table == VERTEX && pulled.index == slot)
+                .map_or(0, |pulled| pulled.mask)
+        };
         let mut uses: Vec<_> = fields
             .iter()
             .filter_map(|&(place, table, value)| {
@@ -282,7 +292,7 @@ impl OffsetLayout {
                         slot,
                         OffsetUse::Address {
                             at: at as usize,
-                            mask,
+                            mask: mask | rounds(table, slot),
                         },
                     ),
                     FieldValue::BufferBounds(slot) => (slot, OffsetUse::Bounds(at as usize)),
@@ -500,6 +510,23 @@ pub(crate) struct DrawBinding {
     pub(crate) per_vertex: bool,
 }
 
+/// A vertex buffer the vertex function of a content fetches attributes from itself, and reads for
+/// nothing else (`BufferSlot::attributes_alone`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PulledBuffer {
+    /// The vertex buffer index.
+    pub(crate) index: u32,
+    /// [`DrawBinding::mask`] of the attributes fetched there.
+    pub(crate) mask: u64,
+    /// Where they end in a vertex's record.
+    pub(crate) end: u32,
+    /// Their layout's stride, 0 for one whose record is every vertex's; `None` is the bind's
+    /// (`MTLBufferLayoutStrideDynamic`).
+    pub(crate) stride: Option<u32>,
+    /// They step once a vertex, or not at all, and not once an instance or a number of them.
+    pub(crate) per_vertex: bool,
+}
+
 /// Where a fixed-function vertex binding's stride comes from.
 #[derive(Clone, Copy)]
 pub(crate) enum BindingStride {
@@ -645,6 +672,12 @@ pub(crate) struct Draws {
     /// Each fixed-function vertex binding: its binding, the vertex buffer index it reads, and its
     /// stride.
     pub(crate) bindings: Vec<DrawBinding>,
+    /// The vertex buffers whose attributes the vertex function fetches itself
+    /// (`VertexInputState::pulled`) and which it reads for nothing else, in their order: a draw
+    /// gives it a bind's offset there rounded down, as vertex input fetches at one. None where the
+    /// function is post-tessellation, whose attributes no record on Metal reads at an offset off
+    /// their alignment.
+    pub(crate) pulled: Vec<PulledBuffer>,
     /// Whether a binding's stride is set per bind (`MTLBufferLayoutStrideDynamic`): the
     /// content's pipelines take every binding's stride as dynamic state
     /// (`VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE`), and each draw binds its vertex buffers
@@ -849,6 +882,7 @@ impl Draws {
             bicubic: _,
             levels: _,
             bindings: _,
+            pulled: _,
             strides: _,
             blend_color_order: _,
             pushes_blend_color: _,
@@ -945,10 +979,9 @@ pub(crate) struct RenderCompiled {
     /// draw of a pass of that form takes: of the content's own modules where its fragment function
     /// reads no input attachment, else of its second translation's, lowered without them
     /// (`VariantKey::input_attachments` false), which reads every attachment through the copy
-    /// form. Each `VkPipeline` is made in the same make as the own inputs form's of its class and
-    /// raster state ([`make_formed`](Self::make_formed)), so a draw of either form makes nothing a
-    /// draw of the other would not. Absent on a device with the loop, for a fragment function that
-    /// requires an ordered input attachment, and for one that needs a second plane's input
+    /// form. The first draw that takes one of its `VkPipeline`s makes it, but the main ones that
+    /// [`finish`](Self::finish) makes. Absent on a device with the loop, for a fragment function
+    /// that requires an ordered input attachment, and for one that needs a second plane's input
     /// attachment.
     bare: Option<FormSets>,
     /// The fixed-function state every `VkPipeline` of the content takes.
@@ -1040,8 +1073,12 @@ pub(crate) struct RenderCompiled {
     /// The content's number, which no other content of the process takes: the key of its
     /// executions' shapes (`crate::indirect`), which outlive no content they name.
     pub(crate) id: u64,
-    /// For the device tests: where held, the meeting of the two forms' makes of one make of both
-    /// ([`RenderCompiled::make_formed`]).
+    /// The descriptor's key digest, which names the content's file of a draw in the no inputs form
+    /// ([`finish`](Self::finish)) in the cache directory: of a state's own content that has two
+    /// forms and whose `finish` makes one ([`takes_either`](Self::takes_either)), else none.
+    form_key: Option<Hash256>,
+    /// For the device tests: where held, the meeting of the two forms' makes of one
+    /// [`finish`](RenderCompiled::finish).
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) meeting: Meeting,
     /// For the device tests: each `vkCreateGraphicsPipelines` call of the content, in the calls'
@@ -1937,8 +1974,8 @@ pub(crate) struct PipelineCall {
     pub(crate) writes_off: bool,
 }
 
-/// For the device tests: the meeting of the two forms' makes of one make of both
-/// ([`RenderCompiled::make_formed`]). Where [`hold`](Self::hold) held it, each form's make waits
+/// For the device tests: the meeting of the two forms' makes of one
+/// [`RenderCompiled::finish`]. Where [`hold`](Self::hold) held it, each form's make waits
 /// at its start, up to [`Meeting::PATIENCE`], until both forms' makes have been in flight at once,
 /// and counts a meeting where they have: two for a make whose forms ran at once, none for one
 /// whose forms ran one after the other, each giving up its wait.
@@ -2784,6 +2821,8 @@ fn render_pipeline_state(
                         host_time().saturating_sub(began),
                     );
                 }
+                let one = compiled.bare.is_some() && !compiled.takes_either();
+                compiled.form_key = (own && one).then_some(*content.0);
                 compiled.origin = Origin::render(descriptor, began);
                 let twins = [
                     (fold.depth(), Metric::DepthRangeTwins),
@@ -3220,6 +3259,7 @@ fn draws(
             }
         })
         .collect::<Vec<_>>();
+    let pulled = pulled(pipeline);
     let divided = (pipeline.vertex_input.bindings.iter()).any(|binding| binding.divisor != 1);
     // Only a fragment stage states them.
     let mut own_pixel: Vec<u32> = (pipeline.stages.iter())
@@ -3271,7 +3311,8 @@ fn draws(
             _ => true,
         });
     let pushed = blocks == [None; TABLES];
-    let offsets = pushed.then(|| Box::new(OffsetLayout::new(&fields, &bindings, &buffers)));
+    let offsets =
+        pushed.then(|| Box::new(OffsetLayout::new(&fields, &bindings, &pulled, &buffers)));
     let ids = pushed.then(|| Box::new(IdLayout::new(&fields, &usages, &in_place_textures)));
     let writes = pipeline.graphics.vertex_writes_memory || mesh && translated.writes_memory;
     let addresses_early =
@@ -3300,6 +3341,7 @@ fn draws(
         bicubic,
         levels,
         bindings,
+        pulled,
         strides: per_bind_strides(pipeline),
         reads_unbound: translated.reads_unbound_resources,
         blend_color_order: pipeline.graphics.blend_color_order,
@@ -3395,6 +3437,49 @@ fn attributes(pipeline: &RenderPipeline, binding: u32) -> (u32, u32) {
         end = end.max(attribute.offset.saturating_add(size));
     }
     (alignment, end)
+}
+
+/// [`Draws::pulled`] of `pipeline`.
+fn pulled(pipeline: &RenderPipeline) -> Vec<PulledBuffer> {
+    let alone = |index: u32| {
+        let slot = SlotRef {
+            stage: Stage::Vertex,
+            class: SlotClass::Buffer,
+            index,
+        };
+        matches!(
+            pipeline.interface.slots.get(&slot),
+            Some(SlotInterface::Buffer(buffer)) if buffer.attributes_alone
+        )
+    };
+    let mut pulled = BTreeMap::new();
+    for attribute in (pipeline.vertex_input.pulled.iter())
+        .filter(|a| pipeline.graphics.tessellation.is_none() && alone(a.buffer_index))
+    {
+        let index = attribute.buffer_index;
+        let constant = attribute.step_function == VertexStepFunction::Constant;
+        // One layout steps every attribute of a buffer.
+        let buffer = (pulled.entry(index)).or_insert(PulledBuffer {
+            index,
+            mask: 0,
+            end: 0,
+            stride: match attribute.stride {
+                _ if constant => Some(0),
+                VertexStride::Static(stride) => Some(stride),
+                VertexStride::PerBind => None,
+            },
+            per_vertex: constant || attribute.step_function == VertexStepFunction::PerVertex,
+        });
+        // Every format the shader fetches has a component or a packed word, and a size: link takes
+        // no other.
+        let alignment = vertex_alignment(attribute.format).unwrap_or(1);
+        let size = (vk_vertex_format(attribute.format).ok())
+            .and_then(|format| format.block())
+            .map_or(0, |block| block.size);
+        buffer.mask = buffer.mask.max(u64::from(alignment) - 1);
+        buffer.end = buffer.end.max(attribute.offset.saturating_add(size));
+    }
+    pulled.into_values().collect()
 }
 
 /// The table of `stage`'s slots in a state's draws, `None` for a stage no render state has.
@@ -4361,6 +4446,7 @@ impl RenderCompiled {
             object_memory: None,
             id: crate::pipeline::CONTENTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             content: content.made_for,
+            form_key: None,
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             meeting: Meeting::default(),
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
@@ -4370,36 +4456,58 @@ impl RenderCompiled {
         })
     }
 
-    /// Makes the content's main `VkPipeline`s on the calling thread where they are neither made
-    /// nor being made ([`RenderPipelineState::finish_pipeline`]): the primary class's, then the
-    /// named class's, each counted as made, both tried where the first fails. Err: the first
-    /// make's error, the call counted as failed.
+    /// Whether the content has both forms and either may be its draws', as a pass's attachments
+    /// decide and no state tells: where a pass may start without inputs until a draw reads a colour
+    /// in place (`Begun::deferred_inputs`). Elsewhere nearly every pass is of the own inputs form.
+    fn takes_either(&self) -> bool {
+        let separate = (self.own.pass.as_ref()).is_some_and(|pass| pass.separate);
+        separate && self.bare.is_some()
+    }
+
+    /// Makes the content's main `VkPipeline`s where they are neither made nor being made
+    /// ([`RenderPipelineState::finish_pipeline`]): the primary class's, then the named class's,
+    /// each counted as made, both tried where the first fails. Of the own inputs form, on the
+    /// calling thread, and of the no inputs form too where the content's draws take either
+    /// ([`takes_either`](Self::takes_either)) or the cache directory says that one once made a main
+    /// one of it ([`Caches::other_form`](cache::Caches::other_form)), on one helper thread that
+    /// lives only for this call: the two share nothing but the device's pipeline cache, which
+    /// creating threads share, so the call takes as long as the longer of them. Err: the first
+    /// make's error, the own inputs form's before the other's, the call counted as failed.
     fn finish(&self) -> Result<(), Error> {
         // The state a draw goes through holds the lengths its encoder set, which none has yet.
         if self.object_memory.is_some() {
             return Ok(());
         }
-        let cells = &self.own.plain.cells;
-        let primary = (
-            self.class(vk::PrimitiveTopology::TRIANGLE_LIST),
-            &cells.primary,
-        );
-        let named = self.named.map(|list| (list, &cells.named));
-        let mut failed = None;
-        for (class, main) in std::iter::once(primary).chain(named) {
-            match main.make_ahead(|| self.make_formed(class, self.usual, true)) {
-                Ok(Some(nanos)) => self.core.counters.finished(nanos),
-                Ok(None) => {}
-                Err(error) => failed = failed.or(Some(error)),
+        let makes = |inputs: bool| {
+            let cells = &self.of_form(inputs).plain.cells;
+            let primary = (
+                self.class(vk::PrimitiveTopology::TRIANGLE_LIST),
+                &cells.primary,
+            );
+            let named = self.named.map(|list| (list, &cells.named));
+            let mut failed = None;
+            for (class, main) in std::iter::once(primary).chain(named) {
+                let make = || self.formed(|| self.make_twinned(class, self.usual, inputs));
+                match main.make_ahead(make) {
+                    Ok(Some(nanos)) => self.core.counters.finished(nanos),
+                    Ok(None) => {}
+                    Err(error) => failed = failed.or(Some(error)),
+                }
             }
-        }
-        match failed {
-            Some(error) => {
-                self.core.counters.count(Metric::FailedFinishes);
-                Err(error)
+            failed.map_or(Ok(()), Err)
+        };
+        let drawn = |key: &Hash256| self.core.caches.other_form(key);
+        let made = match self.takes_either() || self.form_key.as_ref().is_some_and(drawn) {
+            true => {
+                let (made, other) = run_beside("m2v-form", || makes(true), || makes(false));
+                made.and(other)
             }
-            None => Ok(()),
+            false => makes(true),
+        };
+        if made.is_err() {
+            self.core.counters.count(Metric::FailedFinishes);
         }
+        made
     }
 
     /// The list topology of `topology`'s class, which its `VkPipeline` is made with: a
@@ -4511,8 +4619,8 @@ impl RenderCompiled {
     /// pipeline's before its `finish_pipeline` made it, as the line or point class's at the
     /// default raster state, and as a raster state's otherwise. A draw making one waits for no
     /// make of another. On a device without the feedback loop, of the own inputs form where
-    /// `inputs`, else of the no inputs form (`crate::render_pass`). Each make makes both
-    /// ([`make_formed`](Self::make_formed)) where the content has both.
+    /// `inputs`, else of the no inputs form (`crate::render_pass`): a draw makes the one it takes
+    /// alone.
     ///
     /// Err: [`Gap::Draw`] of [`DrawKind::SamplePositions`](crate::DrawKind::SamplePositions)
     /// where `raster` sets sample positions and the fragment module interpolates at a sample by its
@@ -4554,7 +4662,7 @@ impl RenderCompiled {
         let inputs = inputs || self.bare.is_none();
         let sets = self.of_form(inputs);
         let plain = self.found(&sets.plain.cells, (class, raster), || {
-            self.make_formed(class, raster, inputs)
+            self.make_drawn(class, raster, inputs)
         })?;
         match &sets.words {
             Some(twin) if words => self.found(&twin.cells, (class, raster), || {
@@ -4657,19 +4765,42 @@ impl RenderCompiled {
             .pipeline(counters, site, make)
     }
 
+    /// A draw's make of the plain `VkPipeline` it takes ([`make_twinned`](Self::make_twinned)).
+    /// Where it is a main one of the no inputs form, which [`finish`](Self::finish) did not make,
+    /// the cache directory keeps that a draw made it, and `finish` makes it from the next device
+    /// on.
+    fn make_drawn(
+        &self,
+        class: vk::PrimitiveTopology,
+        raster: Raster,
+        inputs: bool,
+    ) -> Result<vk::Pipeline, Error> {
+        use vk::PrimitiveTopology as T;
+        let made = self.make_twinned(class, raster, inputs)?;
+        let main = matches!(class, T::TRIANGLE_LIST | T::PATCH_LIST) || self.named == Some(class);
+        if let Some(key) = &self.form_key {
+            if main && raster.word() == self.usual.word() && !inputs {
+                cache::keep_other_form(&self.core, key);
+            }
+        }
+        Ok(made)
+    }
+
     /// For the device tests: [`pipeline`](Self::pipeline) for a draw of `topology` at the default
-    /// raster state that binds no texture buffer held as words, which runs `during` in its make,
-    /// where it makes one, before the driver's create.
+    /// raster state that binds no texture buffer held as words, in a pass of the own inputs form
+    /// where `inputs`, else of the no inputs form, which runs `during` in its make, where it makes
+    /// one, before the driver's create.
     #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
     pub(crate) fn pipeline_during(
         &self,
         topology: vk::PrimitiveTopology,
+        inputs: bool,
         during: impl FnOnce(),
     ) -> Result<vk::Pipeline, Error> {
-        let class = self.class(topology);
-        self.found(&self.own.plain.cells, (class, Raster::default()), || {
+        let (class, raster) = (self.class(topology), Raster::default());
+        self.found(&self.of_form(inputs).plain.cells, (class, raster), || {
             during();
-            self.make_formed(class, Raster::default(), true)
+            self.make_drawn(class, raster, inputs)
         })
     }
 
@@ -4699,48 +4830,8 @@ impl RenderCompiled {
         }
     }
 
-    /// [`make_twinned`](Self::make_twinned) of the form `inputs` names, and, on a device without
-    /// the feedback loop, of the other form in the same make, kept in its cells: so a draw of a
-    /// pass of either form makes nothing a draw of the other would not, and a state's
-    /// `finish_pipeline` makes both forms' main `VkPipeline`s. The two forms' makes share nothing
-    /// but the device's pipeline cache, which creating threads share (`crate::cache`), so the
-    /// other form's runs on one helper thread that lives only for this make, with
-    /// [`COMPILE_STACK`](crate::device::COMPILE_STACK), beside this form's
-    /// on the calling thread, and the make takes as long as the longer of the two. Where the
-    /// helper cannot start, the calling thread makes the other form after its own. Where the
-    /// other's fails, this form's is given back and the error answered; where this form's fails,
-    /// the other's stays in its cell.
-    fn make_formed(
-        &self,
-        class: vk::PrimitiveTopology,
-        raster: Raster,
-        inputs: bool,
-    ) -> Result<vk::Pipeline, Error> {
-        if self.bare.is_none() {
-            return self.make_twinned(class, raster, inputs);
-        }
-        let cells = &self.of_form(!inputs).plain.cells;
-        let other = || {
-            let make = || self.formed(|| self.make_twinned(class, raster, !inputs));
-            self.ahead(cells, (class, raster), make)
-        };
-        let (made, other) = run_beside(
-            "m2v-form",
-            || self.formed(|| self.make_twinned(class, raster, inputs)),
-            other,
-        );
-        match (made, other) {
-            (Ok(made), Ok(())) => Ok(made),
-            (Ok(made), Err(error)) => {
-                (self.core.reaper).give(Job::Free(Free::Pipeline(made)));
-                Err(error)
-            }
-            (Err(error), _) => Err(error),
-        }
-    }
-
-    /// `make`, one form's make of a make of both ([`make_formed`](Self::make_formed)), for the
-    /// device tests met by the other form's where the content's `Meeting` is held.
+    /// `make`, one form's make of a [`finish`](Self::finish), for the device tests met by the other
+    /// form's where the content's `Meeting` is held.
     fn formed<T>(&self, make: impl FnOnce() -> T) -> T {
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         self.meeting.arrive();
@@ -4899,6 +4990,7 @@ impl RenderCompiled {
         inputs: bool,
     ) -> Result<vk::Pipeline, Error> {
         use vk::GraphicsPipelineLibraryFlagsEXT as L;
+        self.clears_ahead();
         let stages = self.stages_of(inputs, words);
         if !self.core.capabilities.pipeline_libraries {
             return self.create(stages, topology, raster, inputs, L::empty());
@@ -4953,6 +5045,24 @@ impl RenderCompiled {
             (build_front()?, build_back()?)
         };
         self.link(&[front, back], inputs)
+    }
+
+    /// Makes the draws that clear the colours the content blends into, for the passes it draws in
+    /// ([`crate::drawn_clears`]).
+    fn clears_ahead(&self) {
+        let fixed = &self.fixed;
+        let plain = fixed.samples == vk::SampleCountFlags::TYPE_1
+            && fixed.planes == 0
+            && fixed.values.is_none();
+        if !fixed.blended || !plain {
+            return;
+        }
+        let others = [fixed.depth, fixed.stencil];
+        for (color, blend) in (0..).zip(&fixed.blends) {
+            if blend.blend_enable == vk::TRUE && !blend.color_write_mask.is_empty() {
+                drawn_clears::make(&self.core, &fixed.colors, others, color);
+            }
+        }
     }
 
     /// Whether the content has a fragment function's stage.
@@ -6287,10 +6397,13 @@ impl RenderPipelineState {
     /// samplers' numbering) and answers, and this call runs the driver's create, so a consumer
     /// can answer the program before the driver's compile ends and let that compile overlap the
     /// program's own work. The runtime starts no standing thread for it: the consumer calls it on a
-    /// thread of its own after it has answered. On a device without the attachment feedback loop,
-    /// where each main pipeline is made in both render pass object forms, the no inputs form's is
-    /// made on one helper thread that lives only for that make, beside the own inputs form's on
-    /// the calling thread.
+    /// thread of its own after it has answered. On a device without the attachment feedback loop a
+    /// pipeline is made against one of two render pass object forms: this call makes the one most
+    /// passes take, and the first draw in a pass of the other makes that one and waits for it, a
+    /// first-use wait. Where the device keeps a cache directory
+    /// ([`DeviceOptions::pipeline_cache_dir`](crate::DeviceOptions::pipeline_cache_dir)), this call
+    /// makes the other one too from the next device on, on one helper thread that lives only for
+    /// the call.
     ///
     /// The main pipelines are the triangle class's (a post-tessellation vertex function's patch
     /// class's, its only class) and, where the descriptor's `inputPrimitiveTopology` names the

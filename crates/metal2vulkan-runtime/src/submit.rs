@@ -380,6 +380,16 @@ pub(crate) struct Work {
     pub(crate) room_limit: AtomicU64,
 }
 
+/// What the device was given so far that may change an image's texels: two that are equal have
+/// nothing between them ([`Work::moment`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Moment {
+    /// The progress value of the last submission.
+    pub(crate) progress: u64,
+    /// The calls recorded into uploads.
+    pub(crate) uploads: u64,
+}
+
 pub(crate) struct WorkState {
     /// The queues with command buffers enqueued, committed, held or in flight.
     fifos: Vec<Fifo>,
@@ -398,6 +408,8 @@ pub(crate) struct WorkState {
     pub(crate) walked: std::cell::Cell<usize>,
     /// The progress value of the last submission.
     progress: u64,
+    /// The calls recorded into uploads so far ([`Moment`]).
+    uploads: u64,
     /// The progress value at which the uploads the last submission to take any took complete:
     /// that submission's, or the one their own batch signals where the host waits for them
     /// ([`WorkState::close`]); 0 before the first.
@@ -1513,6 +1525,7 @@ impl Work {
                 queues: Vec::new(),
                 queues_made: 0,
                 next_seq: 0,
+                uploads: 0,
                 next_place: 0,
                 #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
                 walked: std::cell::Cell::new(0),
@@ -2105,8 +2118,10 @@ impl Work {
                 upload.held.push(item);
             }
         }
+        state.uploads += 1;
         let mut half = false;
         if let Some(stage) = stage {
+            let upload = state.upload.as_mut().expect("the upload recorded into");
             upload.spans.push((stage.region, stage.number));
             upload.span_bytes += stage.len;
             let mut staging = self.staging();
@@ -2379,6 +2394,10 @@ impl Work {
         first: bool,
         held: &mut bool,
     ) -> Option<Result<Loose, Wake>> {
+        if pass == Pass::Quiet {
+            // The program is done reading: the texels read ahead for it go too.
+            *lock(&core.rows_ahead) = None;
+        }
         let mut staging = self.staging();
         if staging.region_making || staging.closed {
             return None;
@@ -2755,6 +2774,26 @@ impl Work {
         value
     }
 
+    /// What the device was given so far ([`Moment`]).
+    pub(crate) fn moment(&self) -> Moment {
+        self.lock().moment()
+    }
+
+    /// [`flush`](Self::flush) behind one call that recorded a copy out of an image: the progress
+    /// value to wait for, and the moment whose texels the copy read, where the device was given
+    /// nothing else since `before`. The copy then goes in the next submission, in a batch of its
+    /// own ahead of a group's ([`WorkState::close`]), so a command buffer that goes with it is
+    /// counted after that moment.
+    pub(crate) fn flush_copy(&self, before: Moment) -> (u64, Option<Moment>) {
+        let mut state = self.lock();
+        let uploads = before.uploads + 1;
+        let alone = state.moment() == Moment { uploads, ..before };
+        let value = state.flush_awaited();
+        self.wake(state);
+        let progress = value;
+        (value, alone.then_some(Moment { progress, uploads }))
+    }
+
     /// For the device tests: the point at which everything recorded into uploads so far has
     /// completed, with no submission of its own: the last upload's not yet submitted, whose
     /// submission sets it, and takes every one before it; where none is, the last submission that
@@ -2949,6 +2988,14 @@ impl WorkState {
     /// The device's live queues, in the order made.
     pub(crate) fn queues(&self) -> impl Iterator<Item = Arc<QueueInner>> + '_ {
         self.queues.iter().filter_map(Weak::upgrade)
+    }
+
+    /// What the device was given so far.
+    fn moment(&self) -> Moment {
+        Moment {
+            progress: self.progress,
+            uploads: self.uploads,
+        }
     }
 
     /// The progress value of the last submission.
@@ -4335,7 +4382,7 @@ impl WorkState {
                 true => first - 1,
                 false => value,
             };
-            stamp_batch(&mut self.fifos[index], &mut batch, first, value);
+            stamp_batch(core, &mut self.fifos[index], &mut batch, first, value);
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             (self.assigned)
                 .extend((batch.finished.iter()).map(|(_, pending)| (pending.seq, pending.value)));
@@ -4377,7 +4424,7 @@ impl WorkState {
         self.progress += 1;
         let value = self.progress;
         let primary_through = batch.through();
-        stamp_batch(&mut self.fifos[primary_idx], &mut batch, value, value);
+        stamp_batch(core, &mut self.fifos[primary_idx], &mut batch, value, value);
         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
         (self.assigned)
             .extend((batch.finished.iter()).map(|(_, pending)| (pending.seq, pending.value)));
@@ -4411,7 +4458,7 @@ impl WorkState {
             if !mid.is_empty() {
                 tail.push(Tail::Uploads(mid));
             }
-            stamp_batch(&mut self.fifos[other], &mut other_batch, value, value);
+            stamp_batch(core, &mut self.fifos[other], &mut other_batch, value, value);
             #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
             (self.assigned).extend(
                 (other_batch.finished.iter()).map(|(_, pending)| (pending.seq, pending.value)),
@@ -6319,7 +6366,7 @@ fn open_group_below_flush<'a>(
 }
 
 /// Assigns progress value `value` (and per-part values starting at `first`) to `batch` on `fifo`.
-fn stamp_batch(fifo: &mut Fifo, batch: &mut Batch, first: u64, value: u64) {
+fn stamp_batch(core: &Core, fifo: &mut Fifo, batch: &mut Batch, first: u64, value: u64) {
     fifo.in_flight.push_back((value, batch.run));
     for (event, _) in batch.segments.iter().flat_map(|staged| &staged.counted) {
         event.submitted_at(value);
@@ -6334,6 +6381,35 @@ fn stamp_batch(fifo: &mut Fifo, batch: &mut Batch, first: u64, value: u64) {
         if pending.ran() {
             pending.gpu.fences.submitted(pending.value);
         }
+    }
+    // Record each submitted segment's progress value before `vkQueueSubmit2` runs, so
+    // `Coherence::signal_seen` settles only segments confirmed complete and skips work not yet
+    // finished or already settled (`crate::coherence`).
+    if let Some(coherence) = &core.coherence {
+        let mut submitted = Vec::new();
+        let flushed = batch
+            .flushes
+            .as_ref()
+            .map_or(&[][..], |flushes| flushes.reached.as_slice());
+        let head = (fifo.entries.front()).and_then(|head| head.committed.as_ref());
+        if let Some((_, pending)) = head.filter(|(_, pending)| pending.next > 0) {
+            for reach in pending.gpu.reaches() {
+                if !reach.written.is_empty() && flushed.iter().any(|kept| Arc::ptr_eq(kept, reach))
+                {
+                    submitted.push((reach, value, false));
+                }
+            }
+        }
+        for (_, pending) in &batch.finished {
+            if pending.ran() {
+                for reach in pending.gpu.reaches() {
+                    if !reach.written.is_empty() {
+                        submitted.push((reach, pending.value, true));
+                    }
+                }
+            }
+        }
+        coherence.submitted(&submitted);
     }
 }
 

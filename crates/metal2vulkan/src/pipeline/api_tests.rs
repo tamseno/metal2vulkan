@@ -219,6 +219,14 @@ mod serde_round_trips {
                             crate::pipeline::FactorLane::Output(3),
                             crate::pipeline::FactorLane::Zero,
                         ]),
+                        blend: Some(crate::pipeline::FunctionBlend {
+                            equation: ExtendedUnormBlend::of(
+                                &crate::pipeline::ColorAttachmentDescriptor::new(
+                                    metal::PixelFormat::ARGB8Unorm,
+                                ),
+                            ),
+                            normalized: true,
+                        }),
                     },
                 ),
                 (
@@ -424,6 +432,7 @@ mod serde_round_trips {
                 window: Window::Bounded { start: -8, len: 24 },
                 form: BufferForm::Descriptor,
                 kind: BufferKind::VisibleFunctionTable,
+                attributes_alone: true,
             }),
         );
         slots.insert(

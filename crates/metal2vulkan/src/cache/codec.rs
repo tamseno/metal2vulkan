@@ -53,7 +53,7 @@ use crate::pipeline::layout::{
 };
 use crate::pipeline::lower_inputs::{
     ChannelWrite, ColorForm, ExtendedRangeColor, ExtendedUnormBlend, ExtendedUnormColor,
-    FactorLane, HeldColor, VertexFetch,
+    FactorLane, FunctionBlend, HeldColor, VertexFetch,
 };
 use crate::pipeline::stage_io::{
     CoverageLoop, CoverageLoopRefusal, DepthCompares, DepthMode, FloatColor,
@@ -1058,7 +1058,7 @@ codec_struct! {
         max_tessellation_factor, partition_mode, factor_format, factor_step_function,
         output_winding_order, control_point_index_type, factor_scale_enabled,
     }
-    BufferSlot { access, window, form, kind }
+    BufferSlot { access, window, form, kind, attributes_alone }
     TextureSlot {
         texture_type, sampled_type, depth_compare, access, storage, declared_format, rows,
     }
@@ -1081,7 +1081,8 @@ codec_struct! {
     FloatColor { lanes, half, nan_free }
     DepthCompares { samplers, clamped }
     WordField { shift, bits }
-    HeldColor { rules, form, factors }
+    HeldColor { rules, form, factors, blend }
+    FunctionBlend { equation, normalized }
     ExtendedRangeColor { form, blended, nearest_even }
     ExtendedUnormColor { pixel_format, blend, plane }
     ExtendedUnormBlend {
@@ -1193,7 +1194,7 @@ codec_struct! {
     ConstantData { bytes, addresses }
     StageReflection { bindings, attributes }
     ReflectionBinding { name, binding_type, access, index, used, argument, kind }
-    BufferBinding { alignment, data_size, data_type, pointer, structs }
+    BufferBinding { alignment, data_size, constant, by_value, data_type, pointer, structs }
     ThreadgroupBinding { alignment, data_size }
     ObjectPayloadBinding { alignment, data_size }
     TextureBinding { texture_type, data_type, depth, array_length }

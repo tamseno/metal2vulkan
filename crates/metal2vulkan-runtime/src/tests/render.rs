@@ -23,7 +23,7 @@ mod on_device {
         each_device, each_device_with, push_window_128, within,
     };
     use crate::tests::draw::on_device::descriptor;
-    use crate::tests::draw::on_device::{forms, ABSENT_READ};
+    use crate::tests::draw::on_device::ABSENT_READ;
     use crate::tests::extended_range::on_device::coded;
     use crate::tests::skips::skipped;
     use crate::tests::{devices_of_the_cfgs_kind, keeps_creations, keeps_parts};
@@ -100,7 +100,7 @@ mod on_device {
             let made_state = state(name, &device, &d);
             assert_eq!(
                 made(&before, &counters.metrics()).1,
-                forms(&device),
+                1,
                 "{name}: the fill's pipeline"
             );
             drop(made_state);
@@ -148,6 +148,15 @@ mod on_device {
         });
     }
 
+    /// The `VkPipeline`s the first state that blends into a colour has made beside its own:
+    /// the draw of that colour's clear, on a driver of the row that draws one
+    /// (`crate::drawn_clears`).
+    fn clears_ahead(device: &Device) -> u64 {
+        let core = device.core();
+        let row = core.has_bug(crate::floor::DriverBug::UnblendedBetweenBlends);
+        u64::from(row && core.capabilities.feedback_loop)
+    }
+
     #[test]
     fn every_device_shares_a_render_content_among_its_states() {
         let library = library();
@@ -177,7 +186,7 @@ mod on_device {
             let a = state(name, &device, &first);
             assert_eq!(
                 made(&before, &counters.metrics()),
-                (2, forms(&device)),
+                (2, 1),
                 "{name}: the first state's lowerings and pipelines"
             );
             let held = counters.gauges();
@@ -198,11 +207,11 @@ mod on_device {
                 let before = counters.metrics();
                 let c = state(name, &device, d);
                 let (lowered, pipelines) = made(&before, &counters.metrics());
-                assert_eq!(
-                    pipelines,
-                    forms(&device),
-                    "{name}: {other}: its own pipeline"
-                );
+                let ahead = match *other {
+                    "blended" => clears_ahead(&device),
+                    _ => 0,
+                };
+                assert_eq!(pipelines, 1 + ahead, "{name}: {other}: its own pipeline");
                 assert!(lowered <= 2, "{name}: {other}: at most two lowerings");
                 assert!(!shared(&a, &c), "{name}: {other}: another content");
             }
@@ -425,11 +434,7 @@ mod on_device {
                     [(2, 0), (0, 2)][round],
                     "{name}: device {round}'s lowerings"
                 );
-                assert_eq!(
-                    metrics.pipelines_created,
-                    forms(&device),
-                    "{name}: device {round}"
-                );
+                assert_eq!(metrics.pipelines_created, 1, "{name}: device {round}");
                 drop(made);
                 drop(device);
                 // The teardown ends once the reaper wrote what it was given.
@@ -680,12 +685,13 @@ mod on_device {
                 drop(made);
                 if let Some(names) = recorded {
                     // As the device keys its render contents: without the loop, under the input
-                    // attachments' variant.
+                    // attachments' variant, and under tile images where it reads colours by them.
                     let mut variant = VariantKey::new();
                     let capabilities = &device.core().capabilities;
                     if !capabilities.feedback_loop {
                         variant.input_attachments = capabilities.in_place_colors as u8;
                     }
+                    variant.tile_image_attachments = capabilities.tile_image_color_read;
                     let keys = (device.core().translator).render_variant_key(
                         &d,
                         &variant,

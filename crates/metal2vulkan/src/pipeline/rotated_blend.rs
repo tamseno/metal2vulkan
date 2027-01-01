@@ -20,23 +20,26 @@
 //!   the encoder sets them rotated as the image's channels are ([`rotates_blend_color`],
 //!   `GraphicsState::blend_color_order`), and each constant is the channel's own. The blend
 //!   constants are one state of all of a draw's attachments, so a pipeline whose attachments need
-//!   both is refused (`link::graphics`).
+//!   both has the function compute the rotated one (`color_writes::blends_in_function`).
 //! - **Factors of a second output.** Where Metal's factors read a source channel the image's
 //!   factors cannot reach there (Metal's source alpha in a color factor, as `SourceAlpha` over
 //!   `OneMinusSourceAlpha` reads it), the fragment function writes a second output whose channels
 //!   hold copies of its first output's channels, or constants
 //!   (`HeldColor::factors`), and Vulkan's `SRC1` factors read them: the blend reads
 //!   the very value Metal's blend reads, and computes one minus it itself, as Metal's does. This
-//!   needs `dualSrcBlend`. A blend of Metal's own second output (`Source1` factors) reads that
-//!   output, which the function stores rotated as the image's channels are.
-//! - **What no such factor gives is refused:** Metal's destination alpha in a color factor, the
-//!   saturated source alpha, the blend color's alpha beside its red, green or blue in one color
-//!   factor pair, different color and alpha
-//!   operations, and Metal's own second output beside one the rotation needs (`rotated_blend`
-//!   refuses them `NotImplemented(Format)`, naming `FormatCause::RotatedBlend`). The fragment
-//!   function's own blend over an ordered read of the texel is not built. A one minus a value the
-//!   function would compute is not offered among Vulkan's factors: it would round apart from the
-//!   blend's own.
+//!   needs `dualSrcBlend`, and color 0 of a function that writes no other attachment: at another
+//!   one, and beside another written one, the function computes the blend itself on every device
+//!   (`color_writes::function_blend`, `lower::stage_io::function_blend`). A blend of Metal's own
+//!   second output (`Source1` factors) reads that output, which the function stores rotated as the
+//!   image's channels are.
+//! - **What no such factor gives the function computes:** Metal's destination alpha in a color
+//!   factor, the saturated source alpha, the blend color's alpha beside its red, green or blue in
+//!   one color factor pair, and different color and alpha operations: `rotated_blend` names no
+//!   Vulkan state for them (`FormatCause::RotatedBlend`), and the function's own blend is taken on
+//!   every device (`color_writes::blends_in_function`), as is one by Metal's own second output
+//!   beside one the rotation needs, or at an attachment the pipeline gives no second output. A one
+//!   minus a value the function would compute is
+//!   not offered among Vulkan's factors: it would round apart from the blend's own.
 //!
 //! **Rounding.** Apple's blend does not compute every factor pair alike in its color and alpha
 //! arithmetic, and the rotation moves Metal's blue into the image's alpha and Metal's alpha into
@@ -77,7 +80,7 @@ pub(crate) enum RotatedBlend {
 /// Whether the blend of attachment `a`, held with its channels rotated, on `p` is not exact by
 /// construction (`ColorForm::Rotated::inexact`, the module docs): a blend [`rotated_blend`]
 /// admits but a minimum or a maximum, which takes no factor, and one whose Vulkan factors are all
-/// `ZERO` or `ONE`. A blend that is off, and one no Vulkan state gives (which link refuses), is not.
+/// `ZERO` or `ONE`. A blend that is off, and one no Vulkan state gives, is not.
 pub(crate) fn inexact(a: &ColorAttachmentDescriptor, p: &DeviceProfile) -> bool {
     use vk::BlendFactor as B;
     let state = match rotated_blend(a, p) {

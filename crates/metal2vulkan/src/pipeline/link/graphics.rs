@@ -218,7 +218,7 @@ fn output_format(pf: metal::PixelFormat) -> metal::PixelFormat {
 /// identity domains' form), each such attachment
 /// checked as an input attachment of it is: the pipeline has it, its view holds Metal's channels
 /// or the codes the stage decodes: the UNORM codes of a `BGR10_XR`, `BGRA10_XR` or
-/// `RGB10A8_2P_XR10` attachment's bits, or a padded 10-bit format's raw words. A rotated format, a
+/// `RGB10A8_2P_XR10` attachment's bits, or a padded 10-bit format's raw words. A
 /// two-plane YCbCr format, a packed 10-bit code stream or another extended-range format held raw has
 /// no such view. Check too that its format's
 /// numeric class is the one the stage reads, else Metal's pipeline error.
@@ -243,18 +243,11 @@ fn textured_fetches(r: &RenderLinkInputs, fs: Option<&StageInterface>) -> Result
             let refused = Unsupported::format_use(FormatCause::ExtendedRangeRead);
             return Err(refused.at_attachment(Attachment::Color(color)).into());
         }
-        let cause = if metal::format::rotated_channels(pf) {
-            Some(FormatCause::RotatedRead)
-        } else if metal::format::ycbcr_renders(pf)
+        if metal::format::ycbcr_renders(pf)
             || metal::format::ycbcr_pass_refused(pf)
             || metal::format::packed_codes(pf)
         {
-            Some(FormatCause::VideoRead)
-        } else {
-            None
-        };
-        if let Some(cause) = cause {
-            let refused = Unsupported::format_use(cause);
+            let refused = Unsupported::format_use(FormatCause::VideoRead);
             return Err(refused.at_attachment(Attachment::Color(color)).into());
         }
         let own = match raw {
@@ -540,11 +533,12 @@ pub fn graphics_state(
                         || ((stored || x_channel) && color_writes::replaces(a) && !keeps_zero);
                     // An extended-range attachment no first output writes (every attachment of a
                     // pipeline without a fragment function) is left as it is, as Metal leaves an
-                    // unwritten attachment (the module docs), so its blend changes nothing: it
-                    // takes none, nor the blend usage its raw unsigned format lacks (a padded
-                    // one's too; a bfloat one's blend is refused above).
+                    // unwritten attachment (the module docs), so its blend changes nothing. One the
+                    // function writes is a padded one, whose blend is the function's own
+                    // (`HeldColor::blend`), or its source as it is (a bfloat one's blend is refused
+                    // above, an `_sRGB` two-plane one's at the function's output). So Vulkan blends
+                    // no such attachment, whose raw unsigned format takes no blend.
                     let extended = ExtendedRange::of(a.pixel_format);
-                    let unwritten_extended = !written_here && extended.is_some();
                     // An attachment held with its channels rotated takes the function's rotated
                     // output, the descriptor's mask rotated, and the blend `rotated_blend`
                     // finds Metal's in Vulkan's factors; one holding Metal's alpha in red
@@ -552,7 +546,7 @@ pub fn graphics_state(
                     // alpha, the mask's alpha bit in red, and Metal's alpha blend in red.
                     let alpha_red = metal::format::alpha_in_red(a.pixel_format, p);
                     let rotated = metal::format::rotated_channels(a.pixel_format) || alpha_red;
-                    let mut blended = a.blending_enabled && !replaced && !unwritten_extended;
+                    let mut blended = a.blending_enabled && !replaced && extended.is_none();
                     let descriptor_mask = color_write_mask(a.write_mask)?;
                     let descriptor_mask = match (alpha_red, rotated) {
                         (true, _) => rotated_mask(descriptor_mask) & vk::ColorComponentFlags::R,
@@ -573,10 +567,14 @@ pub fn graphics_state(
                     };
                     // An alpha-only mask writes nothing to RGBX and needs no second output.
                     let unwritten_x = x_channel && write_mask.is_empty();
-                    if unwritten_x {
+                    // Nor does a blend the function computes, which has its destination in it.
+                    let in_function =
+                        color_writes::blends_in_function((index as u32, a), attachments, p);
+                    let unblended = replaced || extended.is_some() || unwritten_x || in_function;
+                    if unwritten_x || in_function {
                         blended = false;
                     }
-                    let blend = match (replaced || unwritten_extended || unwritten_x, rotated) {
+                    let blend = match (unblended, rotated) {
                         (true, _) => None,
                         (false, false) if x_channel => {
                             use crate::pipeline::rotated_blend::x_channel_blend;
@@ -1093,7 +1091,8 @@ fn reads_alpha_to_coverage(
 /// attachment reads them otherwise (`color_writes::extended_unorm_blend_of`).
 ///
 /// Err: `NotImplemented(Format)` naming `FormatCause::RotatedBlend`, at the attachment that rotates
-/// them, where another's blend reads them unrotated.
+/// them, where another's blend reads them unrotated: the function computes that of the first in a
+/// pipeline of both (`color_writes::blends_in_function`), so link meets none.
 pub(super) fn blend_color_order(
     r: &RenderLinkInputs,
     states: &[Option<ColorAttachmentState>],
@@ -1451,8 +1450,9 @@ fn check_outputs(
         within(u64::from(a) + 1).map_err(|e| e.at_attachment(Attachment::Color(a)))?;
     }
     // VUID-vkCmdDraw-maxFragmentDualSrcAttachments-09239 (and its twin of every draw command): with
-    // dual-source blending, the attachments written stay within the dual-source limit.
-    within(written.len() as u64)
+    // dual-source blending, the location of each output stays below the dual-source limit, so
+    // the highest one written decides, however few are.
+    within(written.last().map_or(0, |&last| u64::from(last) + 1))
 }
 
 /// The write mask `mask` of Metal's channels, of an image holding them rotated

@@ -137,6 +137,7 @@ pub(crate) mod color_write;
 pub(crate) mod extended_color;
 pub(crate) mod extended_unorm_color;
 pub mod fetch;
+pub mod function_blend;
 mod plan;
 pub mod record;
 pub(crate) mod stage_in;
@@ -402,6 +403,12 @@ pub struct StageIoPlan {
     /// `RGB10A8_2P_XR10` attachment's alpha plane holds
     /// (`pipeline::extended_blend::reads_alpha_plane`), with where it reads it.
     pub blended_planes: BTreeMap<u32, crate::lower::fragment::AlphaPlane>,
+    /// The attachments held rotated, and the RGBX ones, whose blend the function computes
+    /// (`HeldColor::blend`), and whether it reads the destination (`function_blend`).
+    pub function_blends: BTreeMap<u32, function_blend::Planned>,
+    /// By color attachment, the returned field and the form of the function's own second output
+    /// there, where a blend the function computes weighs by it (`function_blend::plan_second`).
+    pub blend_seconds: BTreeMap<u32, (u32, Form)>,
     /// The word attachments whose `float` or `half` output each return stores as the word Metal
     /// stores (`word_color::encode`), with each word's layout.
     pub words_written: BTreeMap<u32, crate::metal::format::WordAttachment>,
@@ -2288,13 +2295,32 @@ fn output_part(
         Some(count) => below_count(cx, fb, part, count)?,
         None => part,
     };
-    // A rotated output's alpha is replaced as its channels rotate, below.
+    // A rotated output's alpha is replaced as its channels rotate, below, but where the function
+    // blends it first.
     let form = o.link.form;
-    let part = match o.opaque && !o.rotated {
+    let blend = (o.color)
+        .and_then(|color| cx.plan.families.stage_io.function_blends.get(&color))
+        .copied();
+    let part = match o.opaque && (!o.rotated || blend.is_some()) {
         true => opaque(fb, form, part)?,
         false => part,
     };
+    let second = (o.color)
+        .and_then(|color| cx.plan.families.stage_io.blend_seconds.get(&color))
+        .copied();
+    let second = match second {
+        Some((field, form)) => Some((form, returned.field(fb, x, field)?)),
+        None => None,
+    };
+    let part = match (o.color, blend) {
+        (Some(color), Some(blend)) => {
+            function_blend::blend(cx, fb, (color, blend), (form, part), second)?
+        }
+        _ => part,
+    };
     let part = match o.color {
+        // The blend of a padded format's attachment gives the words it stores.
+        Some(_) if blend.is_some_and(|b| b.stores_words()) => part,
         Some(color) => match (
             cx.plan.families.stage_io.words_written.get(&color).copied(),
             cx.plan.families.stage_io.extended.get(&color).copied(),
@@ -2307,7 +2333,9 @@ fn output_part(
         ) {
             (Some(w), _, _) => word_color::encode(fb, w, (form, part))?,
             (None, Some(e), _) => extended_color::encode(fb, e, form, part)?,
-            (None, None, Some(e)) => extended_unorm_color::encode(cx, fb, color, e, form, part)?,
+            (None, None, Some(e)) => {
+                extended_unorm_color::encode(cx, fb, (color, e), (form, part), second)?
+            }
             (None, None, None) => color_write::round(cx, fb, color, form, part)?,
         },
         None => part,
@@ -2322,7 +2350,7 @@ fn output_part(
     // image holding Metal's alpha in red takes that alpha in its alpha lane as well. Under alpha to
     // one the image's red takes one, and that alpha lane the function's alpha, which alpha to
     // coverage reads.
-    let (red, alpha) = match o.opaque {
+    let (red, alpha) = match o.opaque && blend.is_none() {
         true => (ops::splat(fb, form, one_bits(form))?, 4),
         false => (part, 3),
     };

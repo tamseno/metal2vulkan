@@ -10,6 +10,7 @@
 
 #[cfg(any(m2v_gpu, m2v_cpu_icd))]
 mod on_device {
+    use crate::render::PulledBuffer;
     use crate::tests::command::on_device::each_device;
     use crate::tests::command::on_device::ran;
     use crate::tests::draw::on_device::{first_words, library, pass, state, target, Buffers};
@@ -286,6 +287,57 @@ mod on_device {
         });
     }
 
+    /// An attribute whose step is `Constant`, fetched in the shader, is checked against its buffer
+    /// as any other fetch is. Its displacement is a constant, so nothing but the check keeps one
+    /// past the end of a 16-byte buffer out of the next buffer's bytes, which lie in the same block:
+    /// it reads zero there, and the buffer's last word where its element ends with the buffer,
+    /// whether the attribute's offset takes it that far or the bind's does.
+    #[test]
+    fn a_constant_step_reads_none_of_the_bytes_past_its_buffer() {
+        use metal2vulkan::metal::VertexStepFunction;
+        let library = library(&engine_dir().join("icb_render_stride_template.ll"));
+        each_device(|name, _, device| {
+            let mut buffers = Buffers::new(&device);
+            let words: Vec<u8> = (0x10u32..0x14).flat_map(u32::to_le_bytes).collect();
+            let attributes = buffers.of(&device, &words);
+            let next = buffers.of(&device, &[0x55; 256]);
+            let past = next.gpu_address() - attributes.gpu_address();
+            // Buffers of one block, 256 bytes apart: the reads past the first lie in the second.
+            assert_eq!(past, 256, "{name}");
+            for (bind, offset, want) in [
+                (0, 0, 0x10),
+                (0, 12, 0x13),
+                (12, 0, 0x13),
+                (0, past, 0),
+                (12, past, 0),
+            ] {
+                let label = format!("{name}, bind offset {bind}, attribute offset {offset}");
+                let mut d = descriptor(&library, ENTRY, true);
+                let v = d.vertex_descriptor.as_mut().expect("a descriptor");
+                v.attributes.get_mut(&0).expect("attribute").offset = offset as u32;
+                let layout = v.layouts.get_mut(&ATTRIBUTES).expect("layout");
+                layout.stride = Some(offset as u32 + 4);
+                layout.step_function = VertexStepFunction::Constant;
+                layout.step_rate = 0;
+                let out = buffers.of(&device, &[0xee; SEGMENT as usize]);
+                let pulled = drawn(&label, &device, &d, |e| {
+                    ok(&label, e.set_vertex_buffer(Some(&out), 0, 0));
+                    ok(
+                        &label,
+                        e.set_vertex_buffer(Some(&attributes), bind, ATTRIBUTES),
+                    );
+                    ok(
+                        &label,
+                        e.draw_primitives(PrimitiveType::Point, 0, VERTICES, 1, 0),
+                    );
+                });
+                assert!(pulled, "{label}");
+                let want: Vec<u32> = (0..VERTICES).flat_map(|v| [want, v]).collect();
+                assert_eq!(first_words(&out, want.len()), want, "{label}");
+            }
+        });
+    }
+
     /// Each draw binds `out` at its own segment and the attributes at a stride of its own, by each
     /// stride-taking bind: 4 and 8 by `set_vertex_buffer_with_attribute_stride`, 12 from bind
     /// offset 4 by `set_vertex_buffer_offset_with_attribute_stride`, 8 by
@@ -415,13 +467,16 @@ mod on_device {
     /// Bind offsets that are no multiple of the attribute's component size: a draw fetches from
     /// the multiple below, as an Apple M3 Max does (`vertex-offset-misaligned`), whether the offset
     /// comes with the buffer or alone, at a layout's own stride and at the bind's. Vulkan's vertex
-    /// input fetches at no other address (`VUID-vkCmdDraw-format-10389`).
+    /// input fetches at no other address (`VUID-vkCmdDraw-format-10389`), and the draw gives the
+    /// multiple below to a vertex function that fetches the attribute itself too, that of a state
+    /// made for indirect command buffers. The buffer ends where the last draw's last element does,
+    /// so a fetch checked against the bytes past the offset itself would read zero there.
     #[test]
     fn every_device_rounds_a_vertex_bind_s_offset_down_to_the_component() {
         let library = library(&engine_dir().join("icb_render_stride_template.ll"));
         const OFFSETS: [u64; 6] = [0, 1, 2, 3, 5, 7];
         // Byte `b` holds `0x10 + b`, so an element names the bytes read.
-        let bytes: Vec<u8> = (0x10..0x50).collect();
+        let bytes: Vec<u8> = (0x10..0x24).collect();
         each_device(|name, _, device| {
             for (format, size) in [
                 (VertexFormat::UInt, 4),
@@ -437,9 +492,13 @@ mod on_device {
                         want.extend([u32::from_le_bytes(element), v]);
                     }
                 }
-                for (stride, alone) in [(Some(4), false), (Some(4), true), (None, false)] {
-                    let label = format!("{name}, {format:?}, stride {stride:?}, alone {alone}");
-                    let mut d = descriptor(&library, ENTRY, false);
+                let binds = [(Some(4), false), (Some(4), true), (None, false)];
+                let forms = binds.map(|bind| [(bind, false), (bind, true)]);
+                for ((stride, alone), pulled) in forms.into_iter().flatten() {
+                    let label = format!(
+                        "{name}, {format:?}, stride {stride:?}, alone {alone}, pulled {pulled}"
+                    );
+                    let mut d = descriptor(&library, ENTRY, pulled);
                     let v = d.vertex_descriptor.as_mut().expect("a descriptor");
                     v.attributes.get_mut(&0).expect("attribute").format = format;
                     v.layouts.get_mut(&ATTRIBUTES).expect("layout").stride = stride;
@@ -468,12 +527,78 @@ mod on_device {
                             );
                         }
                     });
-                    assert!(!in_shader, "{label}: vertex input fetches");
+                    assert_eq!(in_shader, pulled, "{label}");
                     let got = first_words(&out, want.len());
                     assert_eq!(got, want, "{label}: each vertex's element and id");
                 }
             }
             println!("{name}: each bind offset rounded down to the component");
+        });
+    }
+
+    /// A draw rounds the offset of a buffer the shader reads for its attributes alone, and of no
+    /// other: a vertex function that takes the buffer as its argument too reads the argument at the
+    /// offset itself.
+    #[test]
+    fn every_device_rounds_no_offset_of_a_buffer_an_argument_takes_too() {
+        let library = library(&engine_dir().join("icb_render_stride_template.ll"));
+        each_device(|name, _, device| {
+            for (index, rounded) in [(ATTRIBUTES, vec![(ATTRIBUTES, 3)]), (0, vec![])] {
+                let mut d = descriptor(&library, ENTRY, true);
+                let v = d.vertex_descriptor.as_mut().expect("a descriptor");
+                let layout = v.layouts.remove(&ATTRIBUTES).expect("layout");
+                v.layouts.insert(index, layout);
+                v.attributes.get_mut(&0).expect("attribute").buffer_index = index;
+                let state = state(name, &device, &d);
+                let pulled = state.inner.compiled.draws.pulled.iter();
+                let masks: Vec<_> = pulled.map(|pulled| (pulled.index, pulled.mask)).collect();
+                assert_eq!(masks, rounded, "{name}: attributes from buffer {index}");
+            }
+        });
+    }
+
+    /// What a draw reads of a buffer whose attributes the shader fetches is known by its layout: how
+    /// it steps, its stride, or the bind's, and where its attributes end.
+    #[test]
+    fn every_device_knows_a_pulled_buffer_by_its_layout() {
+        use metal2vulkan::metal::VertexStepFunction::{Constant, PerInstance, PerVertex};
+        let library = library(&engine_dir().join("stage_io.ll"));
+        let mut vertex = VertexDescriptor::new();
+        for (attribute, format, offset, index) in [
+            (0, VertexFormat::Float3, 0, 0),
+            (1, VertexFormat::Half2, 12, 0),
+            (4, VertexFormat::UShort2, 2, 2),
+            (7, VertexFormat::UChar4, 0, 3),
+        ] {
+            let read = VertexAttributeDescriptor::new(format, offset, index);
+            vertex.attributes.insert(attribute, read);
+        }
+        for (index, stride, step, rate) in [
+            (0, None, PerVertex, 1),
+            (2, Some(32), PerInstance, 1),
+            (3, Some(32), Constant, 0),
+        ] {
+            let mut layout = VertexBufferLayoutDescriptor::new(stride);
+            (layout.step_function, layout.step_rate) = (step, rate);
+            vertex.layouts.insert(index, layout);
+        }
+        let known = [
+            (0, 3, 16, None, true),
+            (2, 1, 6, Some(32), false),
+            (3, 0, 4, Some(0), true),
+        ]
+        .map(|(index, mask, end, stride, per_vertex)| PulledBuffer {
+            index,
+            mask,
+            end,
+            stride,
+            per_vertex,
+        });
+        each_device(|name, _, device| {
+            let mut d = descriptor(&library, "stage_io_vertex", true);
+            d.vertex_descriptor = Some(vertex.clone());
+            let state = state(name, &device, &d);
+            assert_eq!(state.inner.compiled.draws.pulled, known, "{name}");
         });
     }
 }

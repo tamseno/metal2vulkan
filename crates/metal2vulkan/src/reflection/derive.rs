@@ -42,6 +42,18 @@ fn pointer_align(space: AddrSpace, natural: u64) -> u64 {
     }
 }
 
+/// The size and alignment the metadata states of the memory an argument points to, 0 for each it
+/// leaves out: Metal's answer for `device`, `constant` and threadgroup memory alike (the
+/// conformance case `reflection-unstated-sizes`, of named types). 0 says that nothing states it,
+/// and asks no length of the buffer bound. Compilers that leave them out: Apple's OpenGL front end, of an
+/// unnamed buffer and of a uniform block, which it names `uchar` and whose length stands in
+/// `air.buffer_size`; and Metal's, of a structure the program only declares, a rate map's data and
+/// a function table.
+fn stated(ty: &ArgTypeInfo) -> (u64, u64) {
+    let or_0 = |of: Option<u32>| of.map_or(0, u64::from);
+    (or_0(ty.size), or_0(ty.align))
+}
+
 /// Whose answer a reflection gives. They differ in one measured respect: an argument buffer's
 /// array of textures, samplers, pointers or structs has its element size as its stride in a
 /// library's answer and 0 in a pipeline's.
@@ -60,17 +72,21 @@ pub(crate) enum Channel {
 /// visible-function-table parameters, which devirtualization states as read-only device buffers of
 /// words. A binding of one is the table it was, as Metal answers it; an unspecialized entry states
 /// the role itself and passes an empty set.
+///
+/// `by_value` is the entry's arguments passed by value ([`by_value`]).
 pub(crate) fn bindings(
     ep: &EntryPoint,
     structs: &[StructInfo],
     channel: Channel,
     tables: &BTreeSet<u32>,
+    by_value: &BTreeSet<u32>,
 ) -> Result<Vec<Binding>, Error> {
     let cx = Cx {
         ep,
         structs,
         channel,
         tables,
+        by_value,
     };
     let mut out = Vec::new();
     for p in &ep.params {
@@ -123,28 +139,55 @@ pub(crate) fn specialization_decides_reads(abi: &AirAbi) -> bool {
     !abi.function_constants.is_empty()
 }
 
+/// The arguments entry `ep` of `decoded` takes by value, by parameter index
+/// ([`crate::air::abi::by_value_arguments`]). Specializing an entry drops parameters and renumbers
+/// none, so the answer holds for the entry its constants specialize too. `decoded` has to be a
+/// whole decode: a copy to specialize from ([`crate::air::Decoded::code`]) has no metadata.
+pub(crate) fn by_value(
+    decoded: &crate::air::Decoded,
+    ep: &EntryPoint,
+    m: &mut Meter,
+) -> Result<BTreeSet<u32>, Error> {
+    let list = crate::air::abi::by_value_arguments(&decoded.module, ep.func, m)?;
+    Ok(list.into_iter().collect())
+}
+
 /// What an entry reads before its constants specialize it, which [`specialized_reads`] compares
 /// the specialized code with: the parameters its body's instructions name, and its control-point
 /// inputs, which specialization drops where the constants leave them unread, both empty where its
-/// module declares no function constant; and what it reads of the program's own bindings.
+/// module declares no function constant; what it reads of the program's own bindings; and its
+/// arguments passed by value, which the specialized code no longer states.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct UnspecializedReads {
     read: BTreeSet<u32>,
     control_points: Vec<ParamBinding>,
     program_scope: Vec<ParamBinding>,
+    pub(crate) by_value: BTreeSet<u32>,
 }
 
 impl UnspecializedReads {
-    /// What entry `ep` of `decoded` reads before specialization.
+    /// [`UnspecializedReads::of`] for a module that declares no function constant and binds nothing
+    /// at program scope.
+    pub(crate) fn of_plain(by_value: BTreeSet<u32>) -> UnspecializedReads {
+        UnspecializedReads {
+            by_value,
+            ..UnspecializedReads::default()
+        }
+    }
+
+    /// What entry `ep` of `decoded` reads before specialization, whose arguments `by_value` are
+    /// passed by value ([`by_value`]).
     pub(crate) fn of(
         decoded: &crate::air::Decoded,
         ep: &EntryPoint,
+        by_value: BTreeSet<u32>,
         m: &mut Meter,
     ) -> Result<UnspecializedReads, Error> {
         let program_scope = program_scope(ep, &decoded.module, &decoded.abi, m)?;
         if !specialization_decides_reads(&decoded.abi) {
             return Ok(UnspecializedReads {
                 program_scope,
+                by_value,
                 ..UnspecializedReads::default()
             });
         }
@@ -163,6 +206,7 @@ impl UnspecializedReads {
             read: args_read(&decoded.module, ep.func),
             control_points,
             program_scope,
+            by_value,
         })
     }
 }
@@ -344,6 +388,8 @@ struct Cx<'a> {
     channel: Channel,
     /// The Metal buffer indices devirtualization rewrote from visible-function tables.
     tables: &'a BTreeSet<u32>,
+    /// The parameters passed by value.
+    by_value: &'a BTreeSet<u32>,
 }
 
 impl Cx<'_> {
@@ -418,7 +464,7 @@ impl Cx<'_> {
                 )
             }
             ParamRole::Threadgroup(b) => {
-                let (size, align) = self.size_align(arg, &p.ty)?;
+                let (size, align) = stated(&p.ty);
                 (
                     BindingType::ThreadgroupMemory,
                     binding_access(b.access),
@@ -533,12 +579,9 @@ impl Cx<'_> {
     /// The `MTLBufferBinding` of a buffer or argument buffer parameter: its pointee's type,
     /// size and alignment, its struct, and itself as a pointer.
     ///
-    /// A buffer that neither names its type nor describes a structure, as Apple's OpenGL front end
-    /// writes each, may leave its size and its alignment out: each then answers 0, as `void`'s do,
-    /// which says that nothing states it and asks no length of the buffer bound. The IR does not
-    /// say them either: its type of the parameter may be another than the program declares
-    /// (`abi::check`). So answers a buffer of a named type of which the compiler states neither: a
-    /// structure the program only declares, a rate map's data and a function table.
+    /// A buffer that describes no structure may leave its size and its alignment out, each without
+    /// the other and whether or not it names its type ([`stated`]). The IR does not say them either:
+    /// its type of the parameter may be another than the program declares (`abi::check`).
     fn buffer(
         &self,
         arg: u32,
@@ -546,17 +589,8 @@ impl Cx<'_> {
         b: &BufferArg,
         argument_buffer: bool,
     ) -> Result<BufferBinding, Error> {
-        let (size, natural) = match (&ty.name, b.layout, argument_buffer) {
-            (None, None, false) => {
-                let stated = |of: Option<u32>| of.map_or(0, u64::from);
-                (stated(ty.size), stated(ty.align))
-            }
-            (Some(name), None, false)
-                if (ty.size, ty.align) == (None, None)
-                    && data_type(&name.to_string()).is_none() =>
-            {
-                (0, 0)
-            }
+        let (size, natural) = match (b.layout, argument_buffer) {
+            (None, false) => stated(ty),
             _ => self.size_align(arg, ty)?,
         };
         let align = pointer_align(b.space, natural);
@@ -577,7 +611,15 @@ impl Cx<'_> {
         while let Some(&(r, argument_buffer)) = reached.list.get(structs.len()) {
             structs.push(self.struct_body(arg, r, argument_buffer, &mut reached)?);
         }
-        Ok(BufferBinding::new(align, size, data_type, pointer, structs))
+        Ok(BufferBinding::new(
+            align,
+            size,
+            b.space == AddrSpace::Constant,
+            self.by_value.contains(&arg),
+            data_type,
+            pointer,
+            structs,
+        ))
     }
 
     fn layout(&self, arg: u32, r: StructRef) -> Result<&StructInfo, Error> {

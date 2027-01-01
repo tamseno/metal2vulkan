@@ -131,15 +131,17 @@ pub use link::{
 };
 pub use lower_inputs::{
     AliasView, ChannelWrite, ColorForm, ExtendedRangeColor, ExtendedUnormBlend, ExtendedUnormColor,
-    FactorLane, HeldColor, KernelVariant, LoweringInputs, PlaneStore, StorageImageChoice,
-    StorageImageClass, VertexFetch, VertexFetchProjection, XrSrgbSamplers, XrSrgbState,
+    FactorLane, FunctionBlend, HeldColor, KernelVariant, LoweringInputs, PlaneStore,
+    StorageImageChoice, StorageImageClass, VertexFetch, VertexFetchProjection, XrSrgbSamplers,
+    XrSrgbState,
 };
 pub(crate) use own::plane_texels;
 pub use own::{
-    own_draw, own_kernel, own_level_draw, own_stencil_draw, own_ycbcr_draw, AstcUnpackBlock,
-    ConvertedLayout, ConvertedPlanes, ExecutionCounts, LevelBlock, LevelSource, LevelTexels,
-    OwnDrawModules, OwnKernel, RangeDispatches, SampleAspect, SampleBytes, SampleWrite,
-    StencilBlock, TexelBytes, VisibilityResults, YCbCrDraw, YCbCrStoreBlock,
+    own_clear_draw, own_draw, own_kernel, own_level_draw, own_stencil_draw, own_ycbcr_draw,
+    AstcUnpackBlock, ClearPush, ConvertedLayout, ConvertedPlanes, ExecutionCounts, LevelBlock,
+    LevelSource, LevelTexels, OwnDrawModules, OwnKernel, RangeDispatches, SampleAspect,
+    SampleBytes, SampleWrite, StencilBlock, TexelBytes, VisibilityResults, YCbCrDraw,
+    YCbCrStoreBlock,
 };
 pub use table::FunctionHandle;
 // The vocabulary the pipeline surface reaches: render-pipeline keys, runtime facts, and

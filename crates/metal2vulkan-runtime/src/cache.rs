@@ -391,6 +391,10 @@ const RECORD: &[u8; 8] = b"m2vrndr2";
 /// The length of a render content's record ([`record_bytes`]): its first bytes, two versions, the
 /// descriptor's key, three stages of a tag and a digest each, and the checksum.
 pub(crate) const RECORD_LEN: usize = 8 + 4 + 4 + 32 + 3 * 33 + 8;
+/// What the file of a render content one of whose draws took its other render pass object form
+/// holds ([`keep_other_form`]). The name says all it tells, so it is the same in every version, and
+/// a file cut short is a miss.
+pub(crate) const OTHER_FORM: &[u8] = b"m2v-other-form";
 /// The directory, under a generation, the store writes each file in before it renames it into its
 /// own ([`write_through`]).
 pub(crate) const NEW: &str = "new";
@@ -2089,6 +2093,12 @@ pub(crate) fn keep_record(
     );
 }
 
+/// Has the cache thread keep that a draw made a main `VkPipeline` of the no inputs form of the
+/// render content of descriptor key digest `content` ([`Caches::other_form`]).
+pub(crate) fn keep_other_form(core: &Core, content: &Hash256) {
+    keep(core, Caches::other_form_file(content), OTHER_FORM.to_vec());
+}
+
 /// Hands `bytes` to the cache thread, to write as `file` in the store ([`keep_translation`]).
 fn keep(core: &Core, file: String, bytes: Vec<u8>) {
     let Some(store) = &core.caches.store else {
@@ -2135,7 +2145,8 @@ pub(crate) enum Kept<T> {
 pub(crate) enum Change {
     /// Move or remove a file a lookup left ([`Store::tidy`]).
     Tidy,
-    /// Write a lowering, refusal or record under its file name.
+    /// Write a lowering, a refusal, a record or a content's other form ([`keep_other_form`]) under
+    /// its file name.
     Write(String, Vec<u8>),
     /// Mark the stage entry of a key used now ([`stage::mark_used`]).
     Used([u8; 32]),
@@ -2585,6 +2596,21 @@ impl Caches {
     pub(crate) fn record_file(content: &Hash256, extended: bool) -> String {
         let form = if extended { "-extended" } else { "" };
         format!("{RENDERS}/{}{form}", hex(content))
+    }
+
+    /// The file, under a generation, that says that a draw of the render content of descriptor key
+    /// digest `content` made a main `VkPipeline` of its no inputs form.
+    pub(crate) fn other_form_file(content: &Hash256) -> String {
+        format!("{RENDERS}/{}-form", hex(content))
+    }
+
+    /// Whether a draw of the render content of descriptor key digest `content` once made a main
+    /// `VkPipeline` of its no inputs form (`RenderCompiled::finish`), on this device or an earlier
+    /// one of the cache directory; false without a directory.
+    pub(crate) fn other_form(&self, content: &Hash256) -> bool {
+        let file = Caches::other_form_file(content);
+        let kept = |bytes: &[u8]| (bytes == OTHER_FORM).then_some(());
+        (self.store.as_ref()).is_some_and(|store| store.get(&file, kept).is_some())
     }
 
     /// The lowerings the record of the render content of descriptor key digest `content` and form

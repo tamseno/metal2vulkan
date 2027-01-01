@@ -99,7 +99,7 @@ mod on_device {
     use crate::device::lock;
     use crate::tests::command::on_device::{each_device, each_device_with, ran};
     use crate::tests::draw::on_device::{
-        descriptor, examples, floats, forms, pass, read, state, target, Buffers, SIDE,
+        descriptor, examples, floats, pass, read, state, target, Buffers, SIDE,
     };
     use crate::{
         ClearColor, Device, DeviceOptions, LoadAction, PixelFormat, PrimitiveType,
@@ -140,7 +140,7 @@ mod on_device {
             let pooled = caps.feedback_loop
                 && caps.pipeline_libraries
                 && !metal2vulkan::env_vars::disable_gpl_pool();
-            let count = forms(device) as usize;
+            // Only the initial form is built at finish. The other form waits for its first draw.
             let libraries = caps.pipeline_libraries;
             let mut first_back = None;
             let mut make = |index, desc: &crate::RenderPipelineDescriptor| {
@@ -155,14 +155,14 @@ mod on_device {
                     .map(|call| call.masks)
                     .collect();
                 let backs: Vec<_> = passes.iter().filter_map(|call| call.linked_back).collect();
-                assert_eq!(backs.len(), if libraries { count } else { 0 });
+                assert_eq!(backs.len(), usize::from(libraries));
                 let reuse = pooled && index != 0;
                 let creates = if reuse {
                     0
                 } else if libraries {
-                    2 * count
+                    2
                 } else {
-                    count
+                    1
                 };
                 assert_eq!(masks, vec![0b0111; creates], "{name}: masks of {index}");
                 if pooled {

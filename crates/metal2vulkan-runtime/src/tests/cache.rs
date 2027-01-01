@@ -1,5 +1,6 @@
 //! The cache directory on the host: two generations under one cap, lowerings and render contents'
-//! records alike, a record read only as its own content's, a hit in old moved into young after the
+//! records alike, a record read only as its own content's, a draw in a content's other form
+//! kept for the next device, a hit in old moved into young after the
 //! lookup, or with the write that makes the next generation young, a lookup that reads no state, a
 //! lookup that asks the disk for no file the store's names lack, the names read once and bounded,
 //! the state file read at open with no listing and rebuilt where it is torn or missing, a
@@ -14,9 +15,9 @@
 
 use crate::cache::{
     checksum, frame, new_id, part_data, part_head, part_name, prune_parts, read_keys, read_record,
-    recent_name, recent_parts, recent_text, record_bytes, unframe, usable_header, Caches, Kept,
-    Lowerings, Names, Pending, State, Store, Versions, DEVICES_KEPT, LEFT_KEPT, MADE_IN,
-    NAMES_KEPT, OBSERVES, RECORD_LEN, REFUSALS,
+    recent_name, recent_parts, recent_text, record_bytes, unframe, usable_header, Caches, Change,
+    Kept, Lowerings, Names, Pending, State, Store, Versions, DEVICES_KEPT, LEFT_KEPT, MADE_IN,
+    NAMES_KEPT, OBSERVES, OTHER_FORM, RECORD_LEN, REFUSALS,
 };
 use crate::counters::Counters;
 use crate::read_ahead::{list_text, ReadAhead, AHEAD_BYTES, LIST, LISTED, LIST_BYTES};
@@ -1018,6 +1019,51 @@ fn a_torn_file_is_a_miss_and_is_removed() {
     let check = |bytes: &[u8]| unframe(bytes).map(<[u8]>::to_vec);
     assert_eq!(store.get(&name(1), check), None);
     assert!(store.tidy() && !path.exists(), "removed");
+}
+
+/// The file that a draw made a main pipeline of a render content in its other render pass object
+/// form says so of its own content alone, on the device that wrote it and on the next. Without the
+/// file, or with one cut short, longer or of other bytes, none did, and that file is removed. One in
+/// the old generation still says so, and moves into the young one. Without a directory nothing is
+/// kept.
+#[test]
+fn a_draw_in_a_content_s_other_form_is_kept_for_the_next_device() {
+    let scratch = Scratch::new("store-forms");
+    let open = || Caches::new(Some(&scratch.0), 1000, &Counters::new());
+    let (content, file) = (digest(3), Caches::other_form_file(&digest(3)));
+    let caches = open();
+    let store = caches.store_for_test().expect("a store");
+    assert!(!caches.other_form(&content), "before any draw");
+    caches.change(
+        Change::Write(file.clone(), OTHER_FORM.to_vec()),
+        &Counters::new(),
+    );
+    assert!(caches.other_form(&content), "on the device that wrote it");
+    assert!(!caches.other_form(&digest(4)), "another content");
+    let later = open();
+    assert!(later.other_form(&content), "on the next device");
+
+    // A generation is 500 bytes: these fill the first, and the file is in the old one.
+    let young = state(store).young;
+    for n in 0..6 {
+        assert!(store.put(&name(n), &[0; 90]));
+    }
+    assert_eq!(state(store).young, young + 1, "a generation on");
+    let moved = store.generation(young + 1).join(&file);
+    assert!(!moved.exists() && caches.other_form(&content), "from old");
+    while store.tidy() {}
+    assert!(moved.exists(), "moved into young");
+
+    let longer = [OTHER_FORM, b"!"].concat();
+    let mut torn: Vec<&[u8]> = (0..OTHER_FORM.len()).map(|n| &OTHER_FORM[..n]).collect();
+    torn.extend([&longer[..], b"m2v-other-fork"]);
+    for bytes in torn {
+        fs::write(&moved, bytes).expect("torn");
+        assert!(!caches.other_form(&content), "{bytes:?}");
+        while store.tidy() {}
+        assert!(!moved.exists(), "{bytes:?} removed");
+    }
+    assert!(!Caches::new(None, 1000, &Counters::new()).other_form(&content));
 }
 
 /// What a partial-threadgroups variant's translation file holds is read back in one lookup, whether
