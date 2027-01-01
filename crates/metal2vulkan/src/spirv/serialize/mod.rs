@@ -118,6 +118,12 @@ pub fn serialize(m: TypedModule) -> BResult<RelocatableModule> {
     serialize_for(m, !crate::env_vars::disable_native_spirv())
 }
 
+/// The MSL fixtures pin the words sent to SPIRV-Cross even on a native Vulkan host.
+#[cfg(test)]
+pub(super) fn serialize_portable(m: TypedModule) -> BResult<RelocatableModule> {
+    serialize_for(m, false)
+}
+
 fn serialize_for(m: TypedModule, native: bool) -> BResult<RelocatableModule> {
     let storage = non_writable::decorated(&m)?;
     let m = non_writable::own_blocks(m, &storage.read_only)?;

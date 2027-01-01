@@ -276,10 +276,10 @@ pub fn images_after_their_index_steps() -> BResult<Kernel> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::spirv::serialize::{relocate, serialize};
+    use crate::spirv::serialize::{relocate, serialize_portable};
     use metal2vulkan_devtools::{fixtures_dir, spirv_assemble, AssembleError};
 
-    /// Each kernel's committed assembly is the module the serializer writes for it, linked densely
+    /// Each kernel's committed assembly is the portable module written for it, linked densely
     /// and relocated: every word but the header's generator, which names the assembler. A
     /// serializer change that moves a kernel's words fails here; its message holds the words, for
     /// `spirv-dis --raw-id` to write the new assembly.
@@ -293,7 +293,7 @@ mod tests {
             ),
         ];
         for (name, kernel) in kernels {
-            let relocatable = serialize(kernel().expect(name).module).expect("serialize");
+            let relocatable = serialize_portable(kernel().expect(name).module).expect("serialize");
             let table = super::super::link_dense(&relocatable);
             let words = relocate(&relocatable, &table).expect("relocate");
             let hex = words

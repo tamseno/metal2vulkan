@@ -635,19 +635,27 @@ fn a_thread_that_is_not_live_compares_no_condition() {
             let a = compile(&bc, name, &p).unwrap_or_else(|e| panic!("{stem} {name}: {e}"));
             let (_, words) =
                 link_and_validate(&a, &p).unwrap_or_else(|e| panic!("{stem} {name}: {e}"));
-            let text = spirv_dis(&words);
-            let flags: BTreeSet<&str> = text
-                .lines()
-                .filter(|l| l.contains("= OpLoad %bool "))
-                .filter_map(|l| l.split_whitespace().next())
-                .collect();
-            assert!(!flags.is_empty(), "{stem} {name}: no live flag");
-            let masked = text
-                .lines()
-                .filter_map(|l| l.split_once("= OpSelect %bool "))
-                .filter(|(_, l)| l.split(' ').next().is_some_and(|c| flags.contains(c)))
-                .count();
-            assert_eq!(masked, 0, "{stem} {name}\n{text}");
+            // SSA promotion can turn every load of the live flag into the branch's
+            // original condition. These kernels need no boolean select at all, including
+            // a select whose condition is a promoted flag rather than an OpLoad.
+            use crate::spv::Op;
+            let insts = crate::pipeline::testing::spirv_insts(&words);
+            let has = |op: Op| insts.iter().any(|i| i[0] & 0xffff == op as u32);
+            assert!(
+                has(Op::ControlBarrier) && has(Op::BranchConditional),
+                "{stem} {name}"
+            );
+            let boolean = insts
+                .iter()
+                .find(|i| i[0] & 0xffff == Op::TypeBool as u32)
+                .expect("a conditional needs a boolean")[1];
+            assert!(
+                !insts
+                    .iter()
+                    .any(|i| i[0] & 0xffff == Op::Select as u32 && i[1] == boolean),
+                "{stem} {name}\n{}",
+                spirv_dis(&words)
+            );
         }
     }
 }

@@ -43,10 +43,33 @@ fn attachments(pf: PixelFormat) -> RenderLinkInputs {
 fn a_color_input_of_a_rotated_attachment_takes_metals_channels() {
     let fast = assembled("fbl_fetch_blend8");
     let profiles = committed_profiles().expect("profiles");
-    let turned = |words: &[u32]| {
-        (crate::pipeline::testing::spirv_insts(words).into_iter())
-            .filter(|i| i[0] & 0xffff == crate::spv::Op::VectorShuffle as u32)
-            .any(|i| i.get(5..) == Some(&[1, 2, 3, 0]))
+    // Lane folding can also create this permutation for unrelated vectors. Trace
+    // the rotation to the texel it consumes, including reads through a tile image.
+    let rotations = |words: &[u32]| {
+        use crate::spv::Op;
+        let insts = crate::pipeline::testing::spirv_insts(words);
+        let turned = |texel| {
+            insts.iter().any(|i| {
+                i[0] & 0xffff == Op::VectorShuffle as u32
+                    && i[3] == texel
+                    && i.get(5..) == Some(&[1, 2, 3, 0])
+            })
+        };
+        let mut reads = 0;
+        let mut rotated = 0;
+        for inst in &insts {
+            let op = inst[0] & 0xffff;
+            if op == Op::ImageRead as u32 || op == Op::ColorAttachmentReadEXT as u32 {
+                reads += 1;
+                rotated += usize::from(turned(inst[2]));
+            } else if op == Op::ImageFetch as u32 {
+                assert!(
+                    !turned(inst[2]),
+                    "the sampled view already gives Metal's channels"
+                );
+            }
+        }
+        (reads, rotated)
     };
     let mut in_place = 0;
     for (stem, p) in &profiles {
@@ -62,7 +85,12 @@ fn a_color_input_of_a_rotated_attachment_takes_metals_channels() {
             let f = compile_with(&fast, "fbl8_over_loaded", p, &inputs)
                 .unwrap_or_else(|e| panic!("{stem}, in place {placed}: {e}"));
             let reads = f.interface.in_place_colors.contains(&0);
-            assert_eq!(turned(&f.module.words), reads, "{stem}, in place {placed}");
+            let n = usize::from(reads);
+            assert_eq!(
+                rotations(&f.module.words),
+                (n, n),
+                "{stem}, in place {placed}"
+            );
             in_place += usize::from(reads);
         }
     }

@@ -27,6 +27,23 @@ fn parse(words: &[u32]) -> Vec<Instruction> {
         .instructions
 }
 
+/// These are the same kernels whose portable encodings are checked against the MSL fixtures.
+/// Native Vulkan consumes SSA directly and needs none of the forwarding barriers.
+#[test]
+fn native_forwarding_kernels_validate_without_materialized_copies() {
+    use crate::spirv::testing::forwarding::{
+        images_after_their_index_steps, quantized_after_a_step,
+    };
+
+    for kernel in [quantized_after_a_step, images_after_their_index_steps] {
+        let module = kernel().expect("forwarding kernel").module;
+        let native = parse(&super::validate_for(module.clone(), true));
+        let portable = parse(&super::assert_spirv_valid(module));
+        assert!(native.iter().all(|i| i.opcode != Op::CopyObject));
+        assert!(portable.iter().any(|i| i.opcode == Op::CopyObject));
+    }
+}
+
 fn ids(i: &Instruction) -> Vec<u32> {
     i.operands
         .iter()

@@ -3,8 +3,8 @@
 //!
 //! The owned fixture `engine/stage_io`'s render pipeline, its color 0 in `ARGB8Unorm`, goes
 //! through `Device::compile_render_pipeline` on every committed profile:
-//! - the fragment function writes its `float4` color rotated (an `OpVectorShuffle` of lanes 3, 0,
-//!   1, 2) and records the attachment (`ColorForm::Rotated`);
+//! - the fragment function writes alpha first, then red, green and blue, including when one
+//!   shuffle also selects the two blend equations, and records the attachment (`ColorForm::Rotated`);
 //! - link gives the attachment `R8G8B8A8_UNORM` and the descriptor's write mask rotated;
 //! - a blend the image answers in place keeps Vulkan's factors of it; one whose color factors
 //!   read Metal's source alpha (`One` or `SourceAlpha` over `OneMinusSourceAlpha`) reads a second
@@ -127,6 +127,53 @@ fn shuffles(pipeline: &RenderPipeline, lanes: [u32; 4]) -> bool {
 /// Whether the fragment module rotates a `float4`: an `OpVectorShuffle` of lanes 3, 0, 1, 2.
 fn rotates(pipeline: &RenderPipeline) -> bool {
     shuffles(pipeline, [3, 0, 1, 2])
+}
+
+/// When the two equations differ, lane folding can combine their selection and the
+/// output rotation. The resulting store must take alpha from the alpha equation
+/// and RGB from the color equation, in that order, at location zero.
+fn stores_rotated_blend(pipeline: &RenderPipeline, desc: &ColorAttachmentDescriptor) -> bool {
+    use crate::spv::{Decoration, GlslStd450Op as Glsl, Op};
+
+    let insts = |op| fragment_instructions(pipeline, op);
+    let equation = |id, op| {
+        let defines = |opcode| insts(opcode).iter().any(|i| i[1] == id);
+        let extended = |kind: Glsl| {
+            insts(Op::ExtInst)
+                .iter()
+                .any(|i| i[1] == id && i[3] == kind as u32)
+        };
+        match op {
+            BlendOperation::Add => defines(Op::FAdd),
+            BlendOperation::Subtract => defines(Op::FSub),
+            BlendOperation::Min => extended(Glsl::FMin),
+            BlendOperation::Max => extended(Glsl::FMax),
+            _ => false,
+        }
+    };
+    let locations = insts(Op::Decorate);
+    let stores = insts(Op::Store);
+    insts(Op::VectorShuffle).iter().any(|i| {
+        let [_, result, alpha, rgb, a, r, g, b] = i.as_slice() else {
+            return false;
+        };
+        let stored = stores.iter().any(|s| {
+            s[1] == *result
+                && locations
+                    .iter()
+                    .any(|d| d.as_slice() == [s[0], Decoration::Location as u32, 0])
+        });
+        stored
+            && match [*a, *r, *g, *b] {
+                [3, 0, 1, 2] => true,
+                [3, 4, 5, 6] => {
+                    desc.alpha_blend_operation != desc.rgb_blend_operation
+                        && equation(*alpha, desc.alpha_blend_operation)
+                        && equation(*rgb, desc.rgb_blend_operation)
+                }
+                _ => false,
+            }
+    })
 }
 
 /// Whether the fragment module declares an output of dual-source index 1.
@@ -316,7 +363,10 @@ fn argb8_attachments_take_the_output_mask_and_blend_rotated() {
                     assert!(looped, "{stem}: {c:?}");
                     let state = p.graphics.color_attachments[0].expect("color 0");
                     assert!(state.blend.is_none(), "{stem}: {c:?}");
-                    assert!(!second_output(&p) && rotates(&p), "{stem}: {c:?}");
+                    assert!(
+                        !second_output(&p) && stores_rotated_blend(&p, &c),
+                        "{stem}: {c:?}"
+                    );
                     assert!(notes(&p, PrecisionNote::DeviceArithmetic), "{stem}: {c:?}");
                     in_function += 1;
                 }
